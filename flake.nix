@@ -17,9 +17,21 @@
         inherit system;
         overlays = [ rust-overlay.overlays.default ];
       };
-      rustToolchain = pkgs.rust-bin.stable.latest.default;
+      rustToolchain = pkgs.rust-bin.stable.latest.default.override {
+        extensions = [
+          "clippy"
+          "rustfmt"
+          "rust-src"
+        ];
+      };
     in
     {
+      checks.${system} = {
+        workspace = pkgs.callPackage ./deploy/workspace-check.nix {
+          inherit rustToolchain;
+        };
+      };
+
       devShells.${system}.default = pkgs.mkShell {
         packages = [
           rustToolchain
@@ -28,5 +40,7 @@
           pkgs.cmake
         ];
       };
+
+      formatter.${system} = pkgs.nixfmt;
     };
 }

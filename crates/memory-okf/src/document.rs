@@ -64,7 +64,7 @@ impl Document {
         // Without a `type` the file is not an OKF entry (a README, say).
         let value: Value = serde_yaml_ng::from_str(yaml)?;
         match value.get("type") {
-            Some(Value::String(_)) => {}
+            Some(Value::String(entry_type)) if !entry_type.trim().is_empty() => {}
             _ => return Err(OkfError::MissingType),
         }
         let frontmatter: Frontmatter = serde_yaml_ng::from_value(value)?;
@@ -181,5 +181,66 @@ Send it to [[people/sam]].\n";
     fn a_body_may_contain_horizontal_rules() {
         let document = Document::parse("---\ntype: note\n---\nabove\n---\nbelow\n").unwrap();
         assert_eq!(document.body, "above\n---\nbelow\n");
+    }
+
+    #[test]
+    fn blank_type_is_rejected() {
+        assert!(matches!(
+            Document::parse("---\ntype: \"   \"\n---\nbody\n"),
+            Err(OkfError::MissingType)
+        ));
+    }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn arbitrary_date() -> impl Strategy<Value = NaiveDate> {
+            (1970i32..2100i32, 1u32..=12u32, 1u32..=28u32)
+                .prop_map(|(year, month, day)| NaiveDate::from_ymd_opt(year, month, day).unwrap())
+        }
+
+        fn arbitrary_document() -> impl Strategy<Value = Document> {
+            (
+                "[a-z][a-z0-9_-]{0,20}",
+                proptest::option::of("[^\0]{1,60}"),
+                proptest::option::of("(inbox|active|contested|stale|archived)"),
+                proptest::option::of(arbitrary_date()),
+                proptest::collection::vec("[^\0\r\n]{1,40}", 0..4),
+                proptest::option::of("[a-z0-9_@.-]{1,30}"),
+                proptest::collection::btree_map(
+                    "x-[a-z][a-z0-9_-]{0,15}",
+                    "[^\0]{0,40}".prop_map(Value::String),
+                    0..5,
+                ),
+                "[^\0]{0,200}",
+            )
+                .prop_map(
+                    |(entry_type, title, status, stale_after, sources, author, extra, body)| {
+                        Document {
+                            frontmatter: Frontmatter {
+                                entry_type,
+                                title,
+                                status,
+                                stale_after,
+                                sources,
+                                author,
+                                extra,
+                            },
+                            body,
+                        }
+                    },
+                )
+        }
+
+        proptest! {
+            #[test]
+            fn arbitrary_documents_round_trip(document in arbitrary_document()) {
+                let rendered = document.render().unwrap();
+                let parsed = Document::parse(&rendered).unwrap();
+                prop_assert_eq!(parsed, document);
+            }
+        }
     }
 }

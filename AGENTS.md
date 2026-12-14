@@ -14,8 +14,8 @@ Entry point for agents working in this repository.
 - Never write outside a space root: entry paths go through `EntryPath`.
 
 ## Status
-- M0 in progress: `memory-core` (lifecycle), `memory-okf` (parse/render/links), `memory-store` (git-backed space, atomic writes, archive) done.
-- Not yet: hard-forget history-rewrite prototype, CI, Nix package/module.
+- M0 complete: `memory-core` (lifecycle, spaces, claim attribution, entry kinds), `memory-okf` (permissive parse/render, property tests, wikilinks), `memory-store` (git-backed space, batch commits, archive, `hard_forget` history + ODB rewrite, external `RawArchive`), and hermetic `nix flake check` (`deploy/workspace-check.nix`).
+- Next: M1 (`memory-index` backed by Turso).
 
 ## Validation
 ```bash

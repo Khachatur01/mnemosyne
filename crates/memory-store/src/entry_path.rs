@@ -4,7 +4,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::StoreError;
 
 /// A location of an entry inside a space: relative, `/`-separated, ending in
-/// `.md`, with no `..`, no hidden components and no escape from the space.
+/// `.md`, with no `..`, no empty segments, no hidden components and no escape
+/// from the space.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EntryPath(String);
 
@@ -14,18 +15,24 @@ impl EntryPath {
         if !text.ends_with(".md") {
             return Err(invalid("must end in .md"));
         }
-        if text.contains('\\') || text.contains('\0') {
-            return Err(invalid("contains a forbidden character"));
+        if text.contains('\\') || text.contains('\0') || text.contains("//") {
+            return Err(invalid("contains a forbidden character or empty segment"));
         }
+        let mut component_count = 0usize;
         for component in Path::new(text).components() {
             match component {
                 Component::Normal(name) => {
-                    if name.to_string_lossy().starts_with('.') {
+                    let name_text = name.to_string_lossy();
+                    if name_text.starts_with('.') {
                         return Err(invalid("hidden components are not allowed"));
                     }
+                    component_count += 1;
                 }
                 _ => return Err(invalid("must be relative with no `.` or `..`")),
             }
+        }
+        if component_count == 0 {
+            return Err(invalid("must contain at least one path component"));
         }
         Ok(Self(text.to_owned()))
     }
@@ -34,13 +41,28 @@ impl EntryPath {
         &self.0
     }
 
+    pub fn segments(&self) -> impl Iterator<Item = &str> {
+        self.0.split('/')
+    }
+
     pub fn to_path_buf(&self) -> PathBuf {
         PathBuf::from(&self.0)
     }
 
     /// The same entry under the `archive/` folder.
     pub fn archived(&self) -> Result<Self, StoreError> {
-        Self::new(&format!("archive/{}", self.0))
+        if self.0.starts_with("archive/") {
+            Ok(self.clone())
+        } else {
+            Self::new(&format!("archive/{}", self.0))
+        }
+    }
+
+    /// If this path is inside `archive/`, returns its active counterpart.
+    pub fn unarchived(&self) -> Option<Self> {
+        self.0
+            .strip_prefix("archive/")
+            .and_then(|rest| Self::new(rest).ok())
     }
 }
 
@@ -52,11 +74,15 @@ impl fmt::Display for EntryPath {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
     fn accepts_nested_markdown_paths() {
-        assert!(EntryPath::new("people/sam.md").is_ok());
+        let path = EntryPath::new("people/sam.md").unwrap();
+        assert_eq!(path.archived().unwrap().as_str(), "archive/people/sam.md");
+        assert_eq!(path.archived().unwrap().unarchived(), Some(path));
     }
 
     #[test]
@@ -66,12 +92,30 @@ mod tests {
             "/etc/passwd.md",
             "a/../b.md",
             "./a.md",
+            "a//b.md",
             ".git/config.md",
+            ".md",
             "notes.txt",
             "a\\b.md",
             "",
         ] {
             assert!(EntryPath::new(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn accepted_paths_never_escape_space_root(candidate in "\\PC{0,80}") {
+            if let Ok(entry_path) = EntryPath::new(&candidate) {
+                let root = Path::new("/space/root");
+                let joined = root.join(entry_path.to_path_buf());
+                prop_assert!(joined.starts_with(root));
+                for segment in entry_path.segments() {
+                    prop_assert!(!segment.is_empty());
+                    prop_assert!(!segment.starts_with('.'));
+                    prop_assert_ne!(segment, "..");
+                }
+            }
         }
     }
 }
