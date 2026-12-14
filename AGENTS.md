@@ -15,7 +15,8 @@ Entry point for agents working in this repository.
 
 ## Status
 - M0 complete: `memory-core` (lifecycle, spaces, claim attribution, entry kinds), `memory-okf` (permissive parse/render, property tests, wikilinks), `memory-store` (git-backed space, batch commits, archive, `hard_forget` history + ODB rewrite, external `RawArchive`), and hermetic `nix flake check` (`deploy/workspace-check.nix`).
-- Next: M1 (`memory-index` backed by Turso).
+- M1 complete: `memory-index` backed by embedded `turso` (`TursoIndex` behind `IndexStorage`), explicit SQL migrations (`migrations/0001_initial_index.sql`), space rebuilds with git revision watermarks, BM25 + dense vector hybrid search with lifecycle & `stale_after` freshness weighting, and wikilink/backlink graph queries.
+- Next: M2 (`memory-policy`, `memory-server` REST + MCP over HTTP, `memory-cli`).
 
 ## Validation
 ```bash
