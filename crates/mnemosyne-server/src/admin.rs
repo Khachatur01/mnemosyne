@@ -707,11 +707,6 @@ pub enum AdminAction {
         name: Line,
         email: EmailAddress,
     },
-    /// Rewrites a space's links that do not name their space
-    /// (`[[people/sam]]`) to the full form (`[[home/people/sam]]`).
-    NormalizeLinks {
-        space_id: SpaceId,
-    },
     /// Moves entries to another space under the same paths, rewriting every
     /// link to them; their reminders follow them.
     MoveEntries(MoveEntries),
@@ -1388,10 +1383,6 @@ impl MnemosyneService {
                 Ok(config_outcome(summary, revision))
             }
 
-            AdminAction::NormalizeLinks { space_id } => Ok(access_outcome(
-                self.normalize_links(&actor_id, &space_id).await?,
-            )),
-
             AdminAction::MoveEntries(MoveEntries { from, to, paths }) => Ok(access_outcome(
                 self.move_entries(&actor_id, &from, &to, &paths).await?,
             )),
@@ -1649,7 +1640,6 @@ fn action_target(action: &AdminAction) -> String {
         AdminAction::SetReminderSchedule(_) => ("set_reminder_schedule", String::new()),
         AdminAction::SetIngestSettings { .. } => ("set_ingest_settings", String::new()),
         AdminAction::SetCommitter { .. } => ("set_committer", String::new()),
-        AdminAction::NormalizeLinks { space_id } => ("normalize_links", space_id.to_string()),
         AdminAction::MoveEntries(spec) => (
             "move_entries",
             format!("{}->{}:{}", spec.from, spec.to, spec.paths.len()),

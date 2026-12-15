@@ -44,7 +44,7 @@ reviewed_by: alice
 Decided on 2026-11-30 to go skiing. Ask [[people/sam]] about the cabin.
 ```
 
-Every entry has a **type** from the list the admin keeps. A new server starts with `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept` and `sensitive`; the admin may change or remove any of them and add others (see [Entry types](#entry-types)). A type with **due dates** makes its entries commitments: they can have a due date and an assignee, be completed, and get reminders. The type chooses the folder an entry goes to (`commitments/`, `decisions/`, `people/`, …). `[[wikilinks]]` link entries to each other. Write them in full, space first: `[[home/people/sam]]`, `[[family/people/sam]]`. A link whose first part is not a space (`[[people/sam]]`, or a bare name like `[[sam]]`) means the linking entry's own space; **Write links in full** rewrites such links (see [Restructuring later](#restructuring-later)). A link into a space shows only to people who may read that space; to everyone else it is plain text, and it never appears in their link lists, backlinks or graph.
+Every entry has a **type** from the list the admin keeps. A new server starts with `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept` and `sensitive`; the admin may change or remove any of them and add others (see [Entry types](#entry-types)). A type with **due dates** makes its entries commitments: they can have a due date and an assignee, be completed, and get reminders. The type chooses the folder an entry goes to (`commitments/`, `decisions/`, `people/`, …). `[[wikilinks]]` link entries to each other. Write them in full, space first: `[[home/people/sam]]`, `[[family/people/sam]]`. You may type a short link, such as `[[people/sam]]` or a bare name like `[[sam]]`, and it means the entry's own space: the server stores every link in full when it saves the entry (when you propose it, and again when it is accepted, edited or merged). Links in entries written by older versions are written in full once, when the server starts. A link into a space shows only to people who may read that space; to everyone else it is plain text, and it never appears in their link lists, backlinks or graph.
 
 **Review first.** Nothing becomes trusted knowledge on its own. New entries, whether typed by you, proposed by an AI agent or extracted from an imported chat, land in the space's **inbox**. A person with the right role then accepts, edits, merges or rejects them.
 
@@ -445,7 +445,6 @@ Needs change: a family grows, a project ends, a shared space should become two. 
 | Change | How |
 |---|---|
 | Change who sees a space | Memberships and roles (Spaces → Members); takes effect at once |
-| Write a space's links in full | Spaces → *space* → Restructure → **Write links in full** (`normalize_links`). `[[people/sam]]` and `[[sam]]` become `[[home/people/sam]]` |
 | Move entries to another space (split, or merge two spaces) | Restructure → **Move entries**: choose entries (filter by folder or title, choose all shown) and the target space (`move_entries`). They keep their paths; links to them follow; links inside them that meant their old space now name it; their recorded reminders follow, so nothing is sent twice |
 | Rename a space | Restructure → **Rename space** (`rename_space`). Links in every space, the folder (when it is the default `spaces/<id>`), memberships, tokens limited to the space, reminder settings and recorded reminders all take the new name |
 | Retire a space | Remove it (memberships end; the repository stays), or keep it with readers only |
@@ -787,7 +786,6 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 | `remove_entry_type` | `name` (not the last type) |
 | `put_role` | `name`, `description`, `operations` (space operations, at least one; not `owner`) |
 | `remove_role` | `name` (when nobody holds it) |
-| `normalize_links` | `space_id`: rewrite links that do not name their space to `[[space/path]]` |
 | `move_entries` | `from`, `to`, `paths` (one or more entry paths): move entries, rewriting every link to them; reminders follow |
 | `rename_space` | `space_id`, `new_id`: rename a space everywhere (links in all spaces, default folder, memberships, token scopes, reminders, settings) |
 

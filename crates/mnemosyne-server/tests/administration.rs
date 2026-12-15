@@ -1225,20 +1225,7 @@ async fn restructuring_keeps_every_link_working() {
         }
     };
 
-    // 1. Links written without their space get it.
-    let outcome = server
-        .act_ok(
-            &admin,
-            json!({ "action": "normalize_links", "space_id": "home" }),
-        )
-        .await;
-    assert!(
-        outcome["summary"]
-            .as_str()
-            .unwrap()
-            .contains("1 entry changed"),
-        "{outcome}"
-    );
+    // 1. Links are stored in full as soon as they are written.
     assert_eq!(
         body("home", "decisions/weekend-plan.md").await,
         "Ask [[home/people/sam]] and [[home/people/sam|Sam]] about [[work/decisions/use-turso]]. `[[people/sam]]` stays code."
@@ -1327,4 +1314,66 @@ async fn restructuring_keeps_every_link_working() {
             .all(|node| node["missing"] == false),
         "{graph}"
     );
+}
+
+#[tokio::test]
+async fn links_written_before_full_links_are_upgraded_at_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    server
+        .act_ok(&admin, json!({ "action": "put_space", "space_id": "home" }))
+        .await;
+    drop(server);
+
+    // An entry with short links, as older versions (or a restored backup) left it.
+    let repository = mnemosyne_store::SpaceRepository::init_or_open(
+        &directory.path().join("spaces/home"),
+        mnemosyne_store::Committer::default(),
+    )
+    .unwrap();
+    for (path, text) in [
+        (
+            "people/sam.md",
+            "---\ntype: person\ntitle: Sam\n---\nA friend.\n",
+        ),
+        (
+            "notes/plan.md",
+            "---\ntype: decision\ntitle: Plan\n---\nAsk [[sam]] and [[people/sam|Sam]]; see [[ideas/later]].\n",
+        ),
+    ] {
+        let document = mnemosyne_okf::Document::parse(text).unwrap();
+        repository
+            .write(
+                &mnemosyne_store::EntryPath::new(path).unwrap(),
+                &document,
+                "old entry",
+            )
+            .unwrap();
+    }
+    drop(repository);
+
+    let (server, _) = start(directory.path()).await;
+    let (_, plan) = server
+        .get(&admin, "/v1/spaces/home/entries/notes/plan.md")
+        .await;
+    assert_eq!(
+        plan["body"].as_str().unwrap().trim(),
+        "Ask [[home/people/sam]] and [[home/people/sam|Sam]]; see [[home/ideas/later]]."
+    );
+    drop(server);
+    // A second start has nothing left to change and makes no commit.
+    let before = git_head(&directory.path().join("spaces/home"));
+    let (_server, _) = start(directory.path()).await;
+    assert_eq!(git_head(&directory.path().join("spaces/home")), before);
+}
+
+fn git_head(repository: &Path) -> String {
+    mnemosyne_store::SpaceRepository::init_or_open(
+        repository,
+        mnemosyne_store::Committer::default(),
+    )
+    .unwrap()
+    .head_revision()
+    .unwrap()
 }

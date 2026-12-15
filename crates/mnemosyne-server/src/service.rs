@@ -122,7 +122,7 @@ enum Strictness {
     Lenient,
 }
 
-const SYSTEM_ACTOR: &str = "system";
+pub(crate) const SYSTEM_ACTOR: &str = "system";
 pub(crate) const BOOTSTRAP_ADMIN_ID: &str = "admin";
 const BOOTSTRAP_TOKEN_ID: &str = "admin";
 
@@ -328,7 +328,7 @@ impl MnemosyneService {
             runtime.catalog.clone(),
         );
 
-        Ok(Self {
+        let service = Self {
             paths,
             index: index_store,
             policy: Arc::new(policy_store),
@@ -341,7 +341,14 @@ impl MnemosyneService {
             runtime: std::sync::RwLock::new(Arc::new(runtime)),
             reconfigure_lock: tokio::sync::Mutex::new(()),
             link_failures: std::sync::Mutex::new(Vec::new()),
-        })
+        };
+        // Links written before the server stored them in full get upgraded
+        // once; afterwards every write stores them in full.
+        let upgraded = service.write_short_links_in_full().await?;
+        if upgraded > 0 {
+            eprintln!("wrote the links of {upgraded} entries in full ([[space/path]])");
+        }
+        Ok(service)
     }
 
     /// On first start (no admin user yet), creates the `admin` principal and
@@ -738,7 +745,7 @@ impl MnemosyneService {
         let mut proposal = Proposal::new(
             fields.entry_type.to_string(),
             fields.title.to_string(),
-            fields.body.into_string(),
+            self.with_full_links(&space_id, fields.body.as_str())?,
             attribution,
         );
         proposal.sources = fields.sources.into_iter().map(String::from).collect();
@@ -1037,6 +1044,7 @@ impl MnemosyneService {
             &reviewer,
         );
 
+        document.body = self.with_full_links(&space_id, &document.body)?;
         let mut operations = vec![BatchOperation::Write {
             path: destination_path.clone(),
             document: document.clone(),
@@ -1154,6 +1162,7 @@ impl MnemosyneService {
             );
         }
 
+        document.body = self.with_full_links(&space_id, &document.body)?;
         let reindex = vec![(inbox_path.clone(), document.clone())];
         let embeddings = self.embed_documents(&reindex).await;
         repository.write(
@@ -1206,6 +1215,7 @@ impl MnemosyneService {
             }
             None => format!("{}\n\n{}", target.body.trim_end(), document.body),
         };
+        target.body = self.with_full_links(&space_id, &target.body)?;
         for source in &document.frontmatter.sources {
             if !target.frontmatter.sources.contains(source) {
                 target.frontmatter.sources.push(source.clone());

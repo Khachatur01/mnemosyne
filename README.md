@@ -159,7 +159,7 @@ All endpoints except `/healthz` need `Authorization: Bearer <token>`.
 
 The MCP endpoint `/mcp` serves the tools `search`, `read`, `remember`, `ingest`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings` and `list_reminders`, and for admins `admin_overview`, `administer`, `provider_models`, `admin_history` and `audit_log`, with the same tokens and checks. Every REST function has an MCP tool and the other way round (only `/healthz` is REST-only); a test in `crates/mnemosyne-server/src/parity.rs` fails when a route is added without its counterpart.
 
-The admin actions are `put_space`, `remove_space`, `rename_space`, `normalize_links`, `move_entries`, `put_principal`, `remove_principal`, `put_role`, `remove_role`, `set_membership`, `remove_membership`, `issue_token`, `revoke_token`, `put_entry_type`, `remove_entry_type`, `put_model_provider`, `remove_model_provider`, `route_task`, `put_channel`, `remove_channel`, `set_reminder_schedule`, `set_ingest_settings` and `set_committer`; the MCP `administer` tool describes the fields of each. Secrets go in as `"api_key": {"set": "..."}` (or `"clear"`) and never come back out.
+The admin actions are `put_space`, `remove_space`, `rename_space`, `move_entries`, `put_principal`, `remove_principal`, `put_role`, `remove_role`, `set_membership`, `remove_membership`, `issue_token`, `revoke_token`, `put_entry_type`, `remove_entry_type`, `put_model_provider`, `remove_model_provider`, `route_task`, `put_channel`, `remove_channel`, `set_reminder_schedule`, `set_ingest_settings` and `set_committer`; the MCP `administer` tool describes the fields of each. Secrets go in as `"api_key": {"set": "..."}` (or `"clear"`) and never come back out.
 
 ## Repository layout
 

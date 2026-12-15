@@ -368,16 +368,9 @@ function spacesTab(overview) {
 
 const SPACE_ID_PATTERN = "[a-z0-9][a-z0-9_\\-]*";
 
-/** Rename, write links in full, and move entries out: each rewrites the links that lead to what changes, in every space. */
+/** Rename, and move entries out: each rewrites the links that lead to what changes, in every space. */
 function restructurePanel(overview, space) {
   const otherSpaces = overview.settings.spaces.filter((candidate) => candidate.id !== space.id);
-
-  const normalize = actionForm(
-    { class: "stack" },
-    () => (confirm(`Rewrite links in “${space.id}” such as [[people/sam]] to [[${space.id}/people/sam]]? One commit; nothing else changes.`) ? { action: "normalize_links", space_id: space.id } : null),
-    "Write links in full",
-    element("p", { class: "hint" }, `Links that do not name their space, such as [[people/sam]] or [[sam]], become [[${space.id}/people/sam]]: unambiguous, and readable by Obsidian when all spaces are one vault.`),
-  );
 
   const newId = textInput("", { required: true, pattern: SPACE_ID_PATTERN, maxlength: 64, placeholder: "household", "aria-label": "New id" });
   newId.addEventListener("input", () => {
@@ -398,7 +391,7 @@ function restructurePanel(overview, space) {
     labelled("New id", newId, "Lowercase letters, digits, “-” or “_”."),
   );
 
-  const parts = [element("h4", null, "Links"), normalize, element("h4", null, "Rename"), rename, element("h4", null, "Move entries to another space")];
+  const parts = [element("h4", null, "Rename"), rename, element("h4", null, "Move entries to another space")];
   if (!otherSpaces.length) {
     parts.push(element("p", { class: "hint" }, "Add another space to move entries into."));
   } else if (!mayInSpace(space.id, "read")) {

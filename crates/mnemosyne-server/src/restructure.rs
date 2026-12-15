@@ -12,7 +12,7 @@ use mnemosyne_okf::{Document, rewrite_links};
 use mnemosyne_store::{BatchOperation, EntryPath, SpaceRepository};
 
 use crate::error::ServerError;
-use crate::service::MnemosyneService;
+use crate::service::{MnemosyneService, SYSTEM_ACTOR};
 
 /// Every entry of every space, to resolve links against.
 struct Knowledge {
@@ -144,37 +144,66 @@ impl MnemosyneService {
         Ok(commits)
     }
 
-    /// Rewrites the links of a space that do not name their space
-    /// (`[[people/sam]]`, `[[sam]]`) to the full form (`[[home/people/sam]]`).
-    pub(crate) async fn normalize_links(
-        &self,
-        actor: &str,
-        space_id: &SpaceId,
-    ) -> Result<String, ServerError> {
-        self.require_space(space_id)?;
+    /// Writes links that do not name their space (`[[people/sam]]`,
+    /// `[[sam]]`) in full (`[[home/people/sam]]`), in every space: links
+    /// written before the server wrote them in full itself. Runs at start;
+    /// a space with nothing to change gets no commit.
+    pub(crate) async fn write_short_links_in_full(&self) -> Result<usize, ServerError> {
         self.with_all_spaces(async |knowledge| {
             let changed = knowledge.relink(|own, written, leads_to| {
-                if own != space_id {
-                    return None;
-                }
                 let target =
                     resolve_link_target(written, own, |candidate| knowledge.is_space(candidate));
-                if target.explicit {
-                    return None;
-                }
-                Some(match leads_to {
+                (!target.explicit).then(|| match leads_to {
                     Some((space, stem)) => full_link(space, stem),
                     None => full_link(own, &normalize_link_target(target.path)),
                 })
             });
             let rewritten: usize = changed.values().map(Vec::len).sum();
-            let batches = writes(changed);
-            let summary = format!("Write the links of space `{space_id}` in full");
-            self.commit_spaces(&knowledge, batches, &format!("{summary} (by {actor})"))
-                .await?;
-            Ok(format!("{summary}: {}", entries_text(rewritten, "changed")))
+            self.commit_spaces(
+                &knowledge,
+                writes(changed),
+                &format!("Write links in full (by {SYSTEM_ACTOR})"),
+            )
+            .await?;
+            Ok(rewritten)
         })
         .await
+    }
+
+    /// `body`, written in an entry of `space_id`, with its links in full:
+    /// the server stores links only in the `[[space/path]]` form.
+    pub(crate) fn with_full_links(
+        &self,
+        space_id: &SpaceId,
+        body: &str,
+    ) -> Result<String, ServerError> {
+        let repository = self.require_space(space_id)?;
+        let space_ids = self.runtime().space_ids.clone();
+        let is_space = |candidate: &str| space_ids.iter().any(|known| known.as_str() == candidate);
+        let mut stems = BTreeSet::new();
+        let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for path in repository.list()? {
+            let stem = normalize_link_target(path.as_str());
+            let name = stem.rsplit('/').next().unwrap_or(&stem).to_owned();
+            names.entry(name).or_default().push(stem.clone());
+            stems.insert(stem);
+        }
+        Ok(rewrite_links(body, |written| {
+            let target = resolve_link_target(written, space_id, is_space);
+            if target.explicit {
+                return None;
+            }
+            let stem = normalize_link_target(target.path);
+            let leads_to = if stems.contains(&stem) {
+                stem
+            } else {
+                match names.get(&stem).map(Vec::as_slice) {
+                    Some([only]) if !stem.contains('/') => only.clone(),
+                    _ => stem,
+                }
+            };
+            Some(full_link(space_id, &leads_to))
+        }))
     }
 
     /// Moves entries to another space, keeping their paths, and rewrites
