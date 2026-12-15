@@ -1612,3 +1612,51 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
         "{feed}"
     );
 }
+
+#[tokio::test]
+async fn the_scheduler_wakes_at_the_delivery_time_for_commitments() {
+    use chrono::{Duration, TimeZone, Utc};
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    server
+        .act_ok(&admin, json!({ "action": "put_space", "space_id": "home" }))
+        .await;
+    let response = server
+        .http
+        .put(format!("{}/v1/notifications/preferences", server.base_url))
+        .bearer_auth(&admin)
+        .json(&json!({ "deliver_at": "09:00", "timezone": "Asia/Yerevan" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let noon = Utc.with_ymd_and_hms(2030, 5, 6, 12, 0, 0).unwrap();
+    let report = server.service.run_reminder_tick(noon).await.unwrap();
+    assert_eq!(
+        report.next_wake, None,
+        "no commitments, nothing to wake for"
+    );
+
+    let due = (noon + Duration::days(3)).date_naive().to_string();
+    let (_, proposal) = server
+        .post(
+            &admin,
+            "/v1/spaces/home/inbox",
+            json!({ "entry_type": "commitment", "title": "Pay rent", "body": "Monthly.", "due": due }),
+        )
+        .await;
+    server
+        .post(
+            &admin,
+            "/v1/spaces/home/inbox/review",
+            json!({ "inbox_path": proposal["inbox_path"], "decision": "accept" }),
+        )
+        .await;
+    let report = server.service.run_reminder_tick(noon).await.unwrap();
+    // 09:00 in Yerevan (UTC+4) the next day is 05:00 UTC.
+    assert_eq!(
+        report.next_wake,
+        Some(Utc.with_ymd_and_hms(2030, 5, 7, 5, 0, 0).unwrap())
+    );
+}

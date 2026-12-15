@@ -1307,7 +1307,7 @@ function remindersAdminTab(overview) {
   const parts = [
     sectionCard(
       "Schedule",
-      "The scheduler plans reminders and retries failed deliveries on every tick.",
+      "Reminders are sent on time: the scheduler wakes when the next one is due (a set reminder, a routine's schedule, or someone's delivery time for commitment reminders). The tick is the longest it waits in between, and when failed deliveries are retried.",
       actionForm(
         { class: "stack" },
         () => ({
@@ -1317,7 +1317,7 @@ function remindersAdminTab(overview) {
           max_delivery_age_hours: Number(age.value),
         }),
         "Save schedule",
-        element("div", { class: "row" }, labelled("Tick every (s)", tick), labelled("Delivery attempts", attempts), labelled("Give up after (hours)", age)),
+        element("div", { class: "row" }, labelled("Tick every (s)", tick, "Longest wait between checks; failed deliveries are retried then."), labelled("Delivery attempts", attempts, "Tries per reminder and channel before it counts as failed."), labelled("Give up after (hours)", age, "Older reminders are not pushed, only listed; also how far back a restart catches up.")),
       ),
     ),
     element("h3", null, "Channels"),

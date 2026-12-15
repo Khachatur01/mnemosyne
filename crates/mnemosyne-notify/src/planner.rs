@@ -1,4 +1,4 @@
-use chrono::{DateTime, Days, Duration, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Days, Duration, LocalResult, NaiveDate, SecondsFormat, TimeZone, Utc};
 use chrono_tz::Tz;
 use mnemosyne_core::SpaceId;
 use sha2::{Digest, Sha256};
@@ -51,6 +51,30 @@ pub fn plan_reminder(
         fires_at: None,
         created_at: now,
         done_at: None,
+    })
+}
+
+/// The next moment a commitment reminder can open for `preference`'s
+/// owner: their delivery time, today if it is still ahead, else tomorrow.
+/// Every slot (lead day, due date, overdue repeat) opens then, so waking at
+/// this time sends commitment reminders on time.
+pub fn next_delivery_time(
+    preference: &NotificationPreference,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let today = now.with_timezone(&preference.timezone).date_naive();
+    (0..3u64).find_map(|offset| {
+        let date = today.checked_add_days(Days::new(offset))?;
+        let local = match preference
+            .timezone
+            .from_local_datetime(&date.and_time(preference.deliver_at.0))
+        {
+            LocalResult::Single(time) => time,
+            LocalResult::Ambiguous(earliest, _) => earliest,
+            LocalResult::None => return None,
+        };
+        let utc = local.with_timezone(&Utc);
+        (utc > now).then_some(utc)
     })
 }
 
@@ -442,5 +466,32 @@ mod tests {
             "Alice Smith"
         ));
         assert!(!assignee_matches(Some("bob"), "alice", "Alice"));
+    }
+}
+
+#[cfg(test)]
+mod delivery_time_tests {
+    use chrono::TimeZone;
+
+    use super::*;
+    use crate::model::{DeliveryTime, NotificationPreference};
+
+    #[test]
+    fn the_next_delivery_time_is_today_until_it_passes() {
+        let mut preference = NotificationPreference::new("alice");
+        preference.timezone = "Asia/Yerevan".parse().unwrap();
+        preference.deliver_at = "09:00".parse::<DeliveryTime>().unwrap();
+        // 04:00 UTC is 08:00 in Yerevan: today at 09:00 local (05:00 UTC).
+        let morning = Utc.with_ymd_and_hms(2026, 12, 16, 4, 0, 0).unwrap();
+        assert_eq!(
+            next_delivery_time(&preference, morning),
+            Some(Utc.with_ymd_and_hms(2026, 12, 16, 5, 0, 0).unwrap())
+        );
+        let on_time = Utc.with_ymd_and_hms(2026, 12, 16, 5, 0, 0).unwrap();
+        assert_eq!(
+            next_delivery_time(&preference, on_time),
+            Some(Utc.with_ymd_and_hms(2026, 12, 17, 5, 0, 0).unwrap()),
+            "strictly after now"
+        );
     }
 }

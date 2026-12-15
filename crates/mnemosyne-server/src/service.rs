@@ -19,7 +19,8 @@ use mnemosyne_llm::{ModelRouter, ProviderConfig, TaskRoute};
 use mnemosyne_notify::{
     CommitmentDue, DeliveryChannel, DeliveryReport, DeliverySettings, ManualReminderState,
     NotificationPreference, NotifyStorage, PreferenceSource, ScheduledEntry, TursoNotifyStore,
-    assignee_matches, deliver_pending, manual_event, next_scheduled, plan_reminder, plan_scheduled,
+    assignee_matches, deliver_pending, manual_event, next_delivery_time, next_scheduled,
+    plan_reminder, plan_scheduled,
 };
 use mnemosyne_okf::{Document, Frontmatter, OkfError, extract_links};
 use mnemosyne_policy::{
@@ -1648,6 +1649,7 @@ impl MnemosyneService {
             if principal.kind != PrincipalKind::User {
                 continue;
             }
+            let mut owes_commitments = false;
             for space_id in &self.runtime().space_ids {
                 if !preference.covers_space(space_id)
                     || !self
@@ -1668,6 +1670,7 @@ impl MnemosyneService {
                     ) {
                         continue;
                     }
+                    owes_commitments = true;
                     if let Some(event) = plan_reminder(commitment, &preference, now)
                         && runtime
                             .store
@@ -1714,6 +1717,10 @@ impl MnemosyneService {
                     next_wake =
                         earliest(next_wake, next_scheduled(entry, preference.timezone, now));
                 }
+            }
+            // Commitment reminders open at the delivery time: wake for it.
+            if owes_commitments {
+                next_wake = earliest(next_wake, next_delivery_time(&preference, now));
             }
         }
 

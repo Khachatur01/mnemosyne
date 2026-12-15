@@ -24,7 +24,7 @@ pub use model::{
     ReminderRecord, ReminderSchedule, ScheduledEntry, StoredPreference,
 };
 pub use planner::{
-    assignee_matches, event_id, manual_event, next_scheduled, plan_reminder, plan_scheduled,
-    reminder_event_id_for,
+    assignee_matches, event_id, manual_event, next_delivery_time, next_scheduled, plan_reminder,
+    plan_scheduled, reminder_event_id_for,
 };
 pub use store::{NotifyStorage, TursoNotifyStore};
