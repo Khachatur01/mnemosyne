@@ -76,7 +76,8 @@ impl Running {
 }
 
 /// A loopback OpenAI-compatible server: `/v1/models` lists one model and
-/// `/v1/embeddings` answers with the hashing test embedder.
+/// `/v1/embeddings` answers with the hashing test embedder, and
+/// `/v1/chat/completions` extracts nothing.
 async fn fake_embedding_server() -> String {
     async fn models() -> axum::Json<Value> {
         axum::Json(json!({ "data": [{ "id": "fake-embed" }] }))
@@ -99,9 +100,16 @@ async fn fake_embedding_server() -> String {
             .collect();
         axum::Json(json!({ "data": data }))
     }
+    async fn chat() -> axum::Json<Value> {
+        axum::Json(json!({
+            "model": "fake-chat",
+            "choices": [{ "finish_reason": "stop", "message": { "content": "{\"items\": []}" } }]
+        }))
+    }
     let router = axum::Router::new()
         .route("/v1/models", axum::routing::get(models))
-        .route("/v1/embeddings", axum::routing::post(embeddings));
+        .route("/v1/embeddings", axum::routing::post(embeddings))
+        .route("/v1/chat/completions", axum::routing::post(chat));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -320,7 +328,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         )
         .await;
     server
-        .act_ok(&admin, json!({ "action": "route_task", "task": "embed", "route": { "provider": "local", "model": "fake-embed" } }))
+        .act_ok(&admin, json!({ "action": "route_task", "task": "embed", "routes": [{ "provider": "local", "model": "fake-embed" }] }))
         .await;
     let (_, search) = server
         .post(&alice, "/v1/search", json!({ "query": "train" }))
@@ -335,7 +343,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         .await;
     let revision_before = server.get(&admin, "/v1/admin").await.1["revision"]["revision"].clone();
     let (status, refused) = server
-        .act(&admin, json!({ "action": "route_task", "task": "extract", "route": { "provider": "anthropic", "model": "claude-opus-5-5" } }))
+        .act(&admin, json!({ "action": "route_task", "task": "extract", "routes": [{ "provider": "anthropic", "model": "claude-opus-5-5" }] }))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert_eq!(
@@ -347,7 +355,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         .act_ok(&admin, json!({ "action": "put_model_provider", "name": "anthropic", "adapter": "anthropic", "api_key": { "set": "sk-ant-test-secret" } }))
         .await;
     server
-        .act_ok(&admin, json!({ "action": "route_task", "task": "extract", "route": { "provider": "anthropic", "model": "claude-opus-5-5" } }))
+        .act_ok(&admin, json!({ "action": "route_task", "task": "extract", "routes": [{ "provider": "anthropic", "model": "claude-opus-5-5" }] }))
         .await;
     let (status, _) = server
         .act(
@@ -364,7 +372,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     );
     assert!(!overview.to_string().contains("sk-ant-test-secret"));
     assert_eq!(
-        overview["settings"]["llm"]["tasks"]["extract"]["provider"],
+        overview["settings"]["llm"]["tasks"]["extract"][0]["provider"],
         "anthropic"
     );
 
@@ -1000,4 +1008,71 @@ async fn the_knowledge_graph_links_entries_in_readable_spaces() {
         server.get(anna, "/v1/graph?spaces=home").await.0,
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn a_task_falls_back_to_the_next_model_in_its_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    server
+        .act_ok(&admin, json!({ "action": "put_space", "space_id": "home" }))
+        .await;
+    // Nothing listens on port 9: the first provider always fails.
+    server
+        .act_ok(
+            &admin,
+            json!({ "action": "put_model_provider", "name": "down", "adapter": "openai-compatible", "base_url": "http://127.0.0.1:9/v1", "max_retries": 0, "timeout_seconds": 2 }),
+        )
+        .await;
+    let backup_url = fake_embedding_server().await;
+    server
+        .act_ok(
+            &admin,
+            json!({ "action": "put_model_provider", "name": "backup", "adapter": "openai-compatible", "base_url": backup_url }),
+        )
+        .await;
+    let outcome = server
+        .act_ok(
+            &admin,
+            json!({ "action": "route_task", "task": "extract", "routes": [
+                { "provider": "down", "model": "big" },
+                { "provider": "backup", "model": "fake-chat" }
+            ] }),
+        )
+        .await;
+    assert!(
+        outcome["summary"]
+            .as_str()
+            .unwrap()
+            .contains("`down` model `big`, then `backup` model `fake-chat`"),
+        "{outcome}"
+    );
+    let (_, overview) = server.get(&admin, "/v1/admin").await;
+    assert_eq!(
+        overview["settings"]["llm"]["tasks"]["extract"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let (status, report) = server
+        .post(
+            &admin,
+            "/v1/spaces/home/ingest",
+            json!({ "source_kind": "note", "source_reference": "fallback-test", "content": "We decided to take the train." }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["extracted_by"], "backup/fake-chat");
+
+    // A provider still listed as a fallback stays.
+    let (status, _) = server
+        .act(
+            &admin,
+            json!({ "action": "remove_model_provider", "name": "backup" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

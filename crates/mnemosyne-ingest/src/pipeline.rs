@@ -328,12 +328,6 @@ impl IngestPipeline {
 
         let source_label = source.source_label();
         let sources = vec![raw_source, source_label.clone()];
-        let provider_name = model
-            .describe()
-            .split('/')
-            .next()
-            .unwrap_or_default()
-            .to_owned();
         let catalog = self.entry_types();
         let extractable: Vec<ExtractableType<'_>> = catalog
             .extractable()
@@ -364,7 +358,7 @@ impl IngestPipeline {
                 text: part_text,
             });
             let response = model.complete(&request).await?;
-            let extracted_by = format!("{provider_name}/{}", response.model);
+            let extracted_by = format!("{}/{}", response.provider, response.model);
             report.extracted_by = Some(extracted_by.clone());
             let items = match parse_extraction(&response.text) {
                 Ok(items) => items,

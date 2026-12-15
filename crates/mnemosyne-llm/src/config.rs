@@ -178,42 +178,100 @@ impl ProviderConfig {
     }
 }
 
-/// Which provider and model serve each task. Unrouted tasks are unavailable.
+/// Which models serve each task. A chat task takes an ordered list: the
+/// first model that answers wins, the rest are fallbacks. `embed` takes one
+/// model, because vectors from different models cannot be compared. An empty
+/// list or no `embed` leaves the task unavailable.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskRoutes {
-    #[serde(default)]
-    pub extract: Option<TaskRoute>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub extract: Vec<TaskRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed: Option<TaskRoute>,
-    #[serde(default)]
-    pub summarize: Option<TaskRoute>,
-    #[serde(default)]
-    pub sensitive: Option<TaskRoute>,
-    #[serde(default)]
-    pub conflict_check: Option<TaskRoute>,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub summarize: Vec<TaskRoute>,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub sensitive: Vec<TaskRoute>,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub conflict_check: Vec<TaskRoute>,
+}
+
+/// Reads a route list, or one route as written before lists (or `null`).
+fn one_or_many<'de, D>(deserializer: D) -> Result<Vec<TaskRoute>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<TaskRoute>),
+        One(TaskRoute),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(route)) => vec![route],
+        Some(OneOrMany::Many(routes)) => routes,
+    })
 }
 
 impl TaskRoutes {
-    pub fn get(&self, task: LlmTask) -> Option<&TaskRoute> {
+    /// The routes of a chat task in order; `embed` gives its one route.
+    pub fn routes(&self, task: LlmTask) -> &[TaskRoute] {
         match task {
-            LlmTask::Extract => self.extract.as_ref(),
-            LlmTask::Embed => self.embed.as_ref(),
-            LlmTask::Summarize => self.summarize.as_ref(),
-            LlmTask::Sensitive => self.sensitive.as_ref(),
-            LlmTask::ConflictCheck => self.conflict_check.as_ref(),
+            LlmTask::Extract => &self.extract,
+            LlmTask::Embed => self.embed.as_slice(),
+            LlmTask::Summarize => &self.summarize,
+            LlmTask::Sensitive => &self.sensitive,
+            LlmTask::ConflictCheck => &self.conflict_check,
         }
     }
 
-    /// Routes `task` to `route`, or leaves it unrouted with `None`.
-    pub fn set(&mut self, task: LlmTask, route: Option<TaskRoute>) {
+    /// Routes `task` to `routes` in order; empty leaves it unrouted. For
+    /// `embed`, more than one route is refused.
+    pub fn set(&mut self, task: LlmTask, routes: Vec<TaskRoute>) -> Result<(), LlmError> {
         let slot = match task {
+            LlmTask::Embed => {
+                if routes.len() > 1 {
+                    return Err(LlmError::Config(
+                        "`embed` takes one model: vectors from different models cannot be compared"
+                            .to_owned(),
+                    ));
+                }
+                self.embed = routes.into_iter().next();
+                return Ok(());
+            }
             LlmTask::Extract => &mut self.extract,
-            LlmTask::Embed => &mut self.embed,
             LlmTask::Summarize => &mut self.summarize,
             LlmTask::Sensitive => &mut self.sensitive,
             LlmTask::ConflictCheck => &mut self.conflict_check,
         };
-        *slot = route;
+        *slot = routes;
+        Ok(())
+    }
+
+    /// Whether any task routes to `provider`.
+    pub fn uses_provider(&self, provider: &str) -> bool {
+        LlmTask::ALL.iter().any(|task| {
+            self.routes(*task)
+                .iter()
+                .any(|route| route.provider == provider)
+        })
     }
 }
 

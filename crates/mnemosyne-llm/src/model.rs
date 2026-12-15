@@ -20,7 +20,7 @@ pub enum LlmTask {
     Embed,
     /// Condense text (digests, index pages).
     Summarize,
-    /// Extraction for spaces marked sensitive; never falls back to another route.
+    /// Extraction for spaces marked sensitive; never borrows another task's models.
     Sensitive,
     /// Judge whether a proposal duplicates, refines or contradicts existing entries.
     ConflictCheck,
@@ -66,6 +66,8 @@ pub struct ChatRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatResponse {
     pub text: String,
+    /// The configured provider that answered (with fallbacks, not always the first).
+    pub provider: String,
     /// The model that produced the answer, as the provider reports it.
     pub model: String,
 }

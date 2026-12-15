@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::config::LlmConfig;
 use crate::error::LlmError;
-use crate::model::{ChatModel, EmbeddingModel, LlmTask};
+use crate::model::{ChatModel, ChatRequest, ChatResponse, EmbeddingModel, LlmFuture, LlmTask};
 
 const CHAT_TASKS: [LlmTask; 4] = [
     LlmTask::Extract,
@@ -11,6 +11,47 @@ const CHAT_TASKS: [LlmTask; 4] = [
     LlmTask::Sensitive,
     LlmTask::ConflictCheck,
 ];
+
+/// A task's models in order: each failure (an outage, an error status, a
+/// refusal, an answer cut short or malformed) passes the request to the next
+/// model, and the last failure is returned when none answers.
+struct FallbackChain {
+    task: LlmTask,
+    models: Vec<Arc<dyn ChatModel>>,
+}
+
+impl ChatModel for FallbackChain {
+    fn describe(&self) -> String {
+        self.models
+            .iter()
+            .map(|model| model.describe())
+            .collect::<Vec<_>>()
+            .join(", then ")
+    }
+
+    fn complete<'a>(&'a self, request: &'a ChatRequest) -> LlmFuture<'a, ChatResponse> {
+        Box::pin(async move {
+            let mut failure = None;
+            for (index, model) in self.models.iter().enumerate() {
+                match model.complete(request).await {
+                    Ok(response) => return Ok(response),
+                    Err(error) => {
+                        if let Some(next) = self.models.get(index + 1) {
+                            eprintln!(
+                                "task `{}`: {} failed ({error}); trying {}",
+                                self.task,
+                                model.describe(),
+                                next.describe()
+                            );
+                        }
+                        failure = Some(error);
+                    }
+                }
+            }
+            Err(failure.unwrap_or(LlmError::Unrouted(self.task)))
+        })
+    }
+}
 
 /// Resolves each task to the model configured for it.
 #[derive(Default, Clone)]
@@ -23,19 +64,26 @@ impl ModelRouter {
     pub fn from_config(config: &LlmConfig) -> Result<Self, LlmError> {
         let mut router = Self::default();
         for task in CHAT_TASKS {
-            let Some(route) = config.tasks.get(task) else {
-                continue;
+            let routes = config.tasks.routes(task);
+            let mut models = Vec::with_capacity(routes.len());
+            for route in routes {
+                let provider = config.providers.get(&route.provider).ok_or_else(|| {
+                    LlmError::Config(format!(
+                        "task `{task}` uses unknown provider `{}`",
+                        route.provider
+                    ))
+                })?;
+                models.push(provider.adapter.adapter().chat_model(
+                    &route.provider,
+                    provider,
+                    route,
+                )?);
+            }
+            let model: Arc<dyn ChatModel> = match models.len() {
+                0 => continue,
+                1 => models.remove(0),
+                _ => Arc::new(FallbackChain { task, models }),
             };
-            let provider = config.providers.get(&route.provider).ok_or_else(|| {
-                LlmError::Config(format!(
-                    "task `{task}` uses unknown provider `{}`",
-                    route.provider
-                ))
-            })?;
-            let model = provider
-                .adapter
-                .adapter()
-                .chat_model(&route.provider, provider, route)?;
             router.chat_models.insert(task, model);
         }
 
@@ -109,6 +157,49 @@ mod tests {
             router.chat_model(LlmTask::Sensitive),
             Err(LlmError::Unrouted(LlmTask::Sensitive))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_failing_model_passes_the_request_to_the_next() {
+        let chain = FallbackChain {
+            task: LlmTask::Extract,
+            models: vec![
+                Arc::new(ScriptedChatModel::new("down", [])),
+                Arc::new(ScriptedChatModel::new("backup", ["{}".to_owned()])),
+            ],
+        };
+        let request = ChatRequest {
+            system: String::new(),
+            user: String::new(),
+            json_schema: None,
+            max_tokens: None,
+        };
+        let response = chain.complete(&request).await.unwrap();
+        assert_eq!(response.provider, "backup");
+        assert_eq!(chain.describe(), "down, then backup");
+        assert!(
+            chain.complete(&request).await.is_err(),
+            "both are out of answers"
+        );
+    }
+
+    #[test]
+    fn embed_takes_one_model() {
+        let mut routes = crate::config::TaskRoutes::default();
+        let two = vec![TaskRoute::new("a", "x"), TaskRoute::new("b", "y")];
+        assert!(routes.set(LlmTask::Embed, two.clone()).is_err());
+        routes.set(LlmTask::Extract, two).unwrap();
+        assert_eq!(routes.routes(LlmTask::Extract).len(), 2);
+        assert!(routes.uses_provider("b"));
+        let old: crate::config::TaskRoutes = serde_json::from_value(
+            serde_json::json!({ "extract": { "provider": "a", "model": "x" }, "summarize": null }),
+        )
+        .unwrap();
+        assert_eq!(
+            old.extract.len(),
+            1,
+            "a single route reads as a list of one"
+        );
     }
 
     #[test]

@@ -426,6 +426,42 @@ mnemosyne-cli admin apply '{"action": "remove_membership", "space_id": "family",
 mnemosyne-cli admin apply '{"action": "remove_space", "space_id": "family"}'
 ```
 
+### Planning spaces
+
+A space is three things at once: an **access boundary** (memberships and tokens are per space), a **git repository** (its own history and backups), and a **privacy setting** (`sensitive` spaces use only the `sensitive` model route). Decide spaces by those three, never by topic.
+
+- **Split by audience.** Make a space for each group of people who should see the same things: `private` for you alone, `family` for the household, one per team or client whose members differ. If the same people would read both, it is one space.
+- **Split by sensitivity.** Health, money, legal papers or anything you would not send to a hosted model go in a space marked sensitive (such as `vault`), routed to a local model.
+- **Do not split by topic.** Topics belong to entry types, folders, titles and `[[wikilinks]]`. Search already spans all your spaces, while links and the graph work only inside a space. A `travel` space and a `cooking` space with the same readers just cut the links between them.
+- **Start with few spaces.** `private` plus one per real sharing need is enough for most people. Splitting later is easier than merging, because a split can follow a folder or type boundary.
+- **Choose ids that last.** Ids appear in tokens, links in chats, reminders and backups. Prefer `family` over `smiths-2026`, and `acme` over `project-phoenix` if the project name may change.
+- **Give each space its owner names** (Spaces → Settings), so extraction can tell the owner's statements from other people's in that circle.
+- **Keep agents narrow.** Give an AI agent `agent-only` in just the spaces it works in, and a token that names those spaces.
+
+### Restructuring later
+
+Needs change: a family grows, a project ends, a shared space should become two. What you can do now:
+
+| Change | How | Cost |
+|---|---|---|
+| Change who sees a space | Memberships and roles (Spaces → Members) | None; takes effect at once |
+| Retire a space | Remove it (memberships end; the repository stays), or keep it with readers only | None; adding it again later brings it back |
+| Rename a type's folder | Change the type (Admin → Entry types) | New entries go to the new folder; old entries stay where they are |
+| Move a space's repository | Move the folder, then `put_space` with the new `path` (or just restart, if it is under `spaces/<id>`) | None; history and members are kept |
+| Move, split or merge entries between spaces | By hand with git, below | Manual; links across the cut break |
+
+**Moving entries by hand.** The server is the only writer while it runs, but it re-indexes any space whose git history changed while it was stopped.
+
+1. Stop the service and back up the whole state directory (see [Backups](#backups)).
+2. For a new space, add it first (start, `put_space`, stop) so its repository exists.
+3. Copy the entry files to the same paths in the target repository and commit there; remove them in the source repository and commit there, saying where they went. To keep each file's history, use `git subtree split` or `git filter-repo` on the folder instead of copying.
+4. Fix links: a `[[path]]` that pointed into the other space now points at nothing. The graph shows such links as dashed "missing" nodes, which makes them easy to find.
+5. Start the service; both spaces are re-indexed. Then adjust memberships so the right people can read the new place.
+
+Know what moves with an entry and what does not. Its text, front matter and (with subtree or filter-repo) history move. Search results and the graph follow at once. A commitment that moves is a new entry to the reminder log, so a reminder already sent for its due date may be sent once more. The audit log keeps its old `space:path` targets, as history should.
+
+**Signs a space should split:** you keep wishing to share part of it with someone, or an agent needs only one corner of it. **Signs two should merge:** the same people read both, and you keep wanting to link across them.
+
 ### People
 
 Add users and agents, rename them, make users admins. Ids are lowercase and appear in git history and the audit log, so pick them once. Removing a principal ends their memberships and revokes their tokens. Guard rails: only users can be admins, the last admin cannot be demoted or removed, and you cannot remove yourself.
@@ -488,7 +524,7 @@ mnemosyne-cli admin apply '{"action": "remove_entry_type", "name": "concept"}'
 
 ### Models
 
-The service uses models for five **tasks**. Each task is routed to one **provider** and one **model**; a task with no route is unavailable.
+The service uses models for five **tasks**. Each task is routed to the **provider** and **model** that serve it; a task with no route is unavailable. A chat task (everything but `embed`) takes an ordered list: the first model is tried, and when it fails (down, an error status, a refusal, an answer cut short or malformed) the next one answers, and so on; the server log says when it falls back, and extracted entries record the model that actually answered. `embed` takes exactly one model, because vectors from different models cannot be compared. `conflict_check` and `summarize` with no models of their own use the `extract` list; `sensitive` never borrows another task's models.
 
 | Task | Used for | Without it |
 |---|---|---|
@@ -518,16 +554,19 @@ Examples:
 ```bash
 # A local server for everything, including sensitive spaces
 mnemosyne-cli admin apply '{"action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": "http://127.0.0.1:11434/v1"}'
-mnemosyne-cli admin apply '{"action": "route_task", "task": "extract", "route": {"provider": "local", "model": "llama3.1"}}'
-mnemosyne-cli admin apply '{"action": "route_task", "task": "sensitive", "route": {"provider": "local", "model": "llama3.1"}}'
-mnemosyne-cli admin apply '{"action": "route_task", "task": "embed", "route": {"provider": "local", "model": "nomic-embed-text"}}'
+mnemosyne-cli admin apply '{"action": "route_task", "task": "extract", "routes": [{"provider": "local", "model": "llama3.1"}]}'
+mnemosyne-cli admin apply '{"action": "route_task", "task": "sensitive", "routes": [{"provider": "local", "model": "llama3.1"}]}'
+mnemosyne-cli admin apply '{"action": "route_task", "task": "embed", "routes": [{"provider": "local", "model": "nomic-embed-text"}]}'
+
+# A hosted model first, the local one when it fails
+mnemosyne-cli admin apply '{"action": "route_task", "task": "extract", "routes": [{"provider": "cloud", "model": "claude-opus-5-5"}, {"provider": "local", "model": "llama3.1"}]}'
 
 # A hosted chat model for extraction and conflict checks
 mnemosyne-cli admin apply '{"action": "put_model_provider", "name": "cloud", "adapter": "anthropic", "api_key": {"set": "..."}}'
-mnemosyne-cli admin apply '{"action": "route_task", "task": "extract", "route": {"provider": "cloud", "model": "claude-opus-5-5", "reasoning_effort": "medium"}}'
+mnemosyne-cli admin apply '{"action": "route_task", "task": "extract", "routes": [{"provider": "cloud", "model": "claude-opus-5-5", "reasoning_effort": "medium"}]}'
 
 # Unroute a task, remove a provider
-mnemosyne-cli admin apply '{"action": "route_task", "task": "summarize", "route": null}'
+mnemosyne-cli admin apply '{"action": "route_task", "task": "summarize", "routes": []}'
 mnemosyne-cli admin apply '{"action": "remove_model_provider", "name": "local"}'
 ```
 
@@ -738,7 +777,7 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 | `revoke_token` | `token_id` |
 | `put_model_provider` | `name`, `adapter`, and what that adapter takes: `base_url?`, `api_key?`, `timeout_seconds?`, `max_retries?`, `options?` (`{key: true/false}`) |
 | `remove_model_provider` | `name` |
-| `route_task` | `task` (`extract`, `embed`, `summarize`, `sensitive`, `conflict_check`), `route`: `{provider, model, max_output_tokens?, reasoning_effort?, dimensions?}` or `null` |
+| `route_task` | `task` (`extract`, `embed`, `summarize`, `sensitive`, `conflict_check`), `routes`: a list of `{provider, model, max_output_tokens?, reasoning_effort?, dimensions?}` in the order to try them (at most one for `embed`; none to unroute) |
 | `put_channel` | `name`, `kind`: `log` (nothing else) or `webhook` with `url`, `timeout_seconds?`, `bearer_token?` |
 | `remove_channel` | `name` |
 | `set_reminder_schedule` | at least one of `tick_seconds`, `max_attempts`, `max_delivery_age_hours` (each 1 or more) |

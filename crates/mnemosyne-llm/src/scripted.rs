@@ -58,6 +58,7 @@ impl ChatModel for ScriptedChatModel {
                 })?;
             Ok(ChatResponse {
                 text: answer,
+                provider: self.name.clone(),
                 model: self.name.clone(),
             })
         })

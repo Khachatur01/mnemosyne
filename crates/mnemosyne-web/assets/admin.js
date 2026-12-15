@@ -43,7 +43,7 @@ const TASK_HINTS = {
   extract: "Turns ingested text into proposed entries.",
   embed: "Vectors for semantic search and duplicate detection. Changing it re-indexes every space.",
   summarize: "Digests and index pages.",
-  sensitive: "Extraction for spaces marked sensitive; never falls back to another route. Use a model you trust with private text.",
+  sensitive: "Extraction for spaces marked sensitive; never borrows the models of other tasks, so list only models you trust with private text.",
   conflict_check: "Decides whether a proposal duplicates, refines or contradicts existing entries.",
 };
 
@@ -864,22 +864,26 @@ function providerModels(name) {
   return providerModelLists.get(name);
 }
 
-/** A route form offering only providers that can serve the task, their models, and only the options their adapter supports. */
-function routeRow(overview, task) {
-  const route = overview.settings.llm.tasks[task];
+/** A task's routes in order, whether stored as a list (chat tasks) or one route (`embed`). */
+function taskRoutes(overview, task) {
+  const stored = overview.settings.llm.tasks[task];
+  if (!stored) {
+    return [];
+  }
+  return Array.isArray(stored) ? stored : [stored];
+}
+
+/** One model in a task's list: provider, model and the options its adapter takes. */
+function routeEditor(overview, task, capable, route) {
   const isEmbed = task === "embed";
-  const capable = Object.entries(overview.settings.llm.providers).filter(([, provider]) => {
-    const descriptor = adapterById(overview, provider.adapter);
-    return descriptor && (isEmbed ? descriptor.serves_embeddings : descriptor.serves_chat);
-  });
   const provider = select(
-    [["", "— not routed —"], ...capable.map(([name, config]) => [name, `${name} (${adapterById(overview, config.adapter).label})`])],
-    route ? route.provider : "",
+    capable.map(([name, config]) => [name, `${name} (${adapterById(overview, config.adapter).label})`]),
+    route ? route.provider : capable[0][0],
+    { "aria-label": "Provider" },
   );
   const modelSelect = element("select", { "aria-label": "Model" });
   const otherModel = textInput("", { maxlength: 300, placeholder: "Model name as the provider knows it", "aria-label": "Other model" });
   const modelHint = element("span", { class: "hint" });
-  const chosenModel = () => (modelSelect.value === OTHER_MODEL ? otherModel.value.trim() : modelSelect.value);
   const maxTokens = numberInput(route ? route.max_output_tokens : "", { min: 1, placeholder: "default" });
   const maxTokensLabel = labelled("Longest answer (tokens)", maxTokens);
   const effort = select([["", "default"], ...overview.catalog.reasoning_efforts.map((value) => [value, value])], route && route.reasoning_effort ? route.reasoning_effort : "");
@@ -890,7 +894,7 @@ function routeRow(overview, task) {
 
   const syncOther = () => {
     otherModel.hidden = modelSelect.value !== OTHER_MODEL;
-    otherModel.required = !otherModel.hidden && Boolean(provider.value);
+    otherModel.required = !otherModel.hidden;
   };
   modelSelect.addEventListener("change", syncOther);
 
@@ -921,64 +925,141 @@ function routeRow(overview, task) {
     modelHint.textContent = "";
     try {
       const listed = await providerModels(name);
-      // Embedding models first for the embed task; the provider lists both kinds.
+      // Embedding models first for the embed task; providers list both kinds.
       const models = isEmbed ? [...listed].sort((a, b) => Number(/embed/i.test(b)) - Number(/embed/i.test(a))) : listed;
       offer(models, models.length ? `${name} offers ${models.length} model${models.length === 1 ? "" : "s"}.` : `${name} listed no models; type one under Other.`);
     } catch (error) {
       offer([], `Could not ask ${name} for its models (${error.message}); type one under Other.`);
     }
   };
-
   const sync = () => {
-    const config = overview.settings.llm.providers[provider.value];
-    const descriptor = config ? adapterById(overview, config.adapter) : null;
-    if (descriptor) {
-      fillModels(provider.value);
-    } else {
-      asked += 1;
-      modelSelect.replaceChildren(element("option", { value: "" }, "—"));
-      modelSelect.disabled = true;
-      otherModel.hidden = true;
-      otherModel.required = false;
-      modelHint.textContent = "";
-    }
-    maxTokensLabel.hidden = !descriptor || isEmbed || !descriptor.max_output_tokens;
-    effortLabel.hidden = !descriptor || isEmbed || !descriptor.reasoning_effort;
-    dimensionsLabel.hidden = !descriptor || !isEmbed || !descriptor.dimensions;
+    const descriptor = adapterById(overview, overview.settings.llm.providers[provider.value].adapter);
+    fillModels(provider.value);
+    maxTokensLabel.hidden = isEmbed || !descriptor.max_output_tokens;
+    effortLabel.hidden = isEmbed || !descriptor.reasoning_effort;
+    dimensionsLabel.hidden = !isEmbed || !descriptor.dimensions;
     advanced.hidden = maxTokensLabel.hidden && effortLabel.hidden && dimensionsLabel.hidden;
   };
   provider.addEventListener("change", sync);
   sync();
 
+  const position = element("span", { class: "route-position" });
+  const buttons = element("div", { class: "actions" });
+  const container = element(
+    "li",
+    { class: "route-item" },
+    element("div", { class: "row" }, element("div", null, position, labelled("Provider", provider)), labelled("Model", element("div", { class: "stack" }, modelSelect, otherModel, modelHint))),
+    advanced,
+    buttons,
+  );
+  return {
+    container,
+    buttons,
+    position,
+    spec: () => {
+      const spec = { provider: provider.value, model: modelSelect.value === OTHER_MODEL ? otherModel.value.trim() : modelSelect.value };
+      if (!maxTokensLabel.hidden && maxTokens.value) {
+        spec.max_output_tokens = Number(maxTokens.value);
+      }
+      if (!effortLabel.hidden && effort.value) {
+        spec.reasoning_effort = effort.value;
+      }
+      if (!dimensionsLabel.hidden && dimensions.value) {
+        spec.dimensions = Number(dimensions.value);
+      }
+      return spec;
+    },
+  };
+}
+
+/** A task's models in order, only from providers that can serve it. Chat
+ *  tasks take fallbacks; `embed` takes one model. */
+function routeRow(overview, task) {
+  const routes = taskRoutes(overview, task);
+  const isEmbed = task === "embed";
+  const capable = Object.entries(overview.settings.llm.providers).filter(([, provider]) => {
+    const descriptor = adapterById(overview, provider.adapter);
+    return descriptor && (isEmbed ? descriptor.serves_embeddings : descriptor.serves_chat);
+  });
+  const routed = routes.map((route) => `${route.provider} · ${route.model}`);
+  const heading = element(
+    "h3",
+    null,
+    task,
+    " ",
+    routed.length ? badge(routed[0], "accent") : badge("not routed"),
+    routed.length > 1 ? badge(`+${routed.length - 1} fallback${routed.length > 2 ? "s" : ""}`) : null,
+  );
+  const hint = element("p", { class: "hint" }, TASK_HINTS[task] || "");
+  if (!capable.length) {
+    return element("article", { class: "card" }, heading, hint, element("p", { class: "hint" }, `No provider can serve this task yet; add one that ${isEmbed ? "makes embeddings" : "serves chat"}.`));
+  }
+
+  const list = element("ol", { class: "route-list" });
+  const editors = [];
+  const addButton = element("button", { type: "button", class: "small" });
+  const render = () => {
+    list.replaceChildren(...editors.map((editor) => editor.container));
+    editors.forEach((editor, index) => {
+      editor.position.textContent = isEmbed ? "" : index === 0 ? "First choice" : `Fallback ${index}`;
+      const move = (offset) => {
+        const [moved] = editors.splice(index, 1);
+        editors.splice(index + offset, 0, moved);
+        render();
+      };
+      editor.buttons.replaceChildren(
+        ...[
+        isEmbed ? null : element("button", { type: "button", class: "small", disabled: index === 0, title: "Try earlier", onclick: () => move(-1) }, "↑"),
+        isEmbed ? null : element("button", { type: "button", class: "small", disabled: index === editors.length - 1, title: "Try later", onclick: () => move(1) }, "↓"),
+        element(
+          "button",
+          {
+            type: "button",
+            class: "small danger",
+            onclick: () => {
+              editors.splice(index, 1);
+              render();
+            },
+          },
+          "Remove",
+        ),
+        ].filter(Boolean),
+      );
+    });
+    addButton.textContent = editors.length ? "Add a fallback model" : "Choose a model";
+    // `embed` holds one model: vectors from different models cannot be compared.
+    addButton.hidden = isEmbed && editors.length >= 1;
+  };
+  addButton.addEventListener("click", () => {
+    editors.push(routeEditor(overview, task, capable, null));
+    render();
+  });
+  for (const route of routes) {
+    if (overview.settings.llm.providers[route.provider]) {
+      editors.push(routeEditor(overview, task, capable, route));
+    }
+  }
+  render();
+
   return element(
     "article",
     { class: "card" },
-    element("h3", null, task, " ", route ? badge(`${route.provider} · ${route.model}`, "accent") : badge("not routed")),
-    element("p", { class: "hint" }, TASK_HINTS[task] || ""),
-    capable.length
-      ? actionForm(
-          { class: "stack" },
-          () => {
-            if (!provider.value) {
-              return { action: "route_task", task, route: null };
-            }
-            const routeSpec = { provider: provider.value, model: chosenModel() };
-            if (!maxTokensLabel.hidden && maxTokens.value) {
-              routeSpec.max_output_tokens = Number(maxTokens.value);
-            }
-            if (!effortLabel.hidden && effort.value) {
-              routeSpec.reasoning_effort = effort.value;
-            }
-            if (!dimensionsLabel.hidden && dimensions.value) {
-              routeSpec.dimensions = Number(dimensions.value);
-            }
-            return { action: "route_task", task, route: routeSpec };
-          },
-          "Save route",
-          element("div", { class: "row" }, labelled("Provider", provider), labelled("Model", element("div", { class: "stack" }, modelSelect, otherModel, modelHint))),
-          advanced,
-        )
-      : element("p", { class: "hint" }, `No provider can serve this task yet; add one that ${isEmbed ? "makes embeddings" : "serves chat"}.`),
+    heading,
+    hint,
+    element(
+      "p",
+      { class: "hint" },
+      isEmbed
+        ? "One model: vectors from different models cannot be compared, so there is no fallback."
+        : "Models are tried in order: when one fails (down, an error, a refusal, an answer cut short), the next one answers. No models leaves the task unavailable.",
+    ),
+    actionForm(
+      { class: "stack" },
+      () => ({ action: "route_task", task, routes: editors.map((editor) => editor.spec()) }),
+      "Save",
+      list,
+      element("div", { class: "actions" }, addButton),
+    ),
   );
 }
 
@@ -995,7 +1076,7 @@ function modelsTab(overview) {
     const messageArea = element("div");
     const descriptor = adapterById(overview, provider.adapter);
     const hasKey = overview.stored_secrets.includes(`provider:${name}:api_key`);
-    const routedTasks = overview.catalog.tasks.filter((task) => overview.settings.llm.tasks[task] && overview.settings.llm.tasks[task].provider === name);
+    const routedTasks = overview.catalog.tasks.filter((task) => taskRoutes(overview, task).some((route) => route.provider === name));
     return (
       element(
         "article",
@@ -1025,7 +1106,7 @@ function modelsTab(overview) {
     );
   }));
   parts.push(sectionCard("Add a provider", null, providerForm(overview, null, null)));
-  parts.push(element("h3", null, "Tasks"), element("p", { class: "hint" }, "Each kind of work goes to one provider and model. A task with no route is unavailable."));
+  parts.push(element("h3", null, "Tasks"), element("p", { class: "hint" }, "Each kind of work goes to the models you list for it, in order. A task with no model is unavailable."));
   for (const task of overview.catalog.tasks) {
     parts.push(routeRow(overview, task));
   }

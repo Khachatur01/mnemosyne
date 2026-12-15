@@ -346,7 +346,7 @@ duplicate_similarity = 0.93
         let parsed = ServerConfig::parse_toml(INGESTION_TOML).unwrap();
         assert!(parsed.spaces[0].sensitive);
         assert_eq!(parsed.spaces[0].owner_names, ["Khachatur", "Khach"]);
-        let extract = parsed.llm.tasks.extract.as_ref().unwrap();
+        let extract = &parsed.llm.tasks.extract[0];
         assert_eq!(extract.model, "claude-opus-5-5");
         assert_eq!(
             extract.reasoning_effort,

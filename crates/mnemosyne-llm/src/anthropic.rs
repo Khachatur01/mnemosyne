@@ -211,7 +211,11 @@ impl AnthropicChatModel {
             .and_then(Value::as_str)
             .unwrap_or(&self.model)
             .to_owned();
-        Ok(ChatResponse { text, model })
+        Ok(ChatResponse {
+            text,
+            provider: self.transport.provider_name.clone(),
+            model,
+        })
     }
 }
 

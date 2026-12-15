@@ -352,6 +352,61 @@ pub struct RouteSpec {
     pub dimensions: Option<NonZeroUsize>,
 }
 
+/// A task's models in order: the first that answers serves it, the rest are
+/// fallbacks. No models leaves the task unrouted; `embed` takes at most one,
+/// since vectors from different models cannot be compared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TaskRoutingFields", into = "TaskRoutingFields")]
+pub struct TaskRouting {
+    task: LlmTask,
+    routes: Vec<RouteSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskRoutingFields {
+    task: LlmTask,
+    #[serde(default)]
+    routes: Vec<RouteSpec>,
+}
+
+impl TryFrom<TaskRoutingFields> for TaskRouting {
+    type Error = String;
+
+    fn try_from(fields: TaskRoutingFields) -> Result<Self, Self::Error> {
+        if fields.task == LlmTask::Embed && fields.routes.len() > 1 {
+            return Err(
+                "`embed` takes one model: vectors from different models cannot be compared"
+                    .to_owned(),
+            );
+        }
+        for (index, route) in fields.routes.iter().enumerate() {
+            if fields.routes[..index]
+                .iter()
+                .any(|earlier| earlier.provider == route.provider && earlier.model == route.model)
+            {
+                return Err(format!(
+                    "`{}` model `{}` is listed twice",
+                    route.provider, route.model
+                ));
+            }
+        }
+        Ok(Self {
+            task: fields.task,
+            routes: fields.routes,
+        })
+    }
+}
+
+impl From<TaskRouting> for TaskRoutingFields {
+    fn from(routing: TaskRouting) -> Self {
+        Self {
+            task: routing.task,
+            routes: routing.routes,
+        }
+    }
+}
+
 impl From<RouteSpec> for TaskRoute {
     fn from(spec: RouteSpec) -> Self {
         let mut route = TaskRoute::new(spec.provider.as_str(), spec.model.as_str());
@@ -585,12 +640,9 @@ pub enum AdminAction {
     RemoveModelProvider {
         name: ProviderName,
     },
-    /// Routes a task to a provider and model; `route: null` leaves it unrouted.
-    RouteTask {
-        task: LlmTask,
-        #[serde(default)]
-        route: Option<RouteSpec>,
-    },
+    /// Routes a task to models in order (fallbacks after the first); no
+    /// `routes` leaves it unrouted.
+    RouteTask(TaskRouting),
     PutChannel(ChannelSpec),
     RemoveChannel {
         name: ChannelName,
@@ -1098,8 +1150,9 @@ impl MnemosyneService {
                                 settings
                                     .llm
                                     .tasks
-                                    .get(*task)
-                                    .is_some_and(|route| route.provider == name)
+                                    .routes(*task)
+                                    .iter()
+                                    .any(|route| route.provider == name)
                             })
                             .map(LlmTask::as_str)
                             .collect();
@@ -1120,18 +1173,23 @@ impl MnemosyneService {
                 Ok(config_outcome(summary, revision))
             }
 
-            AdminAction::RouteTask { task, route } => {
-                let summary = match &route {
-                    Some(route) => format!(
-                        "Route `{task}` to `{}` model `{}`",
-                        route.provider, route.model
-                    ),
-                    None => format!("Leave `{task}` unrouted"),
+            AdminAction::RouteTask(TaskRouting { task, routes }) => {
+                let named: Vec<String> = routes
+                    .iter()
+                    .map(|route| format!("`{}` model `{}`", route.provider, route.model))
+                    .collect();
+                let summary = if named.is_empty() {
+                    format!("Leave `{task}` unrouted")
+                } else {
+                    format!("Route `{task}` to {}", named.join(", then "))
                 };
                 let revision = self
                     .reconfigure(&actor_id, &summary, BTreeMap::new(), |settings| {
-                        settings.llm.tasks.set(task, route.map(TaskRoute::from));
-                        Ok(())
+                        settings
+                            .llm
+                            .tasks
+                            .set(task, routes.into_iter().map(TaskRoute::from).collect())
+                            .map_err(|error| invalid(error.to_string()))
                     })
                     .await?;
                 Ok(config_outcome(summary, revision))
@@ -1507,7 +1565,7 @@ fn action_target(action: &AdminAction) -> String {
         AdminAction::RevokeToken { token_id } => ("revoke_token", token_id.to_string()),
         AdminAction::PutModelProvider(spec) => ("put_model_provider", spec.name.to_string()),
         AdminAction::RemoveModelProvider { name } => ("remove_model_provider", name.to_string()),
-        AdminAction::RouteTask { task, .. } => ("route_task", task.to_string()),
+        AdminAction::RouteTask(routing) => ("route_task", routing.task.to_string()),
         AdminAction::PutChannel(spec) => ("put_channel", spec.name.to_string()),
         AdminAction::RemoveChannel { name } => ("remove_channel", name.to_string()),
         AdminAction::SetReminderSchedule(_) => ("set_reminder_schedule", String::new()),
@@ -1558,8 +1616,11 @@ mod tests {
             json!({"action": "set_ingest_settings", "settings": {"duplicate_similarity": 1.5}}),
             json!({"action": "set_ingest_settings", "settings": {"max_parts": 0}}),
             json!({"action": "set_committer", "name": "Memory", "email": "not an email"}),
-            json!({"action": "route_task", "task": "extract", "route": {"provider": "a", "model": " ", "reasoning_effort": "medium"}}),
-            json!({"action": "route_task", "task": "extract", "route": {"provider": "a", "model": "m", "reasoning_effort": "huge"}}),
+            json!({"action": "route_task", "task": "extract", "routes": [{"provider": "a", "model": " ", "reasoning_effort": "medium"}]}),
+            json!({"action": "route_task", "task": "extract", "routes": [{"provider": "a", "model": "m", "reasoning_effort": "huge"}]}),
+            json!({"action": "route_task", "task": "embed", "routes": [{"provider": "a", "model": "m"}, {"provider": "b", "model": "m"}]}),
+            json!({"action": "route_task", "task": "extract", "routes": [{"provider": "a", "model": "m"}, {"provider": "a", "model": "m"}]}),
+            json!({"action": "route_task", "task": "extract", "route": {"provider": "a", "model": "m"}}),
             json!({"action": "put_space", "space_id": "family", "owner_names": [""]}),
             json!({"action": "remove_space", "space_id": "family", "extra": 1}),
             json!({"action": "put_entry_type", "name": "howto", "folder": "../etc", "description": "x"}),

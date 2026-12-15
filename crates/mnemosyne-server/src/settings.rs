@@ -410,16 +410,15 @@ impl ServiceSettings {
             .map_err(|reason| ServerError::BadRequest(format!("provider `{name}`: {reason}")))?;
         }
         for task in LlmTask::ALL {
-            let Some(route) = self.llm.tasks.get(task) else {
-                continue;
-            };
-            let Some(provider) = self.llm.providers.get(&route.provider) else {
-                return invalid(format!(
-                    "task `{task}` uses provider `{}`, which is not defined",
-                    route.provider
-                ));
-            };
-            check_route(task, route, provider).map_err(ServerError::BadRequest)?;
+            for route in self.llm.tasks.routes(task) {
+                let Some(provider) = self.llm.providers.get(&route.provider) else {
+                    return invalid(format!(
+                        "task `{task}` uses provider `{}`, which is not defined",
+                        route.provider
+                    ));
+                };
+                check_route(task, route, provider).map_err(ServerError::BadRequest)?;
+            }
         }
 
         let mut channel_names = BTreeSet::new();
@@ -493,6 +492,6 @@ mod tests {
         .unwrap();
         assert_eq!(earlier.llm.providers.keys().collect::<Vec<_>>(), ["local"]);
         assert!(earlier.llm.tasks.embed.is_none());
-        assert_eq!(earlier.llm.tasks.extract.as_ref().unwrap().model, "qwen3");
+        assert_eq!(earlier.llm.tasks.extract[0].model, "qwen3");
     }
 }
