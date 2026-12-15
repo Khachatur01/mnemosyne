@@ -1,0 +1,164 @@
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use memory_core::SpaceId;
+use serde_json::json;
+
+use crate::api_types::{
+    CommitmentsQueryParams, EntryView, ListCommitmentsResponse, ListInboxResponse,
+    ReviewInboxRequest, ReviewInboxResponse, SearchRequest, SearchResponse, WriteInboxRequest,
+    WriteInboxResponse,
+};
+use crate::error::ServerError;
+use crate::service::MemoryService;
+
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw_header = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    if raw_header.len() >= 7 && raw_header[..7].eq_ignore_ascii_case("bearer ") {
+        Some(raw_header[7..].trim())
+    } else {
+        // Non-Bearer scheme: pass a short invalid marker so authentication fails
+        // closed with `MalformedToken` and records a denied audit event.
+        Some("!")
+    }
+}
+
+pub fn rest_routes() -> Router<Arc<MemoryService>> {
+    Router::new()
+        .route("/healthz", get(health_check))
+        .route("/v1/search", post(handle_search))
+        .route(
+            "/v1/spaces/{space_id}/entries/{*entry_path}",
+            get(handle_read_entry),
+        )
+        .route(
+            "/v1/spaces/{space_id}/inbox",
+            get(handle_list_inbox).post(handle_write_inbox),
+        )
+        .route(
+            "/v1/spaces/{space_id}/inbox/review",
+            post(handle_review_inbox),
+        )
+        .route("/v1/commitments", get(handle_list_commitments))
+        .route(
+            "/v1/spaces/{space_id}/commitments",
+            get(handle_list_space_commitments),
+        )
+}
+
+async fn health_check() -> Json<serde_json::Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn handle_search(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Json(request): Json<SearchRequest>,
+) -> Result<Json<SearchResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let response = service.search(token, request).await?;
+    Ok(Json(response))
+}
+
+async fn handle_read_entry(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Path((space_id, entry_path)): Path<(String, String)>,
+) -> Result<Json<EntryView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let trimmed_path = entry_path.trim_start_matches('/');
+    let entry = service.read_entry(token, &space_id, trimmed_path).await?;
+    Ok(Json(entry))
+}
+
+async fn handle_write_inbox(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Path(space_id): Path<String>,
+    Json(request): Json<WriteInboxRequest>,
+) -> Result<(StatusCode, Json<WriteInboxResponse>), ServerError> {
+    let token = extract_bearer_token(&headers);
+    let response = service.write_inbox(token, &space_id, request).await?;
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn handle_list_inbox(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Path(space_id): Path<String>,
+) -> Result<Json<ListInboxResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let response = service.list_inbox(token, &space_id).await?;
+    Ok(Json(response))
+}
+
+async fn handle_review_inbox(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Path(space_id): Path<String>,
+    Json(request): Json<ReviewInboxRequest>,
+) -> Result<Json<ReviewInboxResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let response = service.review_inbox(token, &space_id, request).await?;
+    Ok(Json(response))
+}
+
+async fn handle_list_commitments(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Query(params): Query<CommitmentsQueryParams>,
+) -> Result<Json<ListCommitmentsResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let mut requested = Vec::new();
+    if let Some(single) = params
+        .space
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        requested.push(SpaceId::new(single)?);
+    }
+    if let Some(csv) = params.spaces.as_deref() {
+        for raw_item in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = SpaceId::new(raw_item)?;
+            if !requested.contains(&parsed) {
+                requested.push(parsed);
+            }
+        }
+    }
+    let explicit_spaces = (!requested.is_empty()).then_some(requested.as_slice());
+    let response = service
+        .list_commitments(
+            token,
+            explicit_spaces,
+            params.include_inbox,
+            params.include_archived,
+            params.limit,
+        )
+        .await?;
+    Ok(Json(response))
+}
+
+async fn handle_list_space_commitments(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Path(raw_space_id): Path<String>,
+    Query(params): Query<CommitmentsQueryParams>,
+) -> Result<Json<ListCommitmentsResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let space_id = SpaceId::new(&raw_space_id)?;
+    let requested = [space_id];
+    let response = service
+        .list_commitments(
+            token,
+            Some(&requested),
+            params.include_inbox,
+            params.include_archived,
+            params.limit,
+        )
+        .await?;
+    Ok(Json(response))
+}

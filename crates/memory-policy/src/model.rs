@@ -1,0 +1,581 @@
+use std::collections::BTreeSet;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use memory_core::SpaceId;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::error::PolicyError;
+
+pub type BoxPolicyFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, PolicyError>> + Send + 'a>>;
+
+const SHA256_HEX_LENGTH: usize = 64;
+const MIN_RAW_TOKEN_LENGTH: usize = 12;
+
+/// Whether a principal represents a human user or an automated agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrincipalKind {
+    User,
+    Agent,
+}
+
+impl PrincipalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+impl fmt::Display for PrincipalKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PrincipalKind {
+    type Err = PolicyError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "user" => Ok(Self::User),
+            "agent" => Ok(Self::Agent),
+            other => Err(PolicyError::UnknownPrincipalKind(other.to_owned())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Principal {
+    pub principal_id: String,
+    pub display_name: String,
+    pub kind: PrincipalKind,
+}
+
+impl Principal {
+    pub fn new(
+        principal_id: impl Into<String>,
+        display_name: impl Into<String>,
+        kind: PrincipalKind,
+    ) -> Self {
+        Self {
+            principal_id: principal_id.into(),
+            display_name: display_name.into(),
+            kind,
+        }
+    }
+}
+
+/// Fine-grained operations gated by both token scopes and space roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Search,
+    Read,
+    ListCommitments,
+    WriteInbox,
+    ReviewInbox,
+    ManageSpace,
+}
+
+impl Operation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::Read => "read",
+            Self::ListCommitments => "list_commitments",
+            Self::WriteInbox => "write_inbox",
+            Self::ReviewInbox => "review_inbox",
+            Self::ManageSpace => "manage_space",
+        }
+    }
+
+    pub fn all() -> BTreeSet<Self> {
+        BTreeSet::from([
+            Self::Search,
+            Self::Read,
+            Self::ListCommitments,
+            Self::WriteInbox,
+            Self::ReviewInbox,
+            Self::ManageSpace,
+        ])
+    }
+
+    pub fn editor_default() -> BTreeSet<Self> {
+        BTreeSet::from([
+            Self::Search,
+            Self::Read,
+            Self::ListCommitments,
+            Self::WriteInbox,
+            Self::ReviewInbox,
+        ])
+    }
+
+    pub fn agent_default() -> BTreeSet<Self> {
+        BTreeSet::from([
+            Self::Search,
+            Self::Read,
+            Self::ListCommitments,
+            Self::WriteInbox,
+        ])
+    }
+
+    pub fn read_only() -> BTreeSet<Self> {
+        BTreeSet::from([Self::Search, Self::Read, Self::ListCommitments])
+    }
+}
+
+impl fmt::Display for Operation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Operation {
+    type Err = PolicyError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "search" => Ok(Self::Search),
+            "read" => Ok(Self::Read),
+            "list_commitments" => Ok(Self::ListCommitments),
+            "write_inbox" => Ok(Self::WriteInbox),
+            "review_inbox" => Ok(Self::ReviewInbox),
+            "manage_space" => Ok(Self::ManageSpace),
+            other => Err(PolicyError::UnknownOperation(other.to_owned())),
+        }
+    }
+}
+
+/// Space-level membership role (`owner`, `editor`, `reader`, `agent-only`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpaceRole {
+    Owner,
+    Editor,
+    Reader,
+    AgentOnly,
+}
+
+impl SpaceRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Editor => "editor",
+            Self::Reader => "reader",
+            Self::AgentOnly => "agent-only",
+        }
+    }
+
+    pub fn allows(self, operation: Operation) -> bool {
+        match self {
+            Self::Owner => true,
+            Self::Editor => matches!(
+                operation,
+                Operation::Search
+                    | Operation::Read
+                    | Operation::ListCommitments
+                    | Operation::WriteInbox
+                    | Operation::ReviewInbox
+            ),
+            Self::Reader => matches!(
+                operation,
+                Operation::Search | Operation::Read | Operation::ListCommitments
+            ),
+            Self::AgentOnly => matches!(
+                operation,
+                Operation::Search
+                    | Operation::Read
+                    | Operation::ListCommitments
+                    | Operation::WriteInbox
+            ),
+        }
+    }
+}
+
+impl fmt::Display for SpaceRole {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SpaceRole {
+    type Err = PolicyError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "owner" => Ok(Self::Owner),
+            "editor" => Ok(Self::Editor),
+            "reader" => Ok(Self::Reader),
+            "agent-only" => Ok(Self::AgentOnly),
+            other => Err(PolicyError::UnknownRole(other.to_owned())),
+        }
+    }
+}
+
+/// Computes the lowercase SHA-256 hex digest of a raw bearer token secret.
+pub fn hash_token_secret(raw_secret: &str) -> Result<String, PolicyError> {
+    let trimmed = raw_secret.trim();
+    if trimmed.len() < MIN_RAW_TOKEN_LENGTH {
+        return Err(PolicyError::InvalidTokenFormat(
+            "raw token must be at least 12 characters",
+        ));
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    Ok(encode_hex_lower(&digest))
+}
+
+/// Validates and normalizes a precomputed 64-character SHA-256 hex token digest.
+pub fn normalize_token_hash(hash_hex: &str) -> Result<String, PolicyError> {
+    let trimmed = hash_hex.trim().to_ascii_lowercase();
+    if trimmed.len() != SHA256_HEX_LENGTH
+        || !trimmed
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Err(PolicyError::InvalidTokenFormat(
+            "token hash must be a 64-character hexadecimal SHA-256 digest",
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Constant-time comparison between two hex digests so verification never leaks
+/// prefix length through timing differences.
+pub fn constant_time_hash_eq(left_hex: &str, right_hex: &str) -> bool {
+    left_hex.as_bytes().ct_eq(right_hex.as_bytes()).into()
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(HEX_DIGITS[(byte >> 4) as usize] as char);
+        output.push(HEX_DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+/// Input specification for registering a hashed, scoped API token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewToken {
+    pub token_id: String,
+    pub token_hash: String,
+    pub principal_id: String,
+    pub description: Option<String>,
+    pub allowed_spaces: BTreeSet<SpaceId>,
+    pub allowed_operations: BTreeSet<Operation>,
+}
+
+impl NewToken {
+    pub fn from_raw_secret(
+        token_id: impl Into<String>,
+        raw_secret: &str,
+        principal_id: impl Into<String>,
+        allowed_spaces: BTreeSet<SpaceId>,
+        allowed_operations: BTreeSet<Operation>,
+    ) -> Result<Self, PolicyError> {
+        let token_id = token_id.into();
+        if token_id.trim().is_empty() {
+            return Err(PolicyError::InvalidTokenFormat("token_id cannot be empty"));
+        }
+        let token_hash = hash_token_secret(raw_secret)?;
+        Ok(Self {
+            token_id,
+            token_hash,
+            principal_id: principal_id.into(),
+            description: None,
+            allowed_spaces,
+            allowed_operations,
+        })
+    }
+
+    pub fn from_token_hash(
+        token_id: impl Into<String>,
+        token_hash: &str,
+        principal_id: impl Into<String>,
+        allowed_spaces: BTreeSet<SpaceId>,
+        allowed_operations: BTreeSet<Operation>,
+    ) -> Result<Self, PolicyError> {
+        let token_id = token_id.into();
+        if token_id.trim().is_empty() {
+            return Err(PolicyError::InvalidTokenFormat("token_id cannot be empty"));
+        }
+        let normalized_hash = normalize_token_hash(token_hash)?;
+        Ok(Self {
+            token_id,
+            token_hash: normalized_hash,
+            principal_id: principal_id.into(),
+            description: None,
+            allowed_spaces,
+            allowed_operations,
+        })
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
+/// Stored metadata for a token (never includes any plaintext secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenMetadata {
+    pub token_id: String,
+    pub principal_id: String,
+    pub description: Option<String>,
+    pub allowed_spaces: BTreeSet<SpaceId>,
+    pub allowed_operations: BTreeSet<Operation>,
+    pub created_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl TokenMetadata {
+    pub fn is_revoked(&self) -> bool {
+        self.revoked_at.is_some()
+    }
+}
+
+/// Verified caller identity and token scopes produced by authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedToken {
+    pub token_id: String,
+    pub principal: Principal,
+    pub allowed_spaces: BTreeSet<SpaceId>,
+    pub allowed_operations: BTreeSet<Operation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOutcome {
+    Allowed,
+    Denied,
+}
+
+impl AuditOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Denied => "denied",
+        }
+    }
+}
+
+impl fmt::Display for AuditOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AuditOutcome {
+    type Err = PolicyError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "allowed" => Ok(Self::Allowed),
+            "denied" => Ok(Self::Denied),
+            other => Err(PolicyError::UnknownAuditOutcome(other.to_owned())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenialReason {
+    MissingToken,
+    MalformedToken,
+    InvalidToken,
+    RevokedToken,
+    UnknownPrincipal,
+    SpaceNotInTokenScope,
+    OperationNotInTokenScope,
+    NoSpaceMembership,
+    InsufficientRole,
+}
+
+impl DenialReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingToken => "missing_token",
+            Self::MalformedToken => "malformed_token",
+            Self::InvalidToken => "invalid_token",
+            Self::RevokedToken => "revoked_token",
+            Self::UnknownPrincipal => "unknown_principal",
+            Self::SpaceNotInTokenScope => "space_not_in_token_scope",
+            Self::OperationNotInTokenScope => "operation_not_in_token_scope",
+            Self::NoSpaceMembership => "no_space_membership",
+            Self::InsufficientRole => "insufficient_role",
+        }
+    }
+}
+
+impl fmt::Display for DenialReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAuditEvent {
+    pub token_id: Option<String>,
+    pub principal_id: Option<String>,
+    pub space_id: Option<SpaceId>,
+    pub operation: Operation,
+    pub target_path: Option<String>,
+    pub outcome: AuditOutcome,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub audit_id: i64,
+    pub occurred_at: String,
+    pub token_id: Option<String>,
+    pub principal_id: Option<String>,
+    pub space_id: Option<String>,
+    pub operation: Operation,
+    pub target_path: Option<String>,
+    pub outcome: AuditOutcome,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditQuery {
+    pub space_id: Option<SpaceId>,
+    pub token_id: Option<String>,
+    pub outcome: Option<AuditOutcome>,
+    pub limit: Option<usize>,
+}
+
+/// Storage and enforcement contract for tokens, space ACLs, and audit logs.
+pub trait PolicyStorage: Send + Sync {
+    fn migrate(&self) -> BoxPolicyFuture<'_, ()>;
+
+    fn upsert_principal<'a>(&'a self, principal: &'a Principal) -> BoxPolicyFuture<'a, ()>;
+
+    fn get_principal<'a>(&'a self, principal_id: &'a str)
+    -> BoxPolicyFuture<'a, Option<Principal>>;
+
+    fn set_membership<'a>(
+        &'a self,
+        space_id: &'a SpaceId,
+        principal_id: &'a str,
+        role: SpaceRole,
+    ) -> BoxPolicyFuture<'a, ()>;
+
+    fn remove_membership<'a>(
+        &'a self,
+        space_id: &'a SpaceId,
+        principal_id: &'a str,
+    ) -> BoxPolicyFuture<'a, ()>;
+
+    fn get_membership<'a>(
+        &'a self,
+        space_id: &'a SpaceId,
+        principal_id: &'a str,
+    ) -> BoxPolicyFuture<'a, Option<SpaceRole>>;
+
+    /// Issues or replaces a token definition (clears any previous revocation).
+    fn issue_token<'a>(&'a self, new_token: &'a NewToken) -> BoxPolicyFuture<'a, ()>;
+
+    /// Syncs a declaratively configured token while preserving `revoked_at` if
+    /// an operator previously revoked that `token_id`.
+    fn sync_bootstrap_token<'a>(&'a self, new_token: &'a NewToken) -> BoxPolicyFuture<'a, ()>;
+
+    /// Marks `token_id` revoked. Returns `true` if a token existed and is now revoked.
+    fn revoke_token<'a>(&'a self, token_id: &'a str) -> BoxPolicyFuture<'a, bool>;
+
+    fn get_token_metadata<'a>(
+        &'a self,
+        token_id: &'a str,
+    ) -> BoxPolicyFuture<'a, Option<TokenMetadata>>;
+
+    /// Authenticates a bearer secret. On failure, records a `denied` audit log entry.
+    fn authenticate<'a>(
+        &'a self,
+        raw_token: Option<&'a str>,
+        attempted_operation: Operation,
+        attempted_space: Option<&'a SpaceId>,
+        target_path: Option<&'a str>,
+    ) -> BoxPolicyFuture<'a, AuthenticatedToken>;
+
+    /// Verifies that `authenticated` may perform `operation` on `space_id` under
+    /// both token scopes and space role ACL, recording the audit log entry.
+    fn authorize_space<'a>(
+        &'a self,
+        authenticated: &'a AuthenticatedToken,
+        space_id: &'a SpaceId,
+        operation: Operation,
+        target_path: Option<&'a str>,
+    ) -> BoxPolicyFuture<'a, SpaceRole>;
+
+    /// Resolves and authorizes a multi-space operation:
+    /// - When `requested_spaces` is `Some(non_empty)`, EVERY requested space must be
+    ///   authorized (otherwise returns `AccessDenied` and audits the denied space).
+    /// - When `requested_spaces` is `None` or empty, returns the non-empty intersection
+    ///   of `configured_spaces`, `authenticated.allowed_spaces`, and spaces where the
+    ///   principal's role permits `operation`, recording an `allowed` audit entry per space.
+    fn authorize_spaces<'a>(
+        &'a self,
+        authenticated: &'a AuthenticatedToken,
+        requested_spaces: Option<&'a [SpaceId]>,
+        configured_spaces: &'a [SpaceId],
+        operation: Operation,
+        target_summary: Option<&'a str>,
+    ) -> BoxPolicyFuture<'a, Vec<SpaceId>>;
+
+    fn record_audit<'a>(&'a self, event: &'a NewAuditEvent) -> BoxPolicyFuture<'a, ()>;
+
+    fn query_audit_log<'a>(&'a self, query: &'a AuditQuery)
+    -> BoxPolicyFuture<'a, Vec<AuditEvent>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_capability_matrix_enforces_principle_of_least_privilege() {
+        for operation in Operation::all() {
+            assert!(SpaceRole::Owner.allows(operation));
+        }
+
+        assert!(SpaceRole::Editor.allows(Operation::ReviewInbox));
+        assert!(SpaceRole::Editor.allows(Operation::WriteInbox));
+        assert!(!SpaceRole::Editor.allows(Operation::ManageSpace));
+
+        assert!(SpaceRole::AgentOnly.allows(Operation::Search));
+        assert!(SpaceRole::AgentOnly.allows(Operation::Read));
+        assert!(SpaceRole::AgentOnly.allows(Operation::ListCommitments));
+        assert!(SpaceRole::AgentOnly.allows(Operation::WriteInbox));
+        assert!(!SpaceRole::AgentOnly.allows(Operation::ReviewInbox));
+        assert!(!SpaceRole::AgentOnly.allows(Operation::ManageSpace));
+
+        assert!(SpaceRole::Reader.allows(Operation::Search));
+        assert!(SpaceRole::Reader.allows(Operation::Read));
+        assert!(SpaceRole::Reader.allows(Operation::ListCommitments));
+        assert!(!SpaceRole::Reader.allows(Operation::WriteInbox));
+        assert!(!SpaceRole::Reader.allows(Operation::ReviewInbox));
+    }
+
+    #[test]
+    fn token_hashing_and_validation_reject_short_or_malformed_inputs() {
+        assert!(hash_token_secret("short").is_err());
+        let digest = hash_token_secret("mem_secret_token_alpha_12345").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            normalize_token_hash(&digest.to_uppercase()).unwrap(),
+            digest
+        );
+        assert!(constant_time_hash_eq(&digest, &digest));
+        assert!(!constant_time_hash_eq(&digest, &"0".repeat(64)));
+        assert!(normalize_token_hash("not-hex").is_err());
+    }
+}

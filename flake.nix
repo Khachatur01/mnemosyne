@@ -24,9 +24,18 @@
           "rust-src"
         ];
       };
+      memoryPackage = pkgs.callPackage ./deploy/package.nix {
+        inherit rustToolchain;
+      };
     in
     {
+      packages.${system} = {
+        default = memoryPackage;
+        memory = memoryPackage;
+      };
+
       checks.${system} = {
+        package = memoryPackage;
         workspace = pkgs.callPackage ./deploy/workspace-check.nix {
           inherit rustToolchain;
         };

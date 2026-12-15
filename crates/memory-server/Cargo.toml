@@ -1,0 +1,30 @@
+[package]
+name = "memory-server"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "memory-server"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+memory-core.workspace = true
+memory-index.workspace = true
+memory-okf.workspace = true
+memory-policy.workspace = true
+memory-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+memory-cli.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true

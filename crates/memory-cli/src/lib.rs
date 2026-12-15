@@ -1,0 +1,352 @@
+//! Typed REST client and CLI types for talking to `memory-server`.
+
+use std::collections::BTreeMap;
+
+use chrono::NaiveDate;
+use memory_core::{ClaimAttribution, SpaceId};
+use reqwest::{Client, Response};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    #[error("server returned HTTP {status} ({code}): {message}")]
+    HttpStatus {
+        status: u16,
+        code: String,
+        message: String,
+    },
+
+    #[error("HTTP transport error: {0}")]
+    Transport(#[from] reqwest::Error),
+
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("CLI configuration error: {0}")]
+    Config(String),
+}
+
+impl CliError {
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::HttpStatus { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WireErrorResponse {
+    code: String,
+    error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliSearchRequest {
+    pub query: String,
+    #[serde(default)]
+    pub spaces: Vec<SpaceId>,
+    #[serde(default)]
+    pub entry_types: Vec<String>,
+    #[serde(default)]
+    pub include_inbox: bool,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub as_of_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliSearchHit {
+    pub space_id: SpaceId,
+    pub path: String,
+    pub entry_type: String,
+    pub title: Option<String>,
+    pub status: String,
+    pub stale_after: Option<NaiveDate>,
+    pub snippet: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliSearchResponse {
+    pub spaces_searched: Vec<SpaceId>,
+    pub hits: Vec<CliSearchHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliEntryView {
+    pub space_id: SpaceId,
+    pub path: String,
+    pub entry_type: String,
+    pub title: Option<String>,
+    pub status: String,
+    pub stale_after: Option<NaiveDate>,
+    pub author: Option<String>,
+    pub attribution: Option<ClaimAttribution>,
+    pub sources: Vec<String>,
+    pub extra: BTreeMap<String, Value>,
+    pub body: String,
+    pub outgoing_links: Vec<String>,
+    pub backlinks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliWriteInboxRequest {
+    pub entry_type: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub attribution: Option<ClaimAttribution>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub stale_after: Option<NaiveDate>,
+    #[serde(default)]
+    pub due: Option<NaiveDate>,
+    #[serde(default)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliWriteInboxResponse {
+    pub space_id: SpaceId,
+    pub inbox_path: String,
+    pub target_path: String,
+    pub status: String,
+    pub attribution: ClaimAttribution,
+    pub sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliInboxItem {
+    pub path: String,
+    pub target_path: Option<String>,
+    pub entry_type: String,
+    pub title: Option<String>,
+    pub attribution: Option<ClaimAttribution>,
+    pub author: Option<String>,
+    pub sources: Vec<String>,
+    pub stale_after: Option<NaiveDate>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliListInboxResponse {
+    pub space_id: SpaceId,
+    pub items: Vec<CliInboxItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliReviewDecision {
+    Accept,
+    Reject,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliReviewInboxRequest {
+    pub inbox_path: String,
+    pub decision: CliReviewDecision,
+    #[serde(default)]
+    pub destination_path: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub entry_type: Option<String>,
+    #[serde(default)]
+    pub stale_after: Option<NaiveDate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliReviewInboxResponse {
+    pub space_id: SpaceId,
+    pub previous_path: String,
+    pub final_path: String,
+    pub status: String,
+    pub reviewed_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliCommitmentView {
+    pub space_id: SpaceId,
+    pub path: String,
+    pub title: Option<String>,
+    pub status: String,
+    pub due: Option<NaiveDate>,
+    pub stale_after: Option<NaiveDate>,
+    pub attribution: Option<ClaimAttribution>,
+    pub sources: Vec<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliListCommitmentsResponse {
+    pub spaces: Vec<SpaceId>,
+    pub commitments: Vec<CliCommitmentView>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryRestClient {
+    http: Client,
+    base_url: String,
+    bearer_token: String,
+}
+
+impl MemoryRestClient {
+    pub fn new(
+        base_url: impl Into<String>,
+        bearer_token: impl Into<String>,
+    ) -> Result<Self, CliError> {
+        let normalized_url = base_url.into().trim_end_matches('/').to_owned();
+        if normalized_url.is_empty() {
+            return Err(CliError::Config("server URL cannot be empty".to_owned()));
+        }
+        let token = bearer_token.into().trim().to_owned();
+        if token.is_empty() {
+            return Err(CliError::Config(
+                "bearer token is required (pass --token, --token-file, or MEMORY_TOKEN)".to_owned(),
+            ));
+        }
+        Ok(Self {
+            http: Client::new(),
+            base_url: normalized_url,
+            bearer_token: token,
+        })
+    }
+
+    pub async fn search(&self, request: &CliSearchRequest) -> Result<CliSearchResponse, CliError> {
+        let endpoint = format!("{}/v1/search", self.base_url);
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn read_entry(&self, space: &SpaceId, path: &str) -> Result<CliEntryView, CliError> {
+        let clean_path = path.trim_start_matches('/');
+        let endpoint = format!("{}/v1/spaces/{space}/entries/{clean_path}", self.base_url);
+        let response = self
+            .http
+            .get(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn write_inbox(
+        &self,
+        space: &SpaceId,
+        request: &CliWriteInboxRequest,
+    ) -> Result<CliWriteInboxResponse, CliError> {
+        let endpoint = format!("{}/v1/spaces/{space}/inbox", self.base_url);
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn list_inbox(&self, space: &SpaceId) -> Result<CliListInboxResponse, CliError> {
+        let endpoint = format!("{}/v1/spaces/{space}/inbox", self.base_url);
+        let response = self
+            .http
+            .get(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn review_inbox(
+        &self,
+        space: &SpaceId,
+        request: &CliReviewInboxRequest,
+    ) -> Result<CliReviewInboxResponse, CliError> {
+        let endpoint = format!("{}/v1/spaces/{space}/inbox/review", self.base_url);
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn list_commitments(
+        &self,
+        spaces: &[SpaceId],
+        include_inbox: bool,
+        include_archived: bool,
+        limit: Option<usize>,
+    ) -> Result<CliListCommitmentsResponse, CliError> {
+        let endpoint = format!("{}/v1/commitments", self.base_url);
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if !spaces.is_empty() {
+            let joined = spaces
+                .iter()
+                .map(SpaceId::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            query_pairs.push(("spaces", joined));
+        }
+        if include_inbox {
+            query_pairs.push(("include_inbox", "true".to_owned()));
+        }
+        if include_archived {
+            query_pairs.push(("include_archived", "true".to_owned()));
+        }
+        if let Some(max_items) = limit {
+            query_pairs.push(("limit", max_items.to_string()));
+        }
+
+        let response = self
+            .http
+            .get(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .query(&query_pairs)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+}
+
+async fn decode_json_response<T: DeserializeOwned>(response: Response) -> Result<T, CliError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response.json::<T>().await?);
+    }
+
+    let status_code = status.as_u16();
+    let body_bytes = response.bytes().await?;
+    if let Ok(wire_error) = serde_json::from_slice::<WireErrorResponse>(&body_bytes) {
+        Err(CliError::HttpStatus {
+            status: status_code,
+            code: wire_error.code,
+            message: wire_error.error,
+        })
+    } else {
+        let fallback_text = String::from_utf8_lossy(&body_bytes).into_owned();
+        Err(CliError::HttpStatus {
+            status: status_code,
+            code: "http_error".to_owned(),
+            message: fallback_text,
+        })
+    }
+}

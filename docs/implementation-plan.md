@@ -20,13 +20,13 @@ Builds on [`docs/architecture.md`](architecture.md).
 
 - **M0 — Foundations (Complete):** workspace, hermetic `nix flake check`, `memory-core`, `memory-okf` with property tests, `memory-store` with batch commits, `RawArchive`, and `hard_forget` git history/ODB erasure.
 - **M1 — Index and search (Complete):** Turso migrations (`migrations/0001_initial_index.sql`), `rebuild_space`, BM25 + vector hybrid ranking with lifecycle & `stale_after` weighting, wikilink/backlink neighborhood queries, delete-and-rebuild determinism benchmark.
-- **M2 — Access layer (Next):**
-  - Token auth (hashed, scoped, revocable), space ACL, Turso-backed audit log (`memory-policy`).
+- **M2 — Access layer (Complete):**
+  - Token auth (hashed, scoped, revocable), space ACL, Turso-backed audit log (`memory-policy`, `migrations/0002_policy_and_audit.sql`).
   - REST API: search, read, write to inbox, review inbox, list commitments (`memory-server`).
   - MCP over HTTP exposing: `search`, `read`, `remember`, `list_commitments`, `review_inbox`.
   - CLI over REST (`memory-cli`) + `deploy/package.nix`.
-  - *Done when:* a token for space A cannot read space B (negative tests for every endpoint), and MCP clients can call the MCP tools against a local instance.
-- **M3 — Ingestion and review:** raw archive -> normalize -> LLM extraction with source quotes -> hash & semantic dedupe -> conflict marking -> inbox review (accept, edit, reject, merge) + MCP `remember` push.
+  - *Verified:* negative cross-space ACL tests on every REST endpoint and MCP tool, plus end-to-end MCP Streamable HTTP & disposable index rebuild integration tests.
+- **M3 — Ingestion and review (Next):** raw archive -> normalize -> LLM extraction with source quotes -> hash & semantic dedupe -> conflict marking -> inbox review (accept, edit, reject, merge) + MCP `remember` push.
 - **M4 — Commitments and reminders:** commitment due dates, scheduler emitting channel-agnostic reminder events, pluggable delivery trait + per-user preference.
 - **M5 — Telegram:** bot adapter (inbound capture & inbox review, explicit user link step) + history connector.
 - **M6 — Deploy to the ephen VPS:** NixOS module (`deploy/memory.nix`), VM test (`deploy/vm-test.nix`), `infrastructure` wiring behind Caddy, encrypted backups, rate limiting.
