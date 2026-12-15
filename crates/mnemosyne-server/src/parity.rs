@@ -1,0 +1,106 @@
+//! REST and MCP must offer the same functions. Both call `MnemosyneService`,
+//! so the checks and answers already agree; these tests make sure neither
+//! interface gains a function the other lacks.
+
+/// Every REST path, the MCP tools that cover it, and why when none does.
+const REST_TO_MCP: &[(&str, &[&str])] = &[
+    ("/healthz", &[]),
+    ("/v1/session", &["whoami"]),
+    ("/v1/search", &["search"]),
+    ("/v1/spaces/{space_id}/entries/{*entry_path}", &["read"]),
+    ("/v1/spaces/{space_id}/inbox", &["review_inbox", "remember"]),
+    ("/v1/spaces/{space_id}/inbox/review", &["review_inbox"]),
+    ("/v1/spaces/{space_id}/ingest", &["ingest"]),
+    ("/v1/commitments", &["list_commitments"]),
+    ("/v1/spaces/{space_id}/commitments", &["list_commitments"]),
+    (
+        "/v1/spaces/{space_id}/commitments/complete",
+        &["complete_commitment"],
+    ),
+    ("/v1/notifications/preferences", &["reminder_settings"]),
+    ("/v1/reminders", &["list_reminders"]),
+    ("/v1/admin", &["admin_overview"]),
+    ("/v1/admin/actions", &["administer"]),
+    ("/v1/admin/history", &["admin_history"]),
+    ("/v1/admin/audit", &["audit_log"]),
+];
+
+/// REST paths with no MCP counterpart on purpose.
+const REST_ONLY: &[(&str, &str)] = &[("/healthz", "liveness probe for monitoring, no data")];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{REST_ONLY, REST_TO_MCP};
+
+    /// Route paths registered in `rest.rs`, read from its source.
+    fn rest_paths() -> BTreeSet<String> {
+        let source = include_str!("rest.rs");
+        let routes = source
+            .split("pub fn rest_routes()")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("rest_routes() in rest.rs");
+        routes
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|literal| literal.starts_with('/'))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn mcp_tools() -> BTreeSet<String> {
+        crate::mcp::tool_definitions()
+            .as_array()
+            .expect("tool list")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("tool name").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn every_rest_route_has_an_mcp_tool() {
+        let mapped: BTreeSet<String> = REST_TO_MCP
+            .iter()
+            .map(|(path, _)| (*path).to_owned())
+            .collect();
+        let routes = rest_paths();
+        assert!(routes.len() >= 15, "parsed routes: {routes:?}");
+        assert_eq!(
+            routes, mapped,
+            "a REST route was added or removed: map it to MCP tools in parity.rs"
+        );
+
+        let tools = mcp_tools();
+        for (path, covering_tools) in REST_TO_MCP {
+            if covering_tools.is_empty() {
+                assert!(
+                    REST_ONLY.iter().any(|(only, _)| only == path),
+                    "`{path}` has no MCP tool and is not listed as REST-only"
+                );
+            }
+            for tool in *covering_tools {
+                assert!(
+                    tools.contains(*tool),
+                    "`{path}` maps to missing MCP tool `{tool}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_mcp_tool_has_a_rest_route() {
+        let covered: BTreeSet<&str> = REST_TO_MCP
+            .iter()
+            .flat_map(|(_, tools)| tools.iter().copied())
+            .collect();
+        for tool in mcp_tools() {
+            assert!(
+                covered.contains(tool.as_str()),
+                "MCP tool `{tool}` has no REST route in parity.rs"
+            );
+        }
+    }
+}

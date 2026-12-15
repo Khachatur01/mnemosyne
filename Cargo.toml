@@ -1,17 +1,17 @@
 [workspace]
 members = [
-  "crates/memory-core",
-  "crates/memory-config",
-  "crates/memory-okf",
-  "crates/memory-store",
-  "crates/memory-index",
-  "crates/memory-llm",
-  "crates/memory-ingest",
-  "crates/memory-notify",
-  "crates/memory-policy",
-  "crates/memory-server",
-  "crates/memory-cli",
-  "crates/memory-web",
+  "crates/mnemosyne-core",
+  "crates/mnemosyne-config",
+  "crates/mnemosyne-okf",
+  "crates/mnemosyne-store",
+  "crates/mnemosyne-index",
+  "crates/mnemosyne-llm",
+  "crates/mnemosyne-ingest",
+  "crates/mnemosyne-notify",
+  "crates/mnemosyne-policy",
+  "crates/mnemosyne-server",
+  "crates/mnemosyne-cli",
+  "crates/mnemosyne-web",
 ]
 resolver = "3"
 
@@ -41,15 +41,15 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 toml = "0.8"
 turso = { version = "0.8.4", default-features = false }
 
-memory-core = { path = "crates/memory-core" }
-memory-config = { path = "crates/memory-config" }
-memory-okf = { path = "crates/memory-okf" }
-memory-store = { path = "crates/memory-store" }
-memory-index = { path = "crates/memory-index" }
-memory-llm = { path = "crates/memory-llm" }
-memory-ingest = { path = "crates/memory-ingest" }
-memory-notify = { path = "crates/memory-notify" }
-memory-policy = { path = "crates/memory-policy" }
-memory-server = { path = "crates/memory-server" }
-memory-cli = { path = "crates/memory-cli" }
-memory-web = { path = "crates/memory-web" }
+mnemosyne-core = { path = "crates/mnemosyne-core" }
+mnemosyne-config = { path = "crates/mnemosyne-config" }
+mnemosyne-okf = { path = "crates/mnemosyne-okf" }
+mnemosyne-store = { path = "crates/mnemosyne-store" }
+mnemosyne-index = { path = "crates/mnemosyne-index" }
+mnemosyne-llm = { path = "crates/mnemosyne-llm" }
+mnemosyne-ingest = { path = "crates/mnemosyne-ingest" }
+mnemosyne-notify = { path = "crates/mnemosyne-notify" }
+mnemosyne-policy = { path = "crates/mnemosyne-policy" }
+mnemosyne-server = { path = "crates/mnemosyne-server" }
+mnemosyne-cli = { path = "crates/mnemosyne-cli" }
+mnemosyne-web = { path = "crates/mnemosyne-web" }

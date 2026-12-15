@@ -13,7 +13,7 @@ let
   root = ../.;
 in
 rustPlatform.buildRustPackage {
-  pname = "memory-workspace-check";
+  pname = "mnemosyne-workspace-check";
   version = "0.1.0";
 
   src = lib.fileset.toSource {

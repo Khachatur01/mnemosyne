@@ -1,4 +1,4 @@
-# Memory Service: Architecture
+# Mnemosyne: Architecture
 
 ## 1. Guiding principles
 1. **Files are the source of truth, and the index is disposable.** OKF Markdown in git is canonical. Everything else (search, vectors, graph) is a rebuildable cache.

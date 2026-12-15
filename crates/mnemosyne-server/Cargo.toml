@@ -1,0 +1,36 @@
+[package]
+name = "mnemosyne-server"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "mnemosyne-server"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+mnemosyne-config.workspace = true
+mnemosyne-core.workspace = true
+mnemosyne-index.workspace = true
+mnemosyne-ingest.workspace = true
+mnemosyne-llm.workspace = true
+mnemosyne-notify.workspace = true
+mnemosyne-okf.workspace = true
+mnemosyne-policy.workspace = true
+mnemosyne-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+mnemosyne-cli.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true

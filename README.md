@@ -1,4 +1,4 @@
-# Memory
+# Mnemosyne
 
 An always-on memory and knowledge-sharing service, written in Rust.
 
@@ -9,7 +9,9 @@ Knowledge lives as [OKF](docs/architecture.md) Markdown files (YAML frontmatter)
 - **Spaces are the security boundary.** Each space is its own repository; tokens are scoped to spaces and operations, and every decision is written to an audit log.
 - **Commitments and reminders.** Entries of type `commitment` carry a `due` date, an optional `assignee` and a `completed` date. A scheduler reminds each user in their own timezone, through the channels they choose.
 
-Clients reach it over a REST API, over MCP (Streamable HTTP at `/mcp`) for AI agents, through `memory-cli`, and through `memory-web`, an optional web UI that runs as its own program.
+Clients reach it over a REST API, over MCP (Streamable HTTP at `/mcp`) for AI agents, through `mnemosyne-cli`, and through `mnemosyne-web`, an optional web UI that runs as its own program.
+
+How to set it up and use it, step by step: [`docs/user-guide.md`](docs/user-guide.md).
 
 ## Status
 
@@ -21,19 +23,19 @@ The toolchain comes from the Nix flake:
 
 ```bash
 nix develop                     # Rust stable, clippy, rustfmt, git, cmake
-cargo build --release           # target/release/memory-server, memory-cli, memory-web
+cargo build --release           # target/release/mnemosyne-server, mnemosyne-cli, mnemosyne-web
 nix build                       # or: package all three into ./result/bin
 ```
 
 ## Run
 
-`memory-server` needs only a state directory and an address. Everything else is configuration it keeps in that directory and changes through its admin API: from the web UI, `memory-cli admin`, REST `/v1/admin` or the MCP tool `administer`. There is no configuration file.
+`mnemosyne-server` needs only a state directory and an address. Everything else is configuration it keeps in that directory and changes through its admin API: from the web UI, `mnemosyne-cli admin`, REST `/v1/admin` or the MCP tool `administer`. There is no configuration file.
 
 ```bash
-memory-server --state-dir /var/lib/memory --listen 127.0.0.1:8080   # or MEMORY_STATE_DIR, MEMORY_LISTEN
+mnemosyne-server --state-dir /var/lib/mnemosyne --listen 127.0.0.1:8080   # or MNEMOSYNE_STATE_DIR, MNEMOSYNE_LISTEN
 ```
 
-On first start the server creates an `admin` user and writes its token to `<state-dir>/admin.token` (mode 0640). Sign in with it, then add spaces, people, tokens, models and reminder channels. Repositories already in `<state-dir>/spaces/` are adopted as spaces. If every admin token is lost, stop the server and run `memory-server --state-dir … reset-admin-token`.
+On first start the server creates an `admin` user and writes its token to `<state-dir>/admin.token` (mode 0640). Sign in with it, then add spaces, people, tokens, models and reminder channels. Repositories already in `<state-dir>/spaces/` are adopted as spaces. If every admin token is lost, stop the server and run `mnemosyne-server --state-dir … reset-admin-token`.
 
 The state directory holds:
 
@@ -53,83 +55,85 @@ The state directory holds:
 |---|---|
 | Spaces | Id, repository path (default `spaces/<id>`), `sensitive` (extraction uses only the `sensitive` model route), the names the owner goes by in sources. Removing a space ends access to it; the repository stays on disk |
 | People | Users and agents (AI clients); which users are admins. Only users can be admins; the last admin cannot be removed |
-| Memberships | Each person's role per space: `owner`, `editor`, `reader` or `agent-only` |
+| Roles | What each role may do inside a space. `owner` is built in; `editor`, `reader` and `agent-only` are defaults you may change, and you add your own |
+| Memberships | Each person's role per space |
+| Entry types | Custom types (name, folder, description) besides the built-in ones; the description guides extraction |
 | Tokens | Which operations a token allows, in which spaces (or all spaces the holder belongs to, including future ones). The secret is shown once; the server keeps only its hash |
-| Models | Providers (`anthropic`, `openai-compatible` such as Ollama or vLLM, or the offline `hashing` embedder) with optional API keys, and which provider and model serves each task: `extract`, `embed`, `summarize`, `sensitive`, `conflict_check`. Changing the embedder re-indexes every space |
+| Models | Providers, each reached through an adapter (this build: `openai-compatible` for hosted or local servers such as Ollama, `anthropic`, and the offline `hashing` embedder), and which provider and model serves each task: `extract`, `embed`, `summarize`, `sensitive`, `conflict_check`. The service uses only generic options (answer length, reasoning effort, vector size); each adapter maps them and declares what it takes, so a provider is one module to add or replace. Changing the embedder re-indexes every space |
 | Reminders | Delivery channels (`log` to the server journal, `webhook` with an optional bearer token) and the scheduler: tick interval, delivery attempts, give-up age |
 | General | The git identity for the service's commits, and the ingestion limits and similarity thresholds |
 
-Every change is checked before it is stored: a change that cannot be put to use (a provider without its API key, a webhook without a URL, a space path inside the service's own state) is refused and nothing is written. Accepted changes apply at once, without a restart, and are recorded as a new revision; two admins editing at once cannot overwrite each other.
+Every request is checked when it is read: identifiers, URLs, emails and numbers have types that only hold valid values, and each choice (a review decision, a token scope, an adapter, a channel kind) has its own shape, so combinations that cannot work are refused with a 400 naming the field. Every change is also checked before it is stored: a change that cannot be put to use (a provider without its API key, a webhook without a URL, a space path inside the service's own state) is refused and nothing is written. Accepted changes apply at once, without a restart, and are recorded as a new revision; two admins editing at once cannot overwrite each other.
 
-A request must pass two checks: the token must allow the space and the operation, and the principal's role in that space must allow the operation. The operations are `search`, `read`, `list_commitments`, `write_inbox`, `review_inbox`, `update_commitment`, `manage_notifications` (a user's own reminder settings) and `administer` (admins only).
+A request must pass two checks: the token must allow the space and the operation, and the principal's role in that space (a role is data: a set of operations) must allow the operation. The operations are `search`, `read`, `list_commitments`, `write_inbox`, `review_inbox`, `update_commitment`, `manage_notifications` (a user's own reminder settings) and `administer` (admins only).
 ## CLI
 
-`memory-cli` talks to the REST API. Set `MEMORY_URL` (default `http://127.0.0.1:8080`) and `MEMORY_TOKEN` or `MEMORY_TOKEN_FILE`; add `--json` for raw responses.
+`mnemosyne-cli` talks to the REST API. Set `MNEMOSYNE_URL` (default `http://127.0.0.1:8080`) and `MNEMOSYNE_TOKEN` or `MNEMOSYNE_TOKEN_FILE`; add `--json` for raw responses.
 
 ```bash
-memory-cli search "dentist appointment" --space private
-memory-cli read private people/bob.md
+mnemosyne-cli search "dentist appointment" --space private
+mnemosyne-cli read private people/bob.md
 
-memory-cli remember --space private --type commitment \
+mnemosyne-cli remember --space private --type commitment \
   --title "Renew passport" --body "Before the March trip." --due 2027-02-01
-memory-cli ingest --space private --format chat-json export.json --owner Alice
+mnemosyne-cli ingest --space private --format chat-json export.json --owner Alice
 
-memory-cli inbox list private
-memory-cli inbox accept private inbox/renew-passport.md
-memory-cli inbox merge private inbox/bob-moved.md --into people/bob.md
-memory-cli inbox reject private inbox/noise.md
+mnemosyne-cli inbox list private
+mnemosyne-cli inbox accept private inbox/renew-passport.md
+mnemosyne-cli inbox merge private inbox/bob-moved.md --into people/bob.md
+mnemosyne-cli inbox reject private inbox/noise.md
 
-memory-cli commitments                     # open ones, soonest due first
-memory-cli complete private commitments/renew-passport.md
-memory-cli complete private commitments/renew-passport.md --reopen
+mnemosyne-cli commitments                     # open ones, soonest due first
+mnemosyne-cli complete private commitments/renew-passport.md
+mnemosyne-cli complete private commitments/renew-passport.md --reopen
 
-memory-cli notify show
-memory-cli notify set --lead-days 7,1 --at 08:30 --timezone Europe/Berlin
-memory-cli reminders
-memory-cli whoami                          # your spaces, roles and permitted operations
+mnemosyne-cli notify show
+mnemosyne-cli notify set --lead-days 7,1 --at 08:30 --timezone Europe/Berlin
+mnemosyne-cli reminders
+mnemosyne-cli whoami                          # your spaces, roles and permitted operations
 
 # admins
-memory-cli admin show                      # spaces, people, tokens, models, channels
-memory-cli admin apply '{"action": "put_space", "space_id": "family"}'
-memory-cli admin apply '{"action": "issue_token", "principal_id": "anna", "all_spaces": true, "operations": ["search", "read"]}'
-memory-cli admin history
-memory-cli admin audit --denied
+mnemosyne-cli admin show                      # spaces, people, tokens, models, channels
+mnemosyne-cli admin apply '{"action": "put_space", "space_id": "family"}'
+mnemosyne-cli admin apply '{"action": "issue_token", "principal_id": "anna", "all_spaces": true, "operations": ["search", "read"]}'
+mnemosyne-cli admin history
+mnemosyne-cli admin audit --denied
 ```
 
 Entry types are `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept` and `sensitive`; any other type name is kept as a custom type.
 
 ## Web UI
 
-`memory-web` is a separate, optional program. It serves a single-page app and passes the app's `/api/v1/*` calls through to `memory-server`, so the server needs no CORS and the browser talks to one origin:
+`mnemosyne-web` is a separate, optional program. It serves a single-page app and passes the app's `/api/v1/*` calls through to `mnemosyne-server`, so the server needs no CORS and the browser talks to one origin:
 
 ```bash
-memory-web --listen 127.0.0.1:8081 --upstream http://127.0.0.1:8080
+mnemosyne-web --listen 127.0.0.1:8081 --upstream http://127.0.0.1:8080
 ```
 
-Sign in with a token (the first one is `admin.token`). The app shows only what that token and your roles allow: search and read entries (Markdown with wikilinks and backlinks), review the inbox (accept, edit, merge, reject, with source quotes and conflicts), list and complete commitments, propose entries, ingest text or files, see your reminders, and change your reminder settings. Admins also get an Administration section with a tab for each area above, plus the configuration history and the audit log. The token stays in the browser tab (or in local storage if you tick "keep me signed in"); `memory-web` keeps no state and holds no secrets. Pages carry a strict content security policy, and entry text is never inserted as HTML.
+Sign in with a token (the first one is `admin.token`). The app shows only what that token and your roles allow: search and read entries (Markdown with wikilinks and backlinks), review the inbox (accept, edit, merge, reject, with source quotes and conflicts), list and complete commitments, propose entries, ingest text or files, see your reminders, and change your reminder settings. Admins also get an Administration section with a tab for each area above, plus the configuration history and the audit log. The token stays in the browser tab (or in local storage if you tick "keep me signed in"); `mnemosyne-web` keeps no state and holds no secrets. Pages carry a strict content security policy, and entry text is never inserted as HTML.
 
-`memory-web` takes `--timeout-seconds` (300; ingestion waits for the model) and `--max-body-bytes` (8 MiB). Each flag can also be set from the environment: `MEMORY_WEB_LISTEN`, `MEMORY_URL`, `MEMORY_WEB_TIMEOUT_SECONDS` and `MEMORY_WEB_MAX_BODY_BYTES`.
+`mnemosyne-web` takes `--timeout-seconds` (300; ingestion waits for the model) and `--max-body-bytes` (8 MiB). Each flag can also be set from the environment: `MNEMOSYNE_WEB_LISTEN`, `MNEMOSYNE_URL`, `MNEMOSYNE_WEB_TIMEOUT_SECONDS` and `MNEMOSYNE_WEB_MAX_BODY_BYTES`.
 
 ## NixOS
 
-The flake exports a module that runs `memory-server` as a hardened system service with its state in `/var/lib/memory`, and optionally `memory-web`. Nix says only where the service runs; its configuration is made through the admin API.
+The flake exports a module that runs `mnemosyne-server` as a hardened system service with its state in `/var/lib/mnemosyne`, and optionally `mnemosyne-web`. Nix says only where the service runs; its configuration is made through the admin API.
 
 ```nix
 {
-  inputs.memory.url = "git+file:///path/to/memory";   # or a git remote
+  inputs.mnemosyne.url = "git+file:///path/to/mnemosyne";   # or a git remote
 
   # in a NixOS configuration:
-  imports = [ inputs.memory.nixosModules.default ];
-  services.memory = {
+  imports = [ inputs.mnemosyne.nixosModules.default ];
+  services.mnemosyne = {
     enable = true;
     listenAddress = "127.0.0.1:8080";
     web.enable = true;                # http://127.0.0.1:8081
   };
-  users.users.me.extraGroups = [ "memory" ];   # read /var/lib/memory/admin.token
+  users.users.me.extraGroups = [ "mnemosyne" ];   # read /var/lib/mnemosyne/admin.token
 }
 ```
 
-`memory-cli` is installed with `MEMORY_URL` set. The service can write only under `/var/lib/memory`; list other directories for space repositories in `extraWritablePaths`. `nix build .#checks.x86_64-linux.vm` boots both services in a VM and configures them entirely through the admin API.
+`mnemosyne-cli` is installed with `MNEMOSYNE_URL` set. The service can write only under `/var/lib/mnemosyne`; list other directories for space repositories in `extraWritablePaths`. `nix build .#checks.x86_64-linux.vm` boots both services in a VM and configures them entirely through the admin API.
 ## API
 
 All endpoints except `/healthz` need `Authorization: Bearer <token>`.
@@ -151,28 +155,28 @@ All endpoints except `/healthz` need `Authorization: Bearer <token>`.
 | `POST` | `/v1/admin/actions` | Admins: one change, such as `{"action": "put_space", "space_id": "family"}` |
 | `GET` | `/v1/admin/history`, `/v1/admin/audit` | Admins: configuration revisions; the audit log |
 
-The MCP endpoint `/mcp` serves the tools `search`, `read`, `remember`, `ingest`, `list_commitments`, `complete_commitment` and `review_inbox`, and for admins `admin_overview`, `administer`, `admin_history` and `audit_log`, with the same tokens and checks.
+The MCP endpoint `/mcp` serves the tools `search`, `read`, `remember`, `ingest`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings` and `list_reminders`, and for admins `admin_overview`, `administer`, `admin_history` and `audit_log`, with the same tokens and checks. Every REST function has an MCP tool and the other way round (only `/healthz` is REST-only); a test in `crates/mnemosyne-server/src/parity.rs` fails when a route is added without its counterpart.
 
-The admin actions are `put_space`, `remove_space`, `put_principal`, `remove_principal`, `set_membership`, `remove_membership`, `issue_token`, `revoke_token`, `put_model_provider`, `remove_model_provider`, `route_task`, `put_channel`, `remove_channel`, `set_reminder_schedule`, `set_ingest_settings` and `set_committer`; the MCP `administer` tool describes the fields of each. Secrets go in as `"api_key": {"set": "..."}` (or `"clear"`) and never come back out.
+The admin actions are `put_space`, `remove_space`, `put_principal`, `remove_principal`, `put_role`, `remove_role`, `set_membership`, `remove_membership`, `issue_token`, `revoke_token`, `put_entry_type`, `remove_entry_type`, `put_model_provider`, `remove_model_provider`, `route_task`, `put_channel`, `remove_channel`, `set_reminder_schedule`, `set_ingest_settings` and `set_committer`; the MCP `administer` tool describes the fields of each. Secrets go in as `"api_key": {"set": "..."}` (or `"clear"`) and never come back out.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `crates/memory-core` | Domain types: spaces, entry kinds, lifecycle, claim attribution (no I/O) |
-| `crates/memory-okf` | Parse and render OKF Markdown, wikilinks; unknown frontmatter keys survive a round trip |
-| `crates/memory-store` | Git-backed spaces: batch commits, archive, `hard_forget`, raw source archive |
-| `crates/memory-index` | Turso index: full-text, vectors, link graph, rebuilds |
-| `crates/memory-llm` | Routes each model task to a provider (Anthropic, OpenAI-compatible, local hashing embedder) |
-| `crates/memory-ingest` | Ingestion pipeline: secret scan, extraction with verified quotes, dedupe, conflict check |
-| `crates/memory-policy` | Tokens, roles, authorization, audit log |
-| `crates/memory-config` | Versioned configuration revisions and secrets sealed with the master key (`config.turso`) |
-| `crates/memory-notify` | Reminder planner, reminder and delivery log, delivery channels, preferences |
-| `crates/memory-server` | `memory-server`: REST, MCP, admin API, live reconfiguration, reminder scheduler |
-| `crates/memory-cli` | `memory-cli` |
-| `crates/memory-web` | `memory-web`: the web UI (static app in `assets/`, no build step) and its API pass-through |
+| `crates/mnemosyne-core` | Domain types: spaces, entry kinds, lifecycle, claim attribution (no I/O) |
+| `crates/mnemosyne-okf` | Parse and render OKF Markdown, wikilinks; unknown frontmatter keys survive a round trip |
+| `crates/mnemosyne-store` | Git-backed spaces: batch commits, archive, `hard_forget`, raw source archive |
+| `crates/mnemosyne-index` | Turso index: full-text, vectors, link graph, rebuilds |
+| `crates/mnemosyne-llm` | Routes each model task to a provider (Anthropic, OpenAI-compatible, local hashing embedder) |
+| `crates/mnemosyne-ingest` | Ingestion pipeline: secret scan, extraction with verified quotes, dedupe, conflict check |
+| `crates/mnemosyne-policy` | Tokens, roles, authorization, audit log |
+| `crates/mnemosyne-config` | Versioned configuration revisions and secrets sealed with the master key (`config.turso`) |
+| `crates/mnemosyne-notify` | Reminder planner, reminder and delivery log, delivery channels, preferences |
+| `crates/mnemosyne-server` | `mnemosyne-server`: REST, MCP, admin API, live reconfiguration, reminder scheduler |
+| `crates/mnemosyne-cli` | `mnemosyne-cli` |
+| `crates/mnemosyne-web` | `mnemosyne-web`: the web UI (static app in `assets/`, no build step) and its API pass-through |
 | `migrations/` | SQL migrations for the Turso databases |
-| `deploy/` | Nix package, NixOS module (`memory.nix`), VM test, hermetic workspace check |
+| `deploy/` | Nix package, NixOS module (`mnemosyne.nix`), VM test, hermetic workspace check |
 | `docs/` | Architecture and implementation plan |
 
 ## Development

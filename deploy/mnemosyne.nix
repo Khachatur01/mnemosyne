@@ -1,0 +1,177 @@
+# NixOS module: `mnemosyne-server` as a hardened system service, and the
+# optional `mnemosyne-web` UI in front of it.
+#
+# Nix only says where the service runs. Its configuration (spaces, people,
+# tokens, models, reminder channels) lives in /var/lib/mnemosyne and changes
+# through the admin API: the web UI, REST `/v1/admin`, MCP `administer` or
+# `mnemosyne-cli admin`. On first start the server creates an `admin` user and
+# writes its token to /var/lib/mnemosyne/admin.token, readable by the `mnemosyne`
+# group.
+{
+  config,
+  lib,
+  ...
+}:
+let
+  cfg = config.services.mnemosyne;
+  stateDirectory = "/var/lib/mnemosyne";
+
+  hardening = {
+    CapabilityBoundingSet = "";
+    LockPersonality = true;
+    MemoryDenyWriteExecute = true;
+    NoNewPrivileges = true;
+    PrivateDevices = true;
+    PrivateTmp = true;
+    ProtectClock = true;
+    ProtectControlGroups = true;
+    ProtectHome = true;
+    ProtectHostname = true;
+    ProtectKernelLogs = true;
+    ProtectKernelModules = true;
+    ProtectKernelTunables = true;
+    ProtectProc = "invisible";
+    ProtectSystem = "strict";
+    RestrictAddressFamilies = [
+      "AF_INET"
+      "AF_INET6"
+      "AF_UNIX"
+    ];
+    RestrictNamespaces = true;
+    RestrictRealtime = true;
+    RestrictSUIDSGID = true;
+    SystemCallArchitectures = "native";
+    SystemCallFilter = [
+      "@system-service"
+      "~@privileged"
+    ];
+  };
+in
+{
+  options.services.mnemosyne = {
+    enable = lib.mkEnableOption "Mnemosyne, the memory and knowledge service (mnemosyne-server)";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      description = "Package providing `mnemosyne-server`, `mnemosyne-cli` and `mnemosyne-web`.";
+    };
+
+    listenAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1:8080";
+      description = "Address and port mnemosyne-server listens on.";
+    };
+
+    extraWritablePaths = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "/srv/notes" ];
+      description = ''
+        Directories outside ${stateDirectory} where spaces may keep their
+        repositories. The service can write nowhere else.
+      '';
+    };
+
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        Environment file, for providers or channels configured to read a
+        secret from a variable (`api_key_env`, `bearer_token_env`). Secrets
+        entered through the admin API need nothing here.
+      '';
+    };
+
+    installCli = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Put `mnemosyne-cli` on the system path and point `MNEMOSYNE_URL` at the server.";
+    };
+
+    url = lib.mkOption {
+      type = lib.types.str;
+      default = "http://${cfg.listenAddress}";
+      defaultText = lib.literalExpression ''"http://''${listenAddress}"'';
+      description = "URL clients on this host use to reach the server.";
+    };
+
+    web = {
+      enable = lib.mkEnableOption "the Mnemosyne web UI (mnemosyne-web)";
+
+      listenAddress = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1:8081";
+        description = "Address and port mnemosyne-web listens on.";
+      };
+
+      upstream = lib.mkOption {
+        type = lib.types.str;
+        default = cfg.url;
+        defaultText = lib.literalExpression "config.services.mnemosyne.url";
+        description = "URL of mnemosyne-server, as seen from mnemosyne-web.";
+      };
+
+      timeoutSeconds = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 300;
+        description = "Seconds one API call may take (ingestion waits for the model).";
+      };
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    users.users.mnemosyne = {
+      isSystemUser = true;
+      group = "mnemosyne";
+      home = stateDirectory;
+      description = "Mnemosyne memory and knowledge service";
+    };
+    users.groups.mnemosyne = { };
+
+    environment.systemPackages = lib.mkIf cfg.installCli [ cfg.package ];
+    environment.sessionVariables = lib.mkIf cfg.installCli { MNEMOSYNE_URL = cfg.url; };
+
+    systemd.services.mnemosyne = {
+      description = "Mnemosyne memory and knowledge service";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      environment = {
+        HOME = stateDirectory;
+        MNEMOSYNE_STATE_DIR = stateDirectory;
+        MNEMOSYNE_LISTEN = cfg.listenAddress;
+      };
+      serviceConfig = hardening // {
+        Type = "simple";
+        User = "mnemosyne";
+        Group = "mnemosyne";
+        ExecStart = "${cfg.package}/bin/mnemosyne-server";
+        EnvironmentFile = lib.mkIf (cfg.environmentFile != null) [ cfg.environmentFile ];
+        Restart = "on-failure";
+        RestartSec = 5;
+        StateDirectory = "mnemosyne";
+        StateDirectoryMode = "0750";
+        UMask = "0077";
+        ReadWritePaths = map (path: "-${path}") cfg.extraWritablePaths;
+      };
+    };
+
+    systemd.services.mnemosyne-web = lib.mkIf cfg.web.enable {
+      description = "Mnemosyne web UI";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "mnemosyne.service" ];
+      environment = {
+        MNEMOSYNE_WEB_LISTEN = cfg.web.listenAddress;
+        MNEMOSYNE_URL = cfg.web.upstream;
+        MNEMOSYNE_WEB_TIMEOUT_SECONDS = toString cfg.web.timeoutSeconds;
+      };
+      serviceConfig = hardening // {
+        Type = "simple";
+        DynamicUser = true;
+        ExecStart = "${cfg.package}/bin/mnemosyne-web";
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
+  };
+}

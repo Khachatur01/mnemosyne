@@ -1,0 +1,22 @@
+[package]
+name = "mnemosyne-ingest"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+chrono.workspace = true
+mnemosyne-core.workspace = true
+mnemosyne-index.workspace = true
+mnemosyne-llm.workspace = true
+mnemosyne-okf.workspace = true
+mnemosyne-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

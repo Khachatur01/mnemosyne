@@ -1495,200 +1495,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "memory-cli"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "clap",
- "memory-core",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "memory-config"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "chrono",
- "getrandom 0.3.4",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "turso",
-]
-
-[[package]]
-name = "memory-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "memory-index"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "memory-core",
- "memory-okf",
- "memory-store",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "turso",
-]
-
-[[package]]
-name = "memory-ingest"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "memory-core",
- "memory-index",
- "memory-llm",
- "memory-okf",
- "memory-store",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "memory-llm"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "memory-notify"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "chrono-tz",
- "memory-core",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "turso",
-]
-
-[[package]]
-name = "memory-okf"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "proptest",
- "serde",
- "serde_yaml_ng",
- "thiserror",
-]
-
-[[package]]
-name = "memory-policy"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "getrandom 0.3.4",
- "memory-core",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tempfile",
- "thiserror",
- "tokio",
- "turso",
-]
-
-[[package]]
-name = "memory-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "chrono-tz",
- "clap",
- "getrandom 0.3.4",
- "memory-cli",
- "memory-config",
- "memory-core",
- "memory-index",
- "memory-ingest",
- "memory-llm",
- "memory-notify",
- "memory-okf",
- "memory-policy",
- "memory-store",
- "reqwest",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "memory-store"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "git2",
- "memory-core",
- "memory-okf",
- "proptest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "memory-web"
-version = "0.1.0"
-dependencies = [
- "axum",
- "clap",
- "memory-core",
- "memory-policy",
- "memory-server",
- "reqwest",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "miette"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1731,6 +1537,201 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mnemosyne-cli"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "mnemosyne-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "mnemosyne-config"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "chrono",
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "turso",
+]
+
+[[package]]
+name = "mnemosyne-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "mnemosyne-index"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "mnemosyne-core",
+ "mnemosyne-okf",
+ "mnemosyne-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "turso",
+]
+
+[[package]]
+name = "mnemosyne-ingest"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "mnemosyne-core",
+ "mnemosyne-index",
+ "mnemosyne-llm",
+ "mnemosyne-okf",
+ "mnemosyne-store",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "mnemosyne-llm"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "mnemosyne-notify"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "mnemosyne-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "turso",
+]
+
+[[package]]
+name = "mnemosyne-okf"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "proptest",
+ "serde",
+ "serde_yaml_ng",
+ "thiserror",
+]
+
+[[package]]
+name = "mnemosyne-policy"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "getrandom 0.3.4",
+ "mnemosyne-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "turso",
+]
+
+[[package]]
+name = "mnemosyne-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "getrandom 0.3.4",
+ "mnemosyne-cli",
+ "mnemosyne-config",
+ "mnemosyne-core",
+ "mnemosyne-index",
+ "mnemosyne-ingest",
+ "mnemosyne-llm",
+ "mnemosyne-notify",
+ "mnemosyne-okf",
+ "mnemosyne-policy",
+ "mnemosyne-store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "mnemosyne-store"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "git2",
+ "mnemosyne-core",
+ "mnemosyne-okf",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "mnemosyne-web"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "mnemosyne-core",
+ "mnemosyne-policy",
+ "mnemosyne-server",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

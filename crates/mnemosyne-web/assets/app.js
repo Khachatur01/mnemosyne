@@ -1,0 +1,1952 @@
+// Mnemosyne web UI: a single-page app over the mnemosyne-server REST API, reached
+// through mnemosyne-web's `api/` pass-through. Entry bodies, titles and model
+// output are untrusted, so all content is added as text nodes or through
+// `element()`; nothing is assigned to `innerHTML`.
+"use strict";
+
+const TOKEN_KEY = "mnemosyne.token";
+// The most lead days a reminder setting may have (the server's limit).
+const MAX_LEAD_DAYS = 8;
+const ATTRIBUTIONS = {
+  "stated-by-owner": "stated by owner",
+  "stated-by-other": "stated by someone else",
+  "ai-inferred": "inferred by AI",
+};
+
+const state = {
+  token: null,
+  session: null,
+  flash: null,
+  renderGeneration: 0,
+};
+
+// ---------------------------------------------------------------------------
+// Storage
+
+function readStoredToken() {
+  try {
+    return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function storeToken(token, keepSignedIn) {
+  try {
+    sessionStorage.setItem(TOKEN_KEY, token);
+    if (keepSignedIn) {
+      localStorage.setItem(TOKEN_KEY, token);
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+    }
+  } catch {
+    // Storage may be unavailable (private mode); the session lasts until reload.
+  }
+}
+
+function forgetToken() {
+  try {
+    sessionStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // Nothing stored.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DOM
+
+const PROPERTY_ATTRIBUTES = new Set([
+  "value",
+  "checked",
+  "disabled",
+  "selected",
+  "required",
+  "multiple",
+  "hidden",
+  "autofocus",
+]);
+
+/** Builds an element; string children become text nodes. */
+function element(tag, attributes, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes || {})) {
+    if (value === undefined || value === null || value === false) {
+      continue;
+    }
+    if (name.startsWith("on") && typeof value === "function") {
+      node.addEventListener(name.slice(2), value);
+    } else if (name === "class") {
+      node.className = value;
+    } else if (PROPERTY_ATTRIBUTES.has(name)) {
+      node[name] = value;
+    } else {
+      node.setAttribute(name, value === true ? "" : String(value));
+    }
+  }
+  appendChildren(node, children);
+  return node;
+}
+
+function appendChildren(parent, children) {
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) {
+      continue;
+    }
+    parent.append(child instanceof Node ? child : String(child));
+  }
+}
+
+function badge(text, tone) {
+  return element("span", { class: tone ? `badge ${tone}` : "badge" }, text);
+}
+
+function notice(tone, ...children) {
+  return element("div", { class: `notice ${tone}`, role: tone === "error" ? "alert" : "status" }, ...children);
+}
+
+function spinnerNotice(text) {
+  return notice("info", element("span", { class: "spinner", "aria-hidden": "true" }), text);
+}
+
+function emptyState(text) {
+  return element("p", { class: "empty" }, text);
+}
+
+function labelled(labelText, control, hint) {
+  return element("label", null, labelText, hint ? element("span", { class: "hint" }, hint) : null, control);
+}
+
+function checkbox(labelText, checked, attributes) {
+  const input = element("input", { type: "checkbox", checked, ...attributes });
+  return { input, label: element("label", { class: "check" }, input, labelText) };
+}
+
+function select(options, selectedValue, attributes) {
+  return element(
+    "select",
+    attributes,
+    options.map(([value, text]) => element("option", { value, selected: value === selectedValue }, text)),
+  );
+}
+
+/** Runs `action` with `button` disabled, showing errors in `messageArea`. */
+async function busy(button, messageArea, action) {
+  button.disabled = true;
+  if (messageArea) {
+    messageArea.replaceChildren();
+  }
+  try {
+    await action();
+  } catch (error) {
+    if (messageArea) {
+      messageArea.replaceChildren(errorNotice(error));
+    } else {
+      setFlash("error", describeError(error));
+      render();
+    }
+  } finally {
+    button.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+
+function entryPathSegments(path) {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
+
+function entryHref(spaceId, path) {
+  return `#/entry/${encodeURIComponent(spaceId)}/${entryPathSegments(path)}`;
+}
+
+function routeHref(name, parameters) {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(parameters || {})) {
+    if (value !== undefined && value !== null && value !== "" && value !== false) {
+      query.set(key, value === true ? "1" : String(value));
+    }
+  }
+  const queryText = query.toString();
+  return `#/${name}${queryText ? `?${queryText}` : ""}`;
+}
+
+function currentRoute() {
+  const raw = location.hash.replace(/^#\/?/, "");
+  const [pathPart, queryPart] = raw.split("?", 2);
+  const segments = pathPart
+    .split("/")
+    .filter((segment) => segment !== "")
+    .map((segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return segment;
+      }
+    });
+  return {
+    name: segments[0] || "",
+    segments: segments.slice(1),
+    query: new URLSearchParams(queryPart || ""),
+  };
+}
+
+function navigate(href) {
+  if (location.hash === href) {
+    render();
+  } else {
+    location.hash = href;
+  }
+}
+
+/** Links to an entry; wikilink targets may omit `.md`. */
+function linkTargetPath(target) {
+  const trimmed = target.trim().replace(/^\.\//, "").replace(/^\/+/, "");
+  return trimmed.endsWith(".md") ? trimmed : `${trimmed}.md`;
+}
+
+// ---------------------------------------------------------------------------
+// API
+
+class ApiError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function api(method, path, body) {
+  const headers = { Accept: "application/json" };
+  if (state.token) {
+    headers.Authorization = `Bearer ${state.token}`;
+  }
+  const init = { method, headers, cache: "no-store", credentials: "omit" };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await fetch(`api${path}`, init);
+  } catch {
+    throw new ApiError(0, "network", "Cannot reach the memory web server.");
+  }
+  const text = await response.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+  if (!response.ok) {
+    const code = (data && data.code) || "http_error";
+    const message = (data && data.error) || `Request failed with HTTP ${response.status}.`;
+    if (response.status === 401 && state.session) {
+      signOut("Your token is no longer accepted. Sign in again.");
+    }
+    throw new ApiError(response.status, code, message);
+  }
+  return data;
+}
+
+function describeError(error) {
+  if (error instanceof ApiError) {
+    if (error.status === 403) {
+      return `Not allowed: ${error.message}`;
+    }
+    if (error.status === 503 && error.code === "not_configured") {
+      return `Not available on this server: ${error.message}`;
+    }
+    return error.message;
+  }
+  return String(error && error.message ? error.message : error);
+}
+
+function errorNotice(error) {
+  return notice("error", describeError(error));
+}
+
+const spacePath = (spaceId) => `/v1/spaces/${encodeURIComponent(spaceId)}`;
+
+// ---------------------------------------------------------------------------
+// Session
+
+function spacesAllowing(operation) {
+  if (!state.session) {
+    return [];
+  }
+  return state.session.spaces
+    .filter((space) => space.operations.includes(operation))
+    .map((space) => space.space_id);
+}
+
+function mayInSpace(spaceId, operation) {
+  return spacesAllowing(operation).includes(spaceId);
+}
+
+function mayManageReminders() {
+  return Boolean(state.session && state.session.personal_operations.includes("manage_notifications"));
+}
+
+function signOut(message) {
+  forgetToken();
+  state.token = null;
+  state.session = null;
+  if (message) {
+    setFlash("warning", message);
+  }
+  navigate("#/");
+}
+
+function setFlash(tone, message) {
+  state.flash = { tone, message };
+}
+
+function takeFlash() {
+  const flash = state.flash;
+  state.flash = null;
+  return flash ? notice(flash.tone, flash.message) : null;
+}
+
+// ---------------------------------------------------------------------------
+// Dates
+
+function pad(number) {
+  return String(number).padStart(2, "0");
+}
+
+function localToday() {
+  const now = new Date();
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+function daysFromToday(isoDate) {
+  const [year, month, day] = isoDate.split("-").map(Number);
+  const [todayYear, todayMonth, todayDay] = localToday().split("-").map(Number);
+  const millisecondsPerDay = 86400000;
+  return Math.round((Date.UTC(year, month - 1, day) - Date.UTC(todayYear, todayMonth - 1, todayDay)) / millisecondsPerDay);
+}
+
+function relativeDay(isoDate) {
+  const days = daysFromToday(isoDate);
+  if (days === 0) {
+    return { text: "today", tone: "today" };
+  }
+  if (days === 1) {
+    return { text: "tomorrow", tone: "" };
+  }
+  if (days === -1) {
+    return { text: "1 day overdue", tone: "overdue" };
+  }
+  if (days < 0) {
+    return { text: `${-days} days overdue`, tone: "overdue" };
+  }
+  return { text: `in ${days} days`, tone: "" };
+}
+
+function formatTimestamp(isoTimestamp) {
+  const date = new Date(isoTimestamp);
+  if (Number.isNaN(date.getTime())) {
+    return isoTimestamp;
+  }
+  return date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function browserTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Markdown (a safe subset, built as DOM nodes)
+
+const INLINE_PATTERN =
+  /(`[^`\n]+`)|(\[\[[^\]\n]+\]\])|(\*\*[^*\n]+\*\*)|(\*[^*\s][^*\n]*\*)|(_[^_\s][^_\n]*_)|(\[[^\]\n]+\]\([^)\s]+\))/g;
+
+function renderInline(text, spaceId) {
+  const nodes = [];
+  let position = 0;
+  for (const match of text.matchAll(INLINE_PATTERN)) {
+    if (match.index > position) {
+      nodes.push(text.slice(position, match.index));
+    }
+    const [token] = match;
+    if (match[1]) {
+      nodes.push(element("code", null, token.slice(1, -1)));
+    } else if (match[2]) {
+      const inner = token.slice(2, -2);
+      const [targetPart, label] = inner.split("|", 2);
+      const target = targetPart.split("#", 1)[0];
+      nodes.push(
+        target.trim() && spaceId
+          ? element("a", { href: entryHref(spaceId, linkTargetPath(target)) }, (label || targetPart).trim())
+          : token,
+      );
+    } else if (match[3]) {
+      nodes.push(element("strong", null, renderInline(token.slice(2, -2), spaceId)));
+    } else if (match[4] || match[5]) {
+      nodes.push(element("em", null, renderInline(token.slice(1, -1), spaceId)));
+    } else if (match[6]) {
+      const split = token.lastIndexOf("](");
+      const label = token.slice(1, split);
+      const url = token.slice(split + 2, -1);
+      nodes.push(
+        /^(https?:|mailto:)/i.test(url)
+          ? element("a", { href: url, rel: "noopener noreferrer", target: "_blank" }, label)
+          : token,
+      );
+    }
+    position = match.index + token.length;
+  }
+  if (position < text.length) {
+    nodes.push(text.slice(position));
+  }
+  return nodes;
+}
+
+function renderMarkdown(markdown, spaceId) {
+  const container = element("div", { class: "body" });
+  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+  let paragraph = [];
+  let list = null;
+  let quote = [];
+
+  const flushParagraph = () => {
+    if (paragraph.length) {
+      container.append(element("p", null, renderInline(paragraph.join(" "), spaceId)));
+      paragraph = [];
+    }
+  };
+  const flushList = () => {
+    if (list) {
+      container.append(list);
+      list = null;
+    }
+  };
+  const flushQuote = () => {
+    if (quote.length) {
+      container.append(element("blockquote", null, renderInline(quote.join(" "), spaceId)));
+      quote = [];
+    }
+  };
+  const flushAll = () => {
+    flushParagraph();
+    flushList();
+    flushQuote();
+  };
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const fence = line.match(/^\s*(```|~~~)/);
+    if (fence) {
+      flushAll();
+      const code = [];
+      index += 1;
+      while (index < lines.length && !lines[index].trimStart().startsWith(fence[1])) {
+        code.push(lines[index]);
+        index += 1;
+      }
+      container.append(element("pre", null, element("code", null, code.join("\n"))));
+      continue;
+    }
+    if (!line.trim()) {
+      flushAll();
+      continue;
+    }
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      flushAll();
+      const level = Math.min(heading[1].length + 2, 6);
+      container.append(element(`h${level}`, null, renderInline(heading[2], spaceId)));
+      continue;
+    }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      flushAll();
+      container.append(element("hr"));
+      continue;
+    }
+    const quoteLine = line.match(/^\s*>\s?(.*)$/);
+    if (quoteLine) {
+      flushParagraph();
+      flushList();
+      quote.push(quoteLine[1]);
+      continue;
+    }
+    const bullet = line.match(/^\s*[-*+]\s+(?:\[([ xX])\]\s+)?(.*)$/);
+    const numbered = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (bullet || numbered) {
+      flushParagraph();
+      flushQuote();
+      const tag = bullet ? "ul" : "ol";
+      if (!list || list.tagName.toLowerCase() !== tag) {
+        flushList();
+        list = element(tag);
+      }
+      const content = bullet ? bullet[2] : numbered[1];
+      const task = bullet && bullet[1] !== undefined;
+      list.append(
+        element(
+          "li",
+          null,
+          task ? `${bullet[1].trim() ? "☑" : "☐"} ` : null,
+          renderInline(content, spaceId),
+        ),
+      );
+      continue;
+    }
+    if (list && /^\s{2,}\S/.test(line)) {
+      list.lastElementChild.append(" ", ...renderInline(line.trim(), spaceId));
+      continue;
+    }
+    flushList();
+    flushQuote();
+    paragraph.push(line.trim());
+  }
+  flushAll();
+  return container;
+}
+
+// ---------------------------------------------------------------------------
+// Shared pieces
+
+function attributionBadge(attribution) {
+  if (!attribution) {
+    return null;
+  }
+  return badge(ATTRIBUTIONS[attribution] || attribution, attribution === "ai-inferred" ? "warning" : "");
+}
+
+function statusBadge(status) {
+  const tone = { active: "success", inbox: "accent", contested: "danger", archived: "" }[status];
+  return badge(status, tone);
+}
+
+function staleBadge(staleAfter) {
+  if (staleAfter && daysFromToday(staleAfter) < 0) {
+    return badge(`stale since ${staleAfter}`, "warning");
+  }
+  return null;
+}
+
+function entryLink(spaceId, path, text) {
+  return element("a", { href: entryHref(spaceId, path) }, text || path);
+}
+
+function spaceOptions(spaceIds, includeAll) {
+  const options = spaceIds.map((spaceId) => [spaceId, spaceId]);
+  return includeAll ? [["", "All spaces"], ...options] : options;
+}
+
+function viewHeader(title, lede, ...extra) {
+  return element(
+    "div",
+    null,
+    element("div", { class: "view-header" }, element("h2", null, title), ...extra),
+    lede ? element("p", { class: "lede" }, lede) : null,
+  );
+}
+
+function splitList(text) {
+  return text
+    .split(/[\n,]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+/** The entry types this server offers (built-in first), from the session. */
+function entryTypes() {
+  return (state.session && state.session.entry_types) || [];
+}
+
+/** A picker of offered entry types; `anyText` adds an "any" choice. */
+function entryTypeSelect(selected, anyText, attributes) {
+  const options = entryTypes().map((definition) => [definition.name, definition.name]);
+  return select(anyText ? [["", anyText], ...options] : options, selected, attributes);
+}
+
+/** The members of a space the caller belongs to, for choosing a person. */
+function spaceMembers(spaceId) {
+  const space = state.session.spaces.find((candidate) => candidate.space_id === spaceId);
+  return space ? space.members : [];
+}
+
+/**
+ * An editable list of one-line values: one input per value, with Add and
+ * Remove buttons, instead of comma-separated text that can be mistyped.
+ */
+function listEditor(initialValues, placeholder, addText) {
+  const rows = element("div", { class: "list-editor" });
+  const addRow = (value) => {
+    const input = element("input", { type: "text", value: value || "", placeholder });
+    const remove = element("button", { type: "button", class: "small", "aria-label": "Remove" }, "×");
+    const row = element("div", { class: "row-inline" }, input, remove);
+    remove.addEventListener("click", () => row.remove());
+    rows.append(row);
+    return input;
+  };
+  for (const value of initialValues) {
+    addRow(value);
+  }
+  const add = element("button", { type: "button", class: "small" }, addText || "Add");
+  add.addEventListener("click", () => addRow("").focus());
+  return {
+    element: element("div", { class: "stack" }, rows, element("div", null, add)),
+    values: () =>
+      [...rows.querySelectorAll("input")]
+        .map((input) => input.value.trim())
+        .filter(Boolean),
+  };
+}
+
+let pickerCounter = 0;
+
+/**
+ * An entry picker for one space: type part of a title, then choose from the
+ * matching entries. Its value is an entry path.
+ */
+function entryPicker(spaceId, initialPath, attributes) {
+  pickerCounter += 1;
+  const listId = `entry-picker-${pickerCounter}`;
+  const options = element("datalist", { id: listId });
+  const input = element("input", {
+    type: "text",
+    class: "path",
+    value: initialPath || "",
+    list: listId,
+    pattern: "[^\\s]+\\.md",
+    placeholder: "Type part of a title, then choose",
+    autocomplete: "off",
+    ...attributes,
+  });
+  let pending = null;
+  input.addEventListener("input", () => {
+    clearTimeout(pending);
+    const query = input.value.trim();
+    if (query.length < 2 || query.endsWith(".md")) {
+      return;
+    }
+    pending = setTimeout(async () => {
+      try {
+        const response = await api("POST", "/v1/search", { query, spaces: [spaceId], limit: 10 });
+        options.replaceChildren(
+          ...response.hits.map((hit) => element("option", { value: hit.path }, hit.title || hit.path)),
+        );
+      } catch {
+        // Suggestions are a convenience; the server checks the path anyway.
+      }
+    }, 250);
+  });
+  return { element: element("div", null, input, options), input };
+}
+
+// ---------------------------------------------------------------------------
+// Sign in
+
+function signInView() {
+  const tokenInput = element("input", {
+    type: "password",
+    name: "token",
+    autocomplete: "off",
+    spellcheck: "false",
+    required: true,
+    autofocus: true,
+    placeholder: "Paste your access token",
+  });
+  const keep = checkbox("Keep me signed in on this device", false);
+  const messageArea = element("div");
+  const submit = element("button", { type: "submit", class: "primary" }, "Sign in");
+  const form = element(
+    "form",
+    {
+      class: "card stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        busy(submit, messageArea, async () => {
+          state.token = tokenInput.value.trim();
+          try {
+            state.session = await api("GET", "/v1/session");
+          } catch (error) {
+            state.token = null;
+            if (error instanceof ApiError && error.status === 401) {
+              throw new Error("That token was not accepted.");
+            }
+            throw error;
+          }
+          storeToken(state.token, keep.input.checked);
+          navigate(location.hash && location.hash !== "#/" ? location.hash : defaultRoute());
+        });
+      },
+    },
+    labelled("Access token", tokenInput, "A token from the memory server configuration. It is sent only to this server."),
+    keep.label,
+    element("div", { class: "actions" }, submit),
+    messageArea,
+  );
+  return element(
+    "main",
+    null,
+    element(
+      "div",
+      { class: "signin" },
+      element("h1", null, element("img", { src: "icon.svg", alt: "" }), "Mnemosyne"),
+      takeFlash(),
+      form,
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+
+function navigationItems() {
+  const items = [];
+  if (spacesAllowing("search").length) {
+    items.push(["search", "Search"]);
+  }
+  if (spacesAllowing("review_inbox").length) {
+    items.push(["inbox", "Inbox"]);
+  }
+  if (spacesAllowing("list_commitments").length) {
+    items.push(["commitments", "Commitments"]);
+  }
+  if (spacesAllowing("write_inbox").length) {
+    items.push(["remember", "Remember"]);
+    items.push(["ingest", "Ingest"]);
+  }
+  if (mayManageReminders() && state.session.reminders_available) {
+    items.push(["reminders", "Reminders"]);
+  }
+  items.push(["account", mayManageReminders() ? "Settings" : "Account"]);
+  if (state.session.admin && VIEWS.admin) {
+    items.push(["admin", "Admin"]);
+  }
+  return items;
+}
+
+function defaultRoute() {
+  const [first] = navigationItems();
+  return `#/${first[0]}`;
+}
+
+function layout(routeName, content) {
+  const session = state.session;
+  const nav = element(
+    "nav",
+    { class: "nav", "aria-label": "Sections" },
+    navigationItems().map(([name, text]) =>
+      element(
+        "a",
+        { href: `#/${name}`, "aria-current": name === routeName || (routeName === "entry" && name === "search") ? "page" : null },
+        text,
+      ),
+    ),
+  );
+  const header = element(
+    "header",
+    { class: "topbar" },
+    element("a", { class: "brand", href: defaultRoute() }, element("img", { src: "icon.svg", alt: "" }), "Mnemosyne"),
+    nav,
+    element(
+      "div",
+      { class: "who" },
+      element("span", null, session.principal.display_name),
+      element("button", { type: "button", class: "small", onclick: () => signOut() }, "Sign out"),
+    ),
+  );
+  return [header, element("main", null, takeFlash(), content)];
+}
+
+// ---------------------------------------------------------------------------
+// Search
+
+async function searchView(route) {
+  const spaces = spacesAllowing("search");
+  const query = route.query.get("q") || "";
+  const space = route.query.get("space") || "";
+  const entryType = route.query.get("type") || "";
+  const queryInput = element("input", {
+    type: "search",
+    value: query,
+    placeholder: "What do you want to recall?",
+    "aria-label": "Search query",
+    autofocus: !query,
+  });
+  const spaceSelect = select(spaceOptions(spaces, true), space, { "aria-label": "Space" });
+  const typeSelect = select(
+    [["", "Any type"], ...entryTypes().map((definition) => [definition.name, definition.name])],
+    entryType,
+    { "aria-label": "Entry type" },
+  );
+  const inbox = checkbox("Inbox", route.query.has("inbox"));
+  const archived = checkbox("Archived", route.query.has("archived"));
+  const asOfInput = element("input", {
+    type: "date",
+    value: route.query.get("asof") || "",
+    "aria-label": "Rank as of date",
+    title: "Rank staleness as of this date (default: today)",
+  });
+  const form = element(
+    "form",
+    {
+      class: "filters",
+      role: "search",
+      onsubmit: (event) => {
+        event.preventDefault();
+        navigate(
+          routeHref("search", {
+            q: queryInput.value.trim(),
+            space: spaceSelect.value,
+            type: typeSelect.value,
+            inbox: inbox.input.checked,
+            archived: archived.input.checked,
+            asof: asOfInput.value,
+          }),
+        );
+      },
+    },
+    element("div", { class: "grow" }, queryInput),
+    spaceSelect,
+    typeSelect,
+    inbox.label,
+    archived.label,
+    element("label", { class: "check" }, "As of", asOfInput),
+    element("button", { type: "submit", class: "primary" }, "Search"),
+  );
+  const results = element("div");
+  const view = element("div", null, viewHeader("Search", "Reviewed knowledge across your spaces."), form, results);
+  if (!query) {
+    results.append(emptyState("Search titles and text of your entries. Inbox and archived entries are left out unless you tick them."));
+    return view;
+  }
+  results.append(spinnerNotice("Searching…"));
+  try {
+    const response = await api("POST", "/v1/search", {
+      query,
+      spaces: space ? [space] : [],
+      entry_types: entryType ? [entryType] : [],
+      include_inbox: route.query.has("inbox"),
+      include_archived: route.query.has("archived"),
+      as_of_date: route.query.get("asof") || null,
+      limit: 50,
+    });
+    results.replaceChildren();
+    if (!response.hits.length) {
+      results.append(emptyState(`Nothing found for “${query}”.`));
+    }
+    for (const hit of response.hits) {
+      results.append(
+        element(
+          "article",
+          { class: "card" },
+          element("h3", null, entryLink(hit.space_id, hit.path, hit.title || hit.path)),
+          element(
+            "div",
+            { class: "meta" },
+            badge(hit.entry_type, "accent"),
+            hit.status !== "active" ? statusBadge(hit.status) : null,
+            staleBadge(hit.stale_after),
+            element("span", { class: "path" }, `${hit.space_id}:${hit.path}`),
+          ),
+          hit.snippet ? element("p", { class: "snippet" }, hit.snippet) : null,
+        ),
+      );
+    }
+  } catch (error) {
+    results.replaceChildren(errorNotice(error));
+  }
+  return view;
+}
+
+// ---------------------------------------------------------------------------
+// Entry
+
+function completionButton(spaceId, path, completed, messageArea) {
+  if (!mayInSpace(spaceId, "update_commitment")) {
+    return null;
+  }
+  const button = element(
+    "button",
+    {
+      type: "button",
+      class: completed ? "" : "primary",
+      onclick: () =>
+        busy(button, messageArea, async () => {
+          const response = await api("POST", `${spacePath(spaceId)}/commitments/complete`, {
+            path,
+            completed_on: completed ? null : localToday(),
+            reopen: Boolean(completed),
+          });
+          setFlash(
+            "success",
+            response.completed ? `Marked done on ${response.completed}.` : "Reopened; reminders resume.",
+          );
+          render();
+        }),
+    },
+    completed ? "Reopen" : "Mark done",
+  );
+  return button;
+}
+
+function formatExtraValue(value) {
+  if (value === null || value === undefined) {
+    return "";
+  }
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (Array.isArray(value) && value.every((item) => typeof item !== "object")) {
+    return value.join(", ");
+  }
+  return JSON.stringify(value);
+}
+
+async function entryView(route) {
+  const [spaceId, ...pathSegments] = route.segments;
+  const path = pathSegments.join("/");
+  if (!spaceId || !path) {
+    return notice("error", "This link does not name an entry.");
+  }
+  const entry = await api("GET", `${spacePath(spaceId)}/entries/${entryPathSegments(path)}`);
+  const messageArea = element("div");
+  const fields = element("dl", { class: "fields" });
+  const addField = (name, value) => {
+    if (value !== null && value !== undefined && value !== "" && !(Array.isArray(value) && !value.length)) {
+      fields.append(element("dt", null, name), element("dd", null, value));
+    }
+  };
+  addField("Space", spaceId);
+  addField("Path", element("span", { class: "path" }, entry.path));
+  addField("Author", entry.author);
+  addField("Stale after", entry.stale_after);
+  addField(
+    "Sources",
+    entry.sources.length ? element("ul", null, entry.sources.map((source) => element("li", { class: "path" }, source))) : null,
+  );
+  for (const [key, value] of Object.entries(entry.extra)) {
+    if (key === "attribution") {
+      continue;
+    }
+    addField(key.replaceAll("_", " "), formatExtraValue(value));
+  }
+
+  const isCommitment = entry.entry_type === "commitment";
+  const completed = isCommitment ? entry.extra.completed : null;
+  const linkList = (title, paths) =>
+    element(
+      "div",
+      null,
+      element("h4", null, title),
+      paths.length
+        ? element("ul", null, paths.map((target) => element("li", null, entryLink(spaceId, linkTargetPath(target), target))))
+        : element("p", { class: "hint" }, "None"),
+    );
+
+  return element(
+    "article",
+    null,
+    element(
+      "p",
+      null,
+      element("button", { type: "button", class: "link", onclick: () => history.back() }, "← Back"),
+    ),
+    element("h2", null, entry.title || entry.path),
+    element(
+      "div",
+      { class: "meta" },
+      badge(entry.entry_type, "accent"),
+      statusBadge(entry.status),
+      attributionBadge(entry.attribution),
+      staleBadge(entry.stale_after),
+      completed ? badge(`done ${completed}`, "success") : null,
+    ),
+    messageArea,
+    isCommitment && !["inbox", "archived"].includes(entry.status)
+      ? element("div", { class: "actions" }, completionButton(spaceId, entry.path, completed, messageArea))
+      : null,
+    element("div", { class: "card" }, renderMarkdown(entry.body, spaceId)),
+    fields,
+    element("div", { class: "links" }, linkList("Links to", entry.outgoing_links), linkList("Linked from", entry.backlinks)),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Inbox
+
+function inboxEditor(spaceId, item, reload) {
+  const titleInput = element("input", { type: "text", value: item.title || "", required: true, maxlength: 300 });
+  const offered = entryTypes().some((definition) => definition.name === item.entry_type);
+  // A type the server no longer offers stays selectable only as it is.
+  const typeSelect = offered
+    ? entryTypeSelect(item.entry_type)
+    : select([[item.entry_type, `${item.entry_type} (no longer offered)`], ...entryTypes().map((definition) => [definition.name, definition.name])], item.entry_type);
+  const destinationInput = element("input", {
+    type: "text",
+    value: item.target_path || "",
+    class: "path",
+    pattern: "[^\\s]+\\.md",
+    title: "A path inside the space ending in .md, not under inbox/ or archive/",
+  });
+  const staleInput = element("input", { type: "date", value: item.stale_after || "" });
+  const bodyInput = element("textarea", { class: "tall", required: true });
+  bodyInput.value = item.body;
+  const messageArea = element("div");
+
+  const changes = () => {
+    const update = {};
+    if (titleInput.value.trim() !== (item.title || "")) {
+      update.title = titleInput.value.trim();
+    }
+    if (typeSelect.value !== item.entry_type) {
+      update.entry_type = typeSelect.value;
+    }
+    if (destinationInput.value.trim() && destinationInput.value.trim() !== (item.target_path || "")) {
+      update.destination_path = destinationInput.value.trim();
+    }
+    if (staleInput.value && staleInput.value !== (item.stale_after || "")) {
+      update.stale_after = staleInput.value;
+    }
+    if (bodyInput.value.trimEnd() !== item.body.trimEnd()) {
+      update.body = bodyInput.value;
+    }
+    return update;
+  };
+  const saveButton = element("button", { type: "button" }, "Save, keep in inbox");
+  const acceptButton = element("button", { type: "button", class: "primary" }, "Accept with changes");
+  // Saving with nothing changed would be refused, so it is not offered.
+  const syncButtons = () => {
+    saveButton.disabled = Object.keys(changes()).length === 0;
+  };
+  for (const control of [titleInput, typeSelect, destinationInput, staleInput, bodyInput]) {
+    control.addEventListener("input", syncButtons);
+    control.addEventListener("change", syncButtons);
+  }
+  syncButtons();
+
+  const submitWith = (decision, button) => {
+    const form = button.closest(".editor");
+    const invalid = [...form.querySelectorAll("input, textarea")].find((control) => !control.checkValidity());
+    if (invalid) {
+      invalid.reportValidity();
+      return;
+    }
+    busy(button, messageArea, async () => {
+      const response = await api("POST", `${spacePath(spaceId)}/inbox/review`, {
+        inbox_path: item.path,
+        decision,
+        ...changes(),
+      });
+      setFlash(
+        "success",
+        decision === "accept" ? `Accepted as ${response.final_path}.` : `Saved changes to ${response.final_path}.`,
+      );
+      reload();
+    });
+  };
+  saveButton.addEventListener("click", () => submitWith("edit", saveButton));
+  acceptButton.addEventListener("click", () => submitWith("accept", acceptButton));
+
+  return element(
+    "div",
+    { class: "editor stack" },
+    element("div", { class: "row" }, labelled("Title", titleInput), labelled("Type", typeSelect), labelled("Stale after", staleInput)),
+    labelled("Destination path", destinationInput, "Where the entry goes when accepted."),
+    labelled("Body", bodyInput),
+    element("div", { class: "actions" }, acceptButton, saveButton),
+    messageArea,
+  );
+}
+
+function mergeEditor(spaceId, item, reload) {
+  const picker = entryPicker(spaceId, item.refines || "", { required: true });
+  const bodyInput = element("textarea", { placeholder: "Leave empty to append this proposal's text to the entry." });
+  const messageArea = element("div");
+  const mergeButton = element("button", { type: "submit", class: "primary" }, "Merge");
+  return element(
+    "form",
+    {
+      class: "editor stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        busy(mergeButton, messageArea, async () => {
+          const response = await api("POST", `${spacePath(spaceId)}/inbox/review`, {
+            inbox_path: item.path,
+            decision: "merge",
+            merge_into: picker.input.value.trim(),
+            body: bodyInput.value.trim() ? bodyInput.value : null,
+          });
+          setFlash("success", `Merged into ${response.final_path}.`);
+          reload();
+        });
+      },
+    },
+    labelled("Merge into", picker.element, "An existing entry in this space."),
+    labelled("Merged text (optional)", bodyInput),
+    element("div", { class: "actions" }, mergeButton),
+    messageArea,
+  );
+}
+
+function inboxCard(spaceId, item, reload) {
+  const messageArea = element("div");
+  const editorArea = element("div");
+  const toggleEditor = (build) => {
+    const open = editorArea.dataset.open === build.name;
+    editorArea.replaceChildren();
+    editorArea.dataset.open = open ? "" : build.name;
+    if (!open) {
+      editorArea.append(build(spaceId, item, reload));
+    }
+  };
+  const decide = (decision, button) =>
+    busy(button, messageArea, async () => {
+      const response = await api("POST", `${spacePath(spaceId)}/inbox/review`, { inbox_path: item.path, decision });
+      setFlash("success", decision === "accept" ? `Accepted as ${response.final_path}.` : "Rejected and archived.");
+      reload();
+    });
+
+  const acceptButton = element("button", { type: "button", class: "primary small" }, "Accept");
+  acceptButton.addEventListener("click", () => decide("accept", acceptButton));
+  const rejectButton = element("button", { type: "button", class: "danger small" }, "Reject");
+  rejectButton.addEventListener("click", () => {
+    if (confirm(`Reject “${item.title || item.path}”? It moves to the archive.`)) {
+      decide("reject", rejectButton);
+    }
+  });
+
+  const confidence = typeof item.confidence === "number" ? `${Math.round(item.confidence * 100)}% sure` : null;
+  return element(
+    "article",
+    { class: "card" },
+    element("h3", null, item.title || item.path),
+    element(
+      "div",
+      { class: "meta" },
+      badge(item.entry_type, "accent"),
+      attributionBadge(item.attribution),
+      item.due ? badge(`due ${item.due}`, daysFromToday(item.due) < 0 ? "danger" : "") : null,
+      item.assignee ? element("span", null, `for ${item.assignee}`) : null,
+      confidence ? element("span", null, confidence) : null,
+      item.speaker ? element("span", null, `said by ${item.speaker}`) : null,
+      item.extracted_by ? element("span", null, `extracted by ${item.extracted_by}`) : item.author ? element("span", null, `from ${item.author}`) : null,
+    ),
+    element(
+      "div",
+      { class: "meta" },
+      element("span", { class: "path" }, item.target_path ? `→ ${item.target_path}` : item.path),
+    ),
+    item.conflicts_with.length
+      ? notice(
+          "error",
+          "Contradicts ",
+          item.conflicts_with.map((path, index) => [index ? ", " : "", entryLink(spaceId, path)]),
+          ". Accepting marks both as contested.",
+        )
+      : null,
+    item.refines
+      ? notice("warning", "Adds to ", entryLink(spaceId, item.refines), ". Consider merging instead of accepting.")
+      : null,
+    item.quotes.length
+      ? element(
+          "div",
+          { class: "quotes" },
+          item.quotes.map((quote) => element("blockquote", null, `“${quote}”`)),
+        )
+      : null,
+    renderMarkdown(item.body, spaceId),
+    item.sources.length
+      ? element("div", { class: "meta" }, "Sources: ", item.sources.map((source) => element("span", { class: "path" }, source)))
+      : null,
+    element(
+      "div",
+      { class: "actions" },
+      acceptButton,
+      element("button", { type: "button", class: "small", onclick: () => toggleEditor(inboxEditor) }, "Edit…"),
+      element("button", { type: "button", class: "small", onclick: () => toggleEditor(mergeEditor) }, "Merge…"),
+      rejectButton,
+    ),
+    messageArea,
+    editorArea,
+  );
+}
+
+async function inboxView(route) {
+  const spaces = spacesAllowing("review_inbox");
+  const spaceId = spaces.includes(route.segments[0]) ? route.segments[0] : spaces[0];
+  const spaceSelect = select(spaceOptions(spaces, false), spaceId, {
+    "aria-label": "Space",
+    onchange: (event) => navigate(`#/inbox/${encodeURIComponent(event.target.value)}`),
+  });
+  const list = element("div", null, spinnerNotice("Loading the inbox…"));
+  const view = element(
+    "div",
+    null,
+    viewHeader("Inbox", "Proposals wait here until you accept, edit, merge or reject them.", spaces.length > 1 ? spaceSelect : null),
+    list,
+  );
+  const response = await api("GET", `${spacePath(spaceId)}/inbox`);
+  list.replaceChildren();
+  if (!response.items.length) {
+    list.append(emptyState(`The ${spaceId} inbox is empty.`));
+  }
+  const reload = () => render();
+  for (const item of response.items) {
+    list.append(inboxCard(spaceId, item, reload));
+  }
+  return view;
+}
+
+// ---------------------------------------------------------------------------
+// Commitments
+
+async function commitmentsView(route) {
+  const spaces = spacesAllowing("list_commitments");
+  const space = route.query.get("space") || "";
+  const spaceSelect = select(spaceOptions(spaces, true), space, { "aria-label": "Space" });
+  const completed = checkbox("Done", route.query.has("completed"));
+  const inbox = checkbox("Inbox", route.query.has("inbox"));
+  const archived = checkbox("Archived", route.query.has("archived"));
+  const applyFilters = () =>
+    navigate(
+      routeHref("commitments", {
+        space: spaceSelect.value,
+        completed: completed.input.checked,
+        inbox: inbox.input.checked,
+        archived: archived.input.checked,
+      }),
+    );
+  for (const control of [spaceSelect, completed.input, inbox.input, archived.input]) {
+    control.addEventListener("change", applyFilters);
+  }
+  const list = element("div", null, spinnerNotice("Loading commitments…"));
+  const view = element(
+    "div",
+    null,
+    viewHeader("Commitments", "Open commitments, soonest due first."),
+    element("div", { class: "filters" }, spaces.length > 1 ? spaceSelect : null, element("span", { class: "hint" }, "Also show:"), completed.label, inbox.label, archived.label),
+    list,
+  );
+
+  const parameters = new URLSearchParams();
+  if (space) {
+    parameters.set("spaces", space);
+  }
+  for (const [flag, name] of [
+    ["completed", "include_completed"],
+    ["inbox", "include_inbox"],
+    ["archived", "include_archived"],
+  ]) {
+    if (route.query.has(flag)) {
+      parameters.set(name, "true");
+    }
+  }
+  parameters.set("limit", "500");
+  const response = await api("GET", `/v1/commitments?${parameters}`);
+  list.replaceChildren();
+  if (!response.commitments.length) {
+    list.append(emptyState("No open commitments."));
+  }
+  for (const commitment of response.commitments) {
+    const messageArea = element("div");
+    const relative = commitment.due ? relativeDay(commitment.due) : null;
+    const done = Boolean(commitment.completed);
+    const live = !["inbox", "archived"].includes(commitment.status);
+    list.append(
+      element(
+        "article",
+        { class: done ? "card commitment done" : "card commitment" },
+        element(
+          "div",
+          { class: `due ${done || !relative ? "" : relative.tone}` },
+          element("strong", null, commitment.due || "no date"),
+          relative && !done ? element("small", null, relative.text) : null,
+        ),
+        element(
+          "div",
+          null,
+          element("h3", null, entryLink(commitment.space_id, commitment.path, commitment.title || commitment.path)),
+          element(
+            "div",
+            { class: "meta" },
+            spaces.length > 1 ? badge(commitment.space_id) : null,
+            commitment.status !== "active" ? statusBadge(commitment.status) : null,
+            commitment.assignee ? element("span", null, `for ${commitment.assignee}`) : null,
+            done ? badge(`done ${commitment.completed}`, "success") : null,
+          ),
+          messageArea,
+        ),
+        live ? completionButton(commitment.space_id, commitment.path, commitment.completed, messageArea) : element("span"),
+      ),
+    );
+  }
+  return view;
+}
+
+// ---------------------------------------------------------------------------
+// Remember
+
+function proposalResult(spaceId, response) {
+  if (response.outcome === "duplicate") {
+    return notice(
+      "warning",
+      "Not added: ",
+      response.duplicate_of ? entryLink(spaceId, response.duplicate_of) : "an existing entry",
+      " already says this.",
+    );
+  }
+  return element(
+    "div",
+    null,
+    notice(
+      "success",
+      "Queued for review at ",
+      element("span", { class: "path" }, response.inbox_path),
+      ". ",
+      mayInSpace(spaceId, "review_inbox") ? element("a", { href: `#/inbox/${encodeURIComponent(spaceId)}` }, "Open the inbox") : null,
+    ),
+    response.conflicts_with.length
+      ? notice("error", "It contradicts ", response.conflicts_with.map((path, index) => [index ? ", " : "", entryLink(spaceId, path)]), ".")
+      : null,
+    response.refines ? notice("warning", "It adds to ", entryLink(spaceId, response.refines), "; you may want to merge it.") : null,
+    response.warnings.map((warning) => notice("warning", warning)),
+  );
+}
+
+function rememberView() {
+  const spaces = spacesAllowing("write_inbox");
+  const spaceSelect = select(spaceOptions(spaces, false), spaces[0]);
+  const typeSelect = entryTypeSelect("commitment");
+  const typeHint = element("span", { class: "hint" });
+  const titleInput = element("input", { type: "text", required: true, maxlength: 300 });
+  const bodyInput = element("textarea", { required: true });
+  const dueInput = element("input", { type: "date" });
+  const assigneeSelect = element("select");
+  const commitmentFields = element(
+    "div",
+    { class: "row" },
+    labelled("Due", dueInput),
+    labelled("Assignee", assigneeSelect, "Only this person is reminded."),
+  );
+  const staleInput = element("input", { type: "date" });
+  const attributionSelect = select(
+    [["", "Default for my account"], ...Object.entries(ATTRIBUTIONS)],
+    "",
+  );
+  const sources = listEditor([], "https://…, meeting 2026-12-01", "Add source");
+  const targetInput = element("input", {
+    type: "text",
+    class: "path",
+    placeholder: "Chosen from the type and title",
+    pattern: "[^\\s]+\\.md",
+    title: "A path inside the space ending in .md",
+  });
+
+  // The assignee can only be someone who belongs to the chosen space.
+  const syncMembers = () => {
+    assigneeSelect.replaceChildren(
+      element("option", { value: "" }, "Anyone who can read the space"),
+      ...spaceMembers(spaceSelect.value).map((member) =>
+        element("option", { value: member.principal_id }, `${member.display_name} (${member.principal_id})`),
+      ),
+    );
+  };
+  // Commitment fields exist only for commitments.
+  const syncType = () => {
+    const definition = entryTypes().find((candidate) => candidate.name === typeSelect.value);
+    typeHint.textContent = definition ? definition.description : "";
+    commitmentFields.hidden = typeSelect.value !== "commitment";
+  };
+  spaceSelect.addEventListener("change", syncMembers);
+  typeSelect.addEventListener("change", syncType);
+  syncMembers();
+  syncType();
+
+  const result = element("div");
+  const submit = element("button", { type: "submit", class: "primary" }, "Propose");
+  const form = element(
+    "form",
+    {
+      class: "card stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        busy(submit, result, async () => {
+          const spaceId = spaceSelect.value;
+          const isCommitment = typeSelect.value === "commitment";
+          const response = await api("POST", `${spacePath(spaceId)}/inbox`, {
+            entry_type: typeSelect.value,
+            title: titleInput.value.trim(),
+            body: bodyInput.value,
+            attribution: attributionSelect.value || null,
+            sources: sources.values(),
+            target_path: targetInput.value.trim() || null,
+            stale_after: staleInput.value || null,
+            due: isCommitment && dueInput.value ? dueInput.value : null,
+            assignee: isCommitment && assigneeSelect.value ? assigneeSelect.value : null,
+          });
+          result.replaceChildren(proposalResult(spaceId, response));
+          if (response.outcome === "proposed") {
+            titleInput.value = "";
+            bodyInput.value = "";
+            dueInput.value = "";
+          }
+        });
+      },
+    },
+    element(
+      "div",
+      { class: "row" },
+      spaces.length > 1 ? labelled("Space", spaceSelect) : null,
+      labelled("Type", element("div", { class: "stack" }, typeSelect, typeHint)),
+    ),
+    commitmentFields,
+    labelled("Title", titleInput),
+    labelled("Text", bodyInput, "Markdown. Link other entries with [[path/to/entry]]."),
+    element(
+      "details",
+      null,
+      element("summary", null, "More options"),
+      element(
+        "div",
+        { class: "stack" },
+        element("div", { class: "row" }, labelled("Attribution", attributionSelect), labelled("Stale after", staleInput)),
+        labelled("Sources", sources.element),
+        labelled("Path", targetInput),
+      ),
+    ),
+    element("div", { class: "actions" }, submit),
+  );
+  return element(
+    "div",
+    null,
+    viewHeader("Remember", "Write something down. It goes to the inbox for review."),
+    form,
+    result,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Ingest
+
+function ingestReport(spaceId, report) {
+  const parts = [];
+  if (report.already_ingested) {
+    parts.push(notice("info", "This exact source was ingested before; nothing new was extracted. Tick “Extract again” to force it."));
+  }
+  if (report.proposed.length) {
+    parts.push(
+      notice(
+        "success",
+        `${report.proposed.length} proposal${report.proposed.length === 1 ? "" : "s"} added to the inbox. `,
+        mayInSpace(spaceId, "review_inbox") ? element("a", { href: `#/inbox/${encodeURIComponent(spaceId)}` }, "Review them") : null,
+      ),
+      element(
+        "ul",
+        null,
+        report.proposed.map((proposal) =>
+          element(
+            "li",
+            null,
+            proposal.title,
+            " ",
+            badge(proposal.entry_type, "accent"),
+            " ",
+            proposal.conflicts_with.length ? badge("contradicts existing", "danger") : null,
+            proposal.refines ? badge("adds to existing", "warning") : null,
+          ),
+        ),
+      ),
+    );
+  } else if (!report.already_ingested) {
+    parts.push(notice("info", "No new knowledge was found in this source."));
+  }
+  if (report.duplicates.length) {
+    parts.push(
+      element("h4", null, "Already known"),
+      element(
+        "ul",
+        null,
+        report.duplicates.map((duplicate) =>
+          element("li", null, duplicate.title, " — ", entryLink(spaceId, duplicate.existing_path)),
+        ),
+      ),
+    );
+  }
+  if (report.rejected.length) {
+    parts.push(
+      element("h4", null, "Dropped"),
+      element(
+        "ul",
+        null,
+        report.rejected.map((rejected) =>
+          element("li", null, rejected.title ? `${rejected.title}: ` : "", rejected.reason, ` (part ${rejected.part})`),
+        ),
+      ),
+    );
+  }
+  for (const warning of report.warnings) {
+    parts.push(notice("warning", warning));
+  }
+  return element("div", { class: "card" }, parts);
+}
+
+function ingestView() {
+  const spaces = spacesAllowing("write_inbox");
+  const spaceSelect = select(spaceOptions(spaces, false), spaces[0]);
+  const formats = [
+    ["text", "Plain text"],
+    ["markdown", "Markdown"],
+    ["chat-json", "Chat transcript (JSON)"],
+  ];
+  const formatForName = (name) => {
+    if (/\.json$/i.test(name)) {
+      return "chat-json";
+    }
+    return /\.(md|markdown)$/i.test(name) ? "markdown" : "text";
+  };
+  const fileInput = element("input", {
+    type: "file",
+    multiple: true,
+    accept: ".txt,.md,.markdown,.json,text/*,application/json",
+  });
+  const fileList = element("ul", { class: "plain" });
+  // Each chosen file with the format it will be read as (changeable).
+  let chosenFiles = [];
+  const renderFiles = () => {
+    fileList.replaceChildren(
+      ...chosenFiles.map((chosen, index) => {
+        const formatSelect = select(formats, chosen.format, { "aria-label": `Format of ${chosen.file.name}` });
+        formatSelect.addEventListener("change", () => {
+          chosenFiles[index].format = formatSelect.value;
+        });
+        const remove = element("button", { type: "button", class: "small", "aria-label": `Remove ${chosen.file.name}` }, "×");
+        remove.addEventListener("click", () => {
+          chosenFiles.splice(index, 1);
+          renderFiles();
+        });
+        return element(
+          "li",
+          { class: "row-inline" },
+          element("span", { class: "path" }, `${chosen.file.name} (${Math.max(1, Math.round(chosen.file.size / 1024))} KB)`),
+          formatSelect,
+          remove,
+        );
+      }),
+    );
+  };
+  fileInput.addEventListener("change", () => {
+    for (const file of fileInput.files) {
+      if (!chosenFiles.some((chosen) => chosen.file.name === file.name && chosen.file.size === file.size)) {
+        chosenFiles.push({ file, format: formatForName(file.name) });
+      }
+    }
+    fileInput.value = "";
+    renderFiles();
+  });
+
+  const pastedFormat = select(formats, "text", { "aria-label": "Format of the pasted text" });
+  const contentInput = element("textarea", { class: "tall", placeholder: "Paste notes, an email, a chat log… (or choose files above)" });
+  const kindInput = element("input", { type: "text", value: "web", required: true });
+  const referenceInput = element("input", { type: "text", placeholder: `pasted ${localToday()}` });
+  const owners = listEditor([], "A name you go by in the source", "Add name");
+  const capturedInput = element("input", { type: "datetime-local" });
+  const force = checkbox("Extract again even if this exact text was ingested before", false);
+
+  const result = element("div");
+  const submit = element("button", { type: "submit", class: "primary" }, "Extract");
+  const form = element(
+    "form",
+    {
+      class: "card stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        busy(submit, result, async () => {
+          const spaceId = spaceSelect.value;
+          const sources = chosenFiles.map((chosen) => ({
+            label: chosen.file.name,
+            reference: chosen.file.name,
+            format: chosen.format,
+            read: () => chosen.file.text(),
+          }));
+          if (contentInput.value.trim()) {
+            sources.push({
+              label: "Pasted text",
+              reference: referenceInput.value.trim() || `pasted ${localToday()}`,
+              format: pastedFormat.value,
+              read: async () => contentInput.value,
+            });
+          }
+          if (!sources.length) {
+            throw new Error("Choose files or paste text first.");
+          }
+          // One request per source, in turn, each with its own report.
+          result.replaceChildren();
+          for (const source of sources) {
+            const slot = element("div", null, spinnerNotice(`Extracting ${source.label}… this waits for the model.`));
+            result.append(element("h4", null, source.label), slot);
+            try {
+              const response = await api("POST", `${spacePath(spaceId)}/ingest`, {
+                source_kind: kindInput.value.trim() || "web",
+                source_reference: source.reference,
+                format: source.format,
+                content: await source.read(),
+                owner_names: owners.values(),
+                captured_at: capturedInput.value ? new Date(capturedInput.value).toISOString() : null,
+                force: force.input.checked,
+              });
+              slot.replaceChildren(ingestReport(spaceId, response));
+            } catch (error) {
+              slot.replaceChildren(errorNotice(error));
+            }
+          }
+          chosenFiles = [];
+          renderFiles();
+        });
+      },
+    },
+    spaces.length > 1 ? labelled("Space", spaceSelect) : null,
+    labelled("Files", element("div", { class: "stack" }, fileInput, fileList), "Choose one or more; each is ingested on its own."),
+    labelled("Or paste text", element("div", { class: "stack" }, contentInput, pastedFormat), "Secrets such as API keys are refused before anything is stored."),
+    element(
+      "details",
+      null,
+      element("summary", null, "Provenance"),
+      element(
+        "div",
+        { class: "stack" },
+        element("div", { class: "row" }, labelled("Source kind", kindInput), labelled("Reference for pasted text", referenceInput)),
+        labelled("Your names", owners.element, "Used to tell your statements from others'."),
+        labelled("Written at", capturedInput, "When the material was written; dates such as “tomorrow” in it are read from then. Default: now."),
+        force.label,
+      ),
+    ),
+    element("div", { class: "actions" }, submit),
+  );
+  return element(
+    "div",
+    null,
+    viewHeader("Ingest", "Archive sources and let the model propose entries from them. Each proposal quotes its source."),
+    form,
+    result,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Reminders
+
+function reminderKindText(reminder) {
+  switch (reminder.kind) {
+    case "upcoming":
+      return reminder.days_until_due === 1 ? "Due tomorrow" : `Due in ${reminder.days_until_due} days`;
+    case "due_today":
+      return "Due today";
+    case "overdue":
+      return reminder.days_overdue === 1 ? "1 day overdue" : `${reminder.days_overdue} days overdue`;
+    default:
+      return reminder.kind;
+  }
+}
+
+async function remindersView() {
+  const response = await api("GET", "/v1/reminders?limit=200");
+  const list = element("div");
+  if (!response.reminders.length) {
+    list.append(
+      emptyState("No reminders yet. They appear here once a commitment you can read comes due under your reminder settings."),
+    );
+  }
+  const deliveryTone = { delivered: "success", pending: "", failed: "warning", abandoned: "danger" };
+  for (const reminder of response.reminders) {
+    list.append(
+      element(
+        "article",
+        { class: "card" },
+        element("h3", null, entryLink(reminder.space_id, reminder.entry_path, reminder.title)),
+        element(
+          "div",
+          { class: "meta" },
+          badge(reminderKindText(reminder), reminder.kind === "overdue" ? "danger" : reminder.kind === "due_today" ? "warning" : "accent"),
+          element("span", null, `due ${reminder.due}`),
+          element("span", null, `sent ${formatTimestamp(reminder.created_at)}`),
+        ),
+        reminder.deliveries.length
+          ? element(
+              "div",
+              { class: "meta" },
+              reminder.deliveries.map((delivery) =>
+                element(
+                  "span",
+                  { title: delivery.last_error || `${delivery.attempts} attempt(s)` },
+                  badge(`${delivery.channel}: ${delivery.state}`, deliveryTone[delivery.state]),
+                ),
+              ),
+            )
+          : element("div", { class: "meta" }, "Listed here only (no delivery channel)."),
+      ),
+    );
+  }
+  return element(
+    "div",
+    null,
+    viewHeader("Reminders", "Reminders sent to you, newest first.", element("a", { href: "#/account" }, "Reminder settings")),
+    list,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Account and reminder settings
+
+function sessionCard() {
+  const session = state.session;
+  return element(
+    "section",
+    { class: "card" },
+    element("h3", null, "Signed in"),
+    element(
+      "dl",
+      { class: "fields" },
+      element("dt", null, "Name"),
+      element("dd", null, `${session.principal.display_name} (${session.principal.principal_id}, ${session.principal.kind})`),
+      element("dt", null, "Token"),
+      element("dd", { class: "path" }, session.token_id),
+      session.spaces.map((space) => [
+        element("dt", null, `${space.space_id}`),
+        element("dd", null, badge(space.role, "accent"), " ", space.operations.join(", ")),
+      ]),
+    ),
+  );
+}
+
+async function preferencesCard() {
+  const view = await api("GET", "/v1/notifications/preferences");
+  const preference = view.preference;
+  const sourceText = {
+    default: "Reminders are off: nothing is set up for you yet. Saving turns them on.",
+    config: "These settings come from the server configuration until you save your own.",
+    user: `Your own settings${view.updated_at ? `, saved ${formatTimestamp(view.updated_at)}` : ""}.`,
+  }[view.source];
+  const withCurrent = (choices, current) =>
+    choices.includes(current) ? choices : [...choices, current].sort((left, right) => left - right);
+
+  const enabled = checkbox("Send me reminders", view.source === "default" ? true : preference.enabled);
+  const channelBoxes = view.available_channels.map((channel) => ({
+    channel,
+    ...checkbox(channel, preference.channels.includes(channel)),
+  }));
+
+  // Lead days: pick from fixed choices; the server allows at most eight.
+  const leadChoices = preference.lead_days.reduce(withCurrent, [1, 2, 3, 5, 7, 14, 30, 60, 90]);
+  const leadBoxes = leadChoices.map((days) => ({
+    days,
+    ...checkbox(days === 1 ? "1 day" : `${days} days`, preference.lead_days.includes(days)),
+  }));
+  const syncLeadLimit = () => {
+    const chosen = leadBoxes.filter((box) => box.input.checked).length;
+    for (const box of leadBoxes) {
+      box.input.disabled = !box.input.checked && chosen >= MAX_LEAD_DAYS;
+    }
+  };
+  for (const box of leadBoxes) {
+    box.input.addEventListener("change", syncLeadLimit);
+  }
+  syncLeadLimit();
+
+  const onDueDate = checkbox("On the due date", preference.remind_on_due_date);
+  const overdueEvery = select(
+    withCurrent([0, 1, 2, 3, 7, 14, 30], preference.overdue_repeat_days).map((days) => [
+      String(days),
+      days === 0 ? "Once" : days === 1 ? "Every day" : days === 7 ? "Every week" : `Every ${days} days`,
+    ]),
+    String(preference.overdue_repeat_days),
+  );
+  const overdueHorizon = select(
+    withCurrent([7, 14, 30, 60, 90, 180, 365], preference.overdue_horizon_days).map((days) => [
+      String(days),
+      `For ${days} days`,
+    ]),
+    String(preference.overdue_horizon_days),
+  );
+  const deliverAt = element("input", { type: "time", value: preference.deliver_at, required: true, step: 60 });
+  const zone = view.source === "default" ? browserTimeZone() : preference.timezone;
+  let zoneNames = [];
+  try {
+    zoneNames = Intl.supportedValuesOf("timeZone");
+  } catch {
+    zoneNames = [];
+  }
+  if (!zoneNames.includes(zone)) {
+    zoneNames = [zone, ...zoneNames];
+  }
+  if (!zoneNames.includes("UTC")) {
+    zoneNames = ["UTC", ...zoneNames];
+  }
+  const timezone = select(
+    zoneNames.map((name) => [name, name.replaceAll("_", " ")]),
+    zone,
+  );
+  const readableSpaces = spacesAllowing("list_commitments");
+  const spaceBoxes = readableSpaces.map((spaceId) => ({
+    spaceId,
+    ...checkbox(spaceId, preference.spaces.includes(spaceId)),
+  }));
+
+  const messageArea = element("div");
+  const save = element("button", { type: "submit", class: "primary" }, "Save");
+  const form = element(
+    "form",
+    {
+      class: "card stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        busy(save, messageArea, async () => {
+          await api("PUT", "/v1/notifications/preferences", {
+            enabled: enabled.input.checked,
+            channels: channelBoxes.filter((box) => box.input.checked).map((box) => box.channel),
+            lead_days: leadBoxes.filter((box) => box.input.checked).map((box) => box.days),
+            remind_on_due_date: onDueDate.input.checked,
+            overdue_repeat_days: Number(overdueEvery.value),
+            overdue_horizon_days: Number(overdueHorizon.value),
+            deliver_at: deliverAt.value.slice(0, 5),
+            timezone: timezone.value,
+            spaces: spaceBoxes.filter((box) => box.input.checked).map((box) => box.spaceId),
+          });
+          setFlash("success", "Reminder settings saved.");
+          render();
+        });
+      },
+    },
+    element("h3", null, "Reminders"),
+    element("p", { class: "hint" }, sourceText),
+    enabled.label,
+    element(
+      "fieldset",
+      null,
+      element("legend", null, "Deliver through"),
+      channelBoxes.length
+        ? element("div", { class: "choices" }, channelBoxes.map((box) => box.label))
+        : element("p", { class: "hint" }, "This server has no delivery channels; reminders are only listed."),
+    ),
+    element(
+      "fieldset",
+      null,
+      element("legend", null, "Days before the due date"),
+      element("div", { class: "choices" }, leadBoxes.map((box) => box.label)),
+      element("p", { class: "hint" }, `Up to ${MAX_LEAD_DAYS}.`),
+    ),
+    onDueDate.label,
+    element(
+      "div",
+      { class: "row" },
+      labelled("Time of day", deliverAt),
+      labelled("Time zone", timezone, `Your browser: ${browserTimeZone()}`),
+    ),
+    element(
+      "div",
+      { class: "row" },
+      labelled("When overdue, remind", overdueEvery),
+      labelled("Keep reminding", overdueHorizon),
+    ),
+    readableSpaces.length > 1
+      ? element(
+          "fieldset",
+          null,
+          element("legend", null, "Only these spaces"),
+          element("p", { class: "hint" }, "Leave all unticked for every space you can read."),
+          element("div", { class: "choices" }, spaceBoxes.map((box) => box.label)),
+        )
+      : null,
+    element("div", { class: "actions" }, save),
+    messageArea,
+  );
+  return form;
+}
+
+async function accountView() {
+  const parts = [viewHeader(mayManageReminders() ? "Settings" : "Account"), sessionCard()];
+  if (mayManageReminders()) {
+    if (state.session.reminders_available) {
+      parts.push(await preferencesCard());
+    } else {
+      parts.push(notice("info", "Reminders are not configured on this server."));
+    }
+  }
+  return element("div", null, parts);
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+
+const VIEWS = {
+  search: searchView,
+  entry: entryView,
+  inbox: inboxView,
+  commitments: commitmentsView,
+  remember: rememberView,
+  ingest: ingestView,
+  reminders: remindersView,
+  account: accountView,
+};
+
+async function render() {
+  const generation = ++state.renderGeneration;
+  const root = document.getElementById("app");
+  if (!state.session) {
+    root.replaceChildren(signInView());
+    const focusTarget = root.querySelector("[autofocus]");
+    if (focusTarget) {
+      focusTarget.focus();
+    }
+    return;
+  }
+  const route = currentRoute();
+  const allowed = new Set([...navigationItems().map(([name]) => name), "entry"]);
+  if (!VIEWS[route.name] || !allowed.has(route.name)) {
+    location.replace(defaultRoute());
+    return;
+  }
+  const placeholder = spinnerNotice("Loading…");
+  root.replaceChildren(...layout(route.name, placeholder));
+  let content;
+  try {
+    content = await VIEWS[route.name](route);
+  } catch (error) {
+    content = errorNotice(error);
+  }
+  if (generation !== state.renderGeneration || !state.session) {
+    return;
+  }
+  placeholder.replaceWith(content);
+  const focusTarget = root.querySelector("main [autofocus]");
+  if (focusTarget) {
+    focusTarget.focus();
+  }
+}
+
+async function start() {
+  window.addEventListener("hashchange", () => render());
+  const storedToken = readStoredToken();
+  if (storedToken) {
+    state.token = storedToken;
+    try {
+      state.session = await api("GET", "/v1/session");
+    } catch (error) {
+      state.token = null;
+      if (error instanceof ApiError && error.status === 401) {
+        forgetToken();
+        setFlash("warning", "Your saved token is no longer accepted. Sign in again.");
+      } else {
+        setFlash("error", describeError(error));
+      }
+    }
+  }
+  render();
+}
+
+// After every deferred script (admin.js adds its views) has run.
+document.addEventListener("DOMContentLoaded", start);

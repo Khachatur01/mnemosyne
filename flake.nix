@@ -1,5 +1,5 @@
 {
-  description = "Memory: an automated memory and knowledge-sharing service (OKF in git, Rust)";
+  description = "Mnemosyne: an always-on memory and knowledge-sharing service (OKF in git, Rust)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -29,25 +29,25 @@
           "rust-src"
         ];
       };
-      memoryPackage = pkgs.callPackage ./deploy/package.nix {
+      mnemosynePackage = pkgs.callPackage ./deploy/package.nix {
         inherit rustToolchain;
       };
       # The service module, defaulting to this flake's package.
-      memoryModule = {
-        imports = [ ./deploy/memory.nix ];
-        services.memory.package = nixpkgs.lib.mkDefault self.packages.${system}.memory;
+      mnemosyneModule = {
+        imports = [ ./deploy/mnemosyne.nix ];
+        services.mnemosyne.package = nixpkgs.lib.mkDefault self.packages.${system}.mnemosyne;
       };
     in
     {
       packages.${system} = {
-        default = memoryPackage;
-        memory = memoryPackage;
+        default = mnemosynePackage;
+        mnemosyne = mnemosynePackage;
       };
 
       checks.${system} = {
-        package = memoryPackage;
+        package = mnemosynePackage;
         vm = import ./deploy/vm-test.nix {
-          inherit pkgs memoryModule memoryPackage;
+          inherit pkgs mnemosyneModule mnemosynePackage;
         };
         workspace = pkgs.callPackage ./deploy/workspace-check.nix {
           inherit rustToolchain;
@@ -55,8 +55,8 @@
       };
 
       nixosModules = {
-        default = memoryModule;
-        memory = memoryModule;
+        default = mnemosyneModule;
+        mnemosyne = mnemosyneModule;
       };
 
       devShells.${system}.default = pkgs.mkShell {

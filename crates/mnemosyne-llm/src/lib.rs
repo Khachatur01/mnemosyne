@@ -1,0 +1,33 @@
+//! Model router: maps each task (extract, embed, summarize, sensitive,
+//! conflict check) to a configured provider and model, plus the prompts and
+//! answer contracts the ingestion pipeline uses.
+//!
+//! Providers sit behind adapters (see [`Adapter`]); the rest of the service
+//! uses only generic concepts. This build has adapters for any
+//! OpenAI-compatible server, the Anthropic Messages API, and a local hashing
+//! embedder that needs no model.
+
+mod adapter;
+mod anthropic;
+mod config;
+mod error;
+mod hashing;
+mod http;
+mod model;
+mod openai_compatible;
+pub mod prompts;
+mod router;
+mod scripted;
+
+pub use adapter::{
+    ADAPTERS, Adapter, AdapterDescriptor, AdapterOption, Requirement, adapter_descriptors,
+    check_provider, check_route, find_adapter,
+};
+pub use anthropic::{AnthropicChatModel, DEFAULT_ANTHROPIC_BASE_URL};
+pub use config::{AdapterId, LlmConfig, ProviderConfig, ReasoningEffort, TaskRoute, TaskRoutes};
+pub use error::LlmError;
+pub use hashing::{DEFAULT_HASHING_DIMENSIONS, HashingEmbedder};
+pub use model::{ChatModel, ChatRequest, ChatResponse, EmbeddingModel, LlmFuture, LlmTask};
+pub use openai_compatible::{OpenAiCompatibleChatModel, OpenAiCompatibleEmbedder};
+pub use router::ModelRouter;
+pub use scripted::ScriptedChatModel;

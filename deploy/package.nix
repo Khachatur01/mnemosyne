@@ -1,5 +1,5 @@
-# Production Nix package: the `memory-server` daemon, the `memory-cli` client
-# and the optional `memory-web` UI.
+# Production Nix package: the `mnemosyne-server` daemon, the `mnemosyne-cli` client
+# and the optional `mnemosyne-web` UI.
 {
   lib,
   pkgs,
@@ -13,7 +13,7 @@ let
   root = ../.;
 in
 rustPlatform.buildRustPackage {
-  pname = "memory";
+  pname = "mnemosyne";
   version = "0.1.0";
 
   src = lib.fileset.toSource {
@@ -35,18 +35,18 @@ rustPlatform.buildRustPackage {
 
   cargoBuildFlags = [
     "--package"
-    "memory-server"
+    "mnemosyne-server"
     "--package"
-    "memory-cli"
+    "mnemosyne-cli"
     "--package"
-    "memory-web"
+    "mnemosyne-web"
   ];
 
   # Formatting, clippy, and workspace tests run in `deploy/workspace-check.nix`.
   doCheck = false;
 
   meta = {
-    description = "Always-on OKF-in-git memory and knowledge-sharing service (REST + MCP, CLI, web UI)";
-    mainProgram = "memory-server";
+    description = "Mnemosyne: always-on OKF-in-git memory and knowledge-sharing service (REST + MCP, CLI, web UI)";
+    mainProgram = "mnemosyne-server";
   };
 }
