@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use chrono::NaiveDate;
-use mnemosyne_core::{EntryTypeName, SpaceId};
+use mnemosyne_core::{EntryTypeName, ProviderName, SpaceId};
 use mnemosyne_policy::Operation;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -514,6 +514,21 @@ async fn handle_tool_call(
             let outcome = service.administer(raw_token, action).await?;
             Ok(serde_json::to_value(outcome).expect("serializable AdminOutcome"))
         }
+        "provider_models" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ProviderModelsArguments {
+                provider: ProviderName,
+            }
+            let args: ProviderModelsArguments =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
+                    McpCallFailure::InvalidParams(format!(
+                        "invalid `provider_models` arguments: {error}"
+                    ))
+                })?;
+            let models = service.provider_models(raw_token, &args.provider).await?;
+            Ok(serde_json::to_value(models).expect("serializable ProviderModels"))
+        }
         "admin_history" => {
             let args: HistoryQueryParams =
                 serde_json::from_value(parsed.arguments).map_err(|error| {
@@ -710,6 +725,15 @@ pub(crate) fn tool_definitions() -> Value {
                 },
                 "required": ["action"],
                 "additionalProperties": true
+            }
+        },
+        {
+            "name": "provider_models",
+            "description": "Admins only: the models a configured provider offers, asked of the provider itself, to pick a model for `route_task`. A route may still name a model the list lacks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "provider": { "type": "string", "description": "A provider name from admin_overview (settings.llm.providers)." } },
+                "required": ["provider"]
             }
         },
         {

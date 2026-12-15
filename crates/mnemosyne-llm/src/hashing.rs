@@ -21,8 +21,6 @@ static DESCRIPTOR: AdapterDescriptor = AdapterDescriptor {
     reasoning_effort: false,
     dimensions: true,
     options: &[],
-    suggested_chat_models: &[],
-    suggested_embedding_models: &["hashing"],
 };
 
 /// The adapter for the built-in hashing embedder.
@@ -43,7 +41,18 @@ impl Adapter for HashingAdapter {
             route.dimensions.unwrap_or(DEFAULT_HASHING_DIMENSIONS),
         )))
     }
+
+    fn list_models<'a>(
+        &'a self,
+        _provider_name: &'a str,
+        _provider: &'a ProviderConfig,
+    ) -> LlmFuture<'a, Vec<String>> {
+        Box::pin(async { Ok(vec![HASHING_MODEL.to_owned()]) })
+    }
 }
+/// The one model name the hashing embedder answers to.
+const HASHING_MODEL: &str = "hashing";
+
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 

@@ -14,7 +14,7 @@ use crate::anthropic::AnthropicAdapter;
 use crate::config::{ProviderConfig, TaskRoute};
 use crate::error::LlmError;
 use crate::hashing::HashingAdapter;
-use crate::model::{ChatModel, EmbeddingModel, LlmTask};
+use crate::model::{ChatModel, EmbeddingModel, LlmFuture, LlmTask};
 use crate::openai_compatible::OpenAiCompatibleAdapter;
 
 /// Whether an adapter takes a setting.
@@ -53,9 +53,6 @@ pub struct AdapterDescriptor {
     pub reasoning_effort: bool,
     pub dimensions: bool,
     pub options: &'static [AdapterOption],
-    /// Offered in pickers; any other model name is accepted too.
-    pub suggested_chat_models: &'static [&'static str],
-    pub suggested_embedding_models: &'static [&'static str],
 }
 
 /// One kind of model provider.
@@ -85,6 +82,14 @@ pub trait Adapter: Send + Sync {
             self.descriptor().label
         )))
     }
+
+    /// The models the provider offers, as it names them, for pickers. Any
+    /// other name is still accepted in a route.
+    fn list_models<'a>(
+        &'a self,
+        provider_name: &'a str,
+        provider: &'a ProviderConfig,
+    ) -> LlmFuture<'a, Vec<String>>;
 }
 
 /// Every adapter this build offers.

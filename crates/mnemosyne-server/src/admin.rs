@@ -653,6 +653,14 @@ pub struct AdminCatalog {
 }
 
 /// Everything an admin can change, in one read. Secrets appear only as the
+/// What a provider says it offers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderModels {
+    pub provider: String,
+    /// Model names as the provider gives them; a route may name others too.
+    pub models: Vec<String>,
+}
+
 /// names of those stored.
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminOverview {
@@ -739,6 +747,35 @@ impl MnemosyneService {
                     ReasoningEffort::Max,
                 ],
             },
+        })
+    }
+
+    /// The models a configured provider offers, asked of the provider itself
+    /// (with its stored key), so routes can be picked from a list.
+    pub async fn provider_models(
+        &self,
+        raw_token: Option<&str>,
+        provider: &ProviderName,
+    ) -> Result<ProviderModels, ServerError> {
+        self.authorize_admin(raw_token, &format!("admin:models:{provider}"))
+            .await?;
+        let settings = self
+            .runtime()
+            .settings
+            .with_secrets(&self.config_store.secrets().await?);
+        let config = settings
+            .llm
+            .providers
+            .get(provider.as_str())
+            .ok_or_else(|| ServerError::NotFound(format!("no model provider `{provider}`")))?;
+        let models = config
+            .adapter
+            .adapter()
+            .list_models(provider.as_str(), config)
+            .await?;
+        Ok(ProviderModels {
+            provider: provider.to_string(),
+            models,
         })
     }
 

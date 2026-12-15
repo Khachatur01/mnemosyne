@@ -369,7 +369,7 @@ Other MCP clients take the same URL and header, often as JSON:
 | `whoami` | Who the token belongs to, its spaces, roles and operations | any valid token |
 | `reminder_settings` | Show your reminder settings (no arguments) or change them (any field) | `manage_notifications`, users only |
 | `list_reminders` | Your reminders and their delivery | `manage_notifications`, users only |
-| `admin_overview`, `administer`, `admin_history`, `audit_log` | Administration | admin users only; never agents |
+| `admin_overview`, `administer`, `provider_models`, `admin_history`, `audit_log` | Administration | admin users only; never agents |
 
 With the `agent-only` role an agent can read and propose, but never accept its own proposals: a person reviews everything it writes.
 
@@ -380,9 +380,9 @@ With the `agent-only` role an agent can read and propose, but never accept its o
 Admins configure the server while it runs. Every surface does the same things:
 
 - **Web UI:** **Admin**, one tab per area.
-- **CLI:** `mnemosyne-cli admin show`, `mnemosyne-cli admin apply '<json>'`, `mnemosyne-cli admin history`, `mnemosyne-cli admin audit`.
-- **REST:** `GET /v1/admin`, `POST /v1/admin/actions`, `GET /v1/admin/history`, `GET /v1/admin/audit`.
-- **MCP:** `admin_overview`, `administer`, `admin_history`, `audit_log`.
+- **CLI:** `mnemosyne-cli admin show`, `mnemosyne-cli admin apply '<json>'`, `mnemosyne-cli admin models <provider>`, `mnemosyne-cli admin history`, `mnemosyne-cli admin audit`.
+- **REST:** `GET /v1/admin`, `POST /v1/admin/actions`, `GET /v1/admin/providers/{provider}/models`, `GET /v1/admin/history`, `GET /v1/admin/audit`.
+- **MCP:** `admin_overview`, `administer`, `provider_models`, `admin_history`, `audit_log`.
 
 Forms show only what fits: an adapter's own fields, the providers that can serve a task, the roles a person may hold; actions that would be refused (removing the last admin, the only owner of a space, a role in use, the token you are signed in with) are disabled with the reason. The server refuses them anyway.
 
@@ -488,6 +488,8 @@ A provider is reached through an **adapter**. The service itself knows only gene
 | `hashing` | embeddings | Nothing: built in, offline, no model. Basic semantic search; a good default |
 
 Settings an adapter does not take are refused, whichever adapter it is. A networked adapter also takes `timeout_seconds` (default 120) and `max_retries` (default 2, at most 10; timeouts, 408, 429 and 5xx are retried).
+
+The model is picked from a list the server asks the provider for (its `/models` listing, with the stored key); for the `embed` task, names with "embed" come first. A provider that cannot be reached, or a model it does not list, can still be typed under **Other…**. From the CLI, `mnemosyne-cli admin models local` prints the same list.
 
 A route names a provider and a model, and may set options the provider's adapter supports: `max_output_tokens` and `reasoning_effort` (`low`, `medium`, `high`, `max`) for chat tasks, `dimensions` for embeddings. Options an adapter does not support, or a task it cannot serve, are refused; in the web UI only fitting providers and options are offered.
 
@@ -698,6 +700,7 @@ All endpoints except `/healthz` need `Authorization: Bearer <token>`. Errors are
 | `GET` | `/v1/reminders` | `limit` | Your reminders with delivery states |
 | `GET` | `/v1/admin` | | Admins: configuration, people, memberships, tokens, stored secret names, problems |
 | `POST` | `/v1/admin/actions` | one action (below) | Admins: make a change |
+| `GET` | `/v1/admin/providers/{provider}/models` | | Admins: the models the provider offers, asked of it with its stored key |
 | `GET` | `/v1/admin/history` | `limit` | Admins: configuration revisions |
 | `GET` | `/v1/admin/audit` | `limit`, `space`, `outcome` (`allowed`, `denied`) | Admins: audit log |
 
@@ -734,7 +737,7 @@ The answer is `{"summary": "...", "revision": 7}` (the new configuration revisio
 
 ### MCP tools
 
-`search`, `read`, `remember`, `ingest`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`; for admins `admin_overview`, `administer` (takes one admin action), `admin_history`, `audit_log`. The endpoint is `POST /mcp` with the bearer token; `tools/list` describes each tool's arguments.
+`search`, `read`, `remember`, `ingest`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`; for admins `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`, `audit_log`. The endpoint is `POST /mcp` with the bearer token; `tools/list` describes each tool's arguments.
 
 ### CLI commands
 
@@ -757,6 +760,7 @@ The answer is `{"summary": "...", "revision": 7}` (the new configuration revisio
 | `mnemosyne-cli notify set [--enable\|--disable] [--channel C]… [--no-channels] [--lead-days 7,1] [--remind-on-due-date true\|false] [--overdue-every N] [--overdue-horizon N] [--at HH:MM] [--timezone TZ] [--space S]… [--all-spaces]` | Change them |
 | `mnemosyne-cli admin show` | Admins: the configuration and access |
 | `mnemosyne-cli admin apply '<json>'` (or `-` for stdin) | Admins: one action |
+| `mnemosyne-cli admin models PROVIDER` | Admins: the models a provider offers |
 | `mnemosyne-cli admin history [--limit N]` | Admins: configuration revisions |
 | `mnemosyne-cli admin audit [--limit N] [--denied] [--space S]` | Admins: audit log |
 

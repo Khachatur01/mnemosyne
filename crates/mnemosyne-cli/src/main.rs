@@ -186,6 +186,8 @@ enum AdminCommand {
     /// Make one change, given as JSON such as
     /// `{"action": "put_space", "space_id": "family"}`; `-` reads stdin.
     Apply { action: String },
+    /// The models a provider offers, to pick one for `route_task`.
+    Models { provider: String },
     /// Configuration revisions, newest first.
     History {
         #[arg(long)]
@@ -808,6 +810,16 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                             token["token_id"].as_str().unwrap_or_default(),
                             token["secret"].as_str().unwrap_or_default()
                         );
+                    }
+                }
+            }
+            AdminCommand::Models { provider } => {
+                let listing = client.provider_models(&provider).await?;
+                if output_json {
+                    println!("{}", serde_json::to_string_pretty(&listing)?);
+                } else {
+                    for model in listing["models"].as_array().into_iter().flatten() {
+                        println!("{}", model.as_str().unwrap_or_default());
                     }
                 }
             }

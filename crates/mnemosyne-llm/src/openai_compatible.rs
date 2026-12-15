@@ -26,8 +26,6 @@ static DESCRIPTOR: AdapterDescriptor = AdapterDescriptor {
     reasoning_effort: true,
     dimensions: true,
     options: &[],
-    suggested_chat_models: &[],
-    suggested_embedding_models: &[],
 };
 
 /// The adapter for OpenAI-compatible servers.
@@ -62,6 +60,23 @@ impl Adapter for OpenAiCompatibleAdapter {
             provider,
             route,
         )?))
+    }
+
+    fn list_models<'a>(
+        &'a self,
+        provider_name: &'a str,
+        provider: &'a ProviderConfig,
+    ) -> LlmFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            let endpoint = OpenAiEndpoint::new(provider_name, provider)?;
+            let body = endpoint
+                .transport
+                .get_json(&join_url(&endpoint.base_url, "models"), &endpoint.headers)
+                .await?;
+            let mut models = endpoint.transport.listed_model_ids(&body)?;
+            models.sort();
+            Ok(models)
+        })
     }
 }
 

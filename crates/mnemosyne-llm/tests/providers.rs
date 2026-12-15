@@ -236,3 +236,61 @@ model = "nomic-embed-text"
     assert_eq!(requests[1].0, "/v1/embeddings");
     assert_eq!(requests[1].2["input"], json!(["first", "second"]));
 }
+
+#[tokio::test]
+async fn adapters_list_the_models_their_provider_offers() {
+    type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
+    async fn listing(
+        State(seen): State<Seen>,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+    ) -> axum::Json<Value> {
+        seen.lock().unwrap().push((uri.to_string(), headers));
+        axum::Json(json!({ "data": [{ "id": "zeta" }, { "id": "alpha-embed" }] }))
+    }
+    let seen: Seen = Arc::default();
+    let router = Router::new()
+        .route("/{*path}", axum::routing::get(listing))
+        .with_state(seen.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let mut llm = config(&format!(
+        r#"
+[providers.local]
+adapter = "openai-compatible"
+base_url = "http://{address}/v1"
+
+[providers.cloud]
+adapter = "anthropic"
+base_url = "http://{address}"
+
+[providers.offline]
+adapter = "hashing"
+"#
+    ));
+    llm.providers.get_mut("cloud").unwrap().api_key = Some("secret-key".to_owned());
+    let list = |name: &str| {
+        let provider = llm.providers[name].clone();
+        let name = name.to_owned();
+        async move {
+            provider
+                .adapter
+                .adapter()
+                .list_models(&name, &provider)
+                .await
+                .unwrap()
+        }
+    };
+
+    assert_eq!(list("local").await, ["alpha-embed", "zeta"], "sorted");
+    assert_eq!(list("cloud").await, ["zeta", "alpha-embed"], "API order");
+    assert_eq!(list("offline").await, ["hashing"]);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].0, "/v1/models");
+    assert_eq!(seen[1].0, "/v1/models?limit=1000");
+    assert_eq!(seen[1].1["x-api-key"], "secret-key");
+    assert_eq!(seen.len(), 2, "hashing asks nobody");
+}

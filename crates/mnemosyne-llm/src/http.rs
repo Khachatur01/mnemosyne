@@ -56,13 +56,21 @@ impl JsonTransport {
         }
     }
 
+    /// One GET without retries: listings are asked for by a person waiting.
+    pub(crate) async fn get_json(&self, url: &str, headers: &HeaderMap) -> Result<Value, LlmError> {
+        match self.client.get(url).headers(headers.clone()).send().await {
+            Ok(response) => self.read_response(response).await.0,
+            Err(error) => Err(self.transport_error(error)),
+        }
+    }
+
     async fn post_once(
         &self,
         url: &str,
         headers: &HeaderMap,
         body: &Value,
     ) -> (Result<Value, LlmError>, Option<Duration>) {
-        let response = match self
+        match self
             .client
             .post(url)
             .headers(headers.clone())
@@ -70,9 +78,15 @@ impl JsonTransport {
             .send()
             .await
         {
-            Ok(response) => response,
-            Err(error) => return (Err(self.transport_error(error)), None),
-        };
+            Ok(response) => self.read_response(response).await,
+            Err(error) => (Err(self.transport_error(error)), None),
+        }
+    }
+
+    async fn read_response(
+        &self,
+        response: reqwest::Response,
+    ) -> (Result<Value, LlmError>, Option<Duration>) {
         let status = response.status();
         let retry_after = response
             .headers()
@@ -107,6 +121,19 @@ impl JsonTransport {
             provider: self.provider_name.clone(),
             message: error.to_string(),
         }
+    }
+
+    /// Model ids from a `{"data": [{"id": ...}, ...]}` listing, the shape
+    /// both OpenAI-compatible servers and the Messages API use.
+    pub(crate) fn listed_model_ids(&self, body: &Value) -> Result<Vec<String>, LlmError> {
+        let listed = body["data"]
+            .as_array()
+            .ok_or_else(|| self.invalid_response("model listing has no `data` array"))?;
+        Ok(listed
+            .iter()
+            .filter_map(|model| model["id"].as_str())
+            .map(str::to_owned)
+            .collect())
     }
 
     pub(crate) fn invalid_response(&self, message: impl Into<String>) -> LlmError {

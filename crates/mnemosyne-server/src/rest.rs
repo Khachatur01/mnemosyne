@@ -6,12 +6,13 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use mnemosyne_core::SpaceId;
+use mnemosyne_core::{ProviderName, SpaceId};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::admin::{
     AdminAction, AdminOutcome, AdminOverview, AuditLogQueryParams, HistoryQueryParams,
+    ProviderModels,
 };
 use crate::api_types::{
     CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse, EntryView,
@@ -111,6 +112,10 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
         .route("/v1/admin/actions", post(handle_admin_action))
         .route("/v1/admin/history", get(handle_admin_history))
         .route("/v1/admin/audit", get(handle_admin_audit))
+        .route(
+            "/v1/admin/providers/{provider}/models",
+            get(handle_provider_models),
+        )
 }
 
 async fn health_check() -> Json<serde_json::Value> {
@@ -306,6 +311,17 @@ async fn handle_admin_history(
     let token = extract_bearer_token(&headers);
     let revisions = service.admin_history(token, params.limit).await?;
     Ok(Json(json!({ "revisions": revisions })))
+}
+
+async fn handle_provider_models(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Result<Json<ProviderModels>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let provider = ProviderName::new(&provider)
+        .map_err(|error| ServerError::BadRequest(format!("provider: {error}")))?;
+    Ok(Json(service.provider_models(token, &provider).await?))
 }
 
 async fn handle_admin_audit(

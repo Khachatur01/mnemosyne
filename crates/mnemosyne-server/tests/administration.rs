@@ -762,3 +762,61 @@ async fn entry_types_are_data_and_behaviour_follows_their_options() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(reply["error"].as_str().unwrap().contains("at least one"));
 }
+
+#[tokio::test]
+async fn admins_list_the_models_a_provider_offers() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    server
+        .act_ok(
+            &admin,
+            json!({ "action": "put_model_provider", "name": "offline", "adapter": "hashing" }),
+        )
+        .await;
+
+    let (status, listing) = server
+        .get(&admin, "/v1/admin/providers/offline/models")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    assert_eq!(
+        listing,
+        json!({ "provider": "offline", "models": ["hashing"] })
+    );
+    assert_eq!(
+        server
+            .get(&admin, "/v1/admin/providers/missing/models")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        server
+            .get(&admin, "/v1/admin/providers/Not%20A%20Name/models")
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // People who are not admins cannot ask.
+    server
+        .act_ok(
+            &admin,
+            json!({ "action": "put_principal", "principal_id": "anna", "display_name": "Anna", "kind": "user" }),
+        )
+        .await;
+    let issued = server
+        .act_ok(
+            &admin,
+            json!({ "action": "issue_token", "principal_id": "anna", "all_spaces": true, "operations": ["search"] }),
+        )
+        .await;
+    let anna = issued["issued_token"]["secret"].as_str().unwrap();
+    assert_eq!(
+        server
+            .get(anna, "/v1/admin/providers/offline/models")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+}

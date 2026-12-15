@@ -34,8 +34,6 @@ static DESCRIPTOR: AdapterDescriptor = AdapterDescriptor {
         description: "When a model declines a request, let the API retry it on its recommended fallback model. Turn off for models without one.",
         default: true,
     }],
-    suggested_chat_models: &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
-    suggested_embedding_models: &[],
 };
 
 /// The adapter for the Anthropic Messages API.
@@ -58,6 +56,68 @@ impl Adapter for AnthropicAdapter {
             route,
         )?))
     }
+
+    fn list_models<'a>(
+        &'a self,
+        provider_name: &'a str,
+        provider: &'a ProviderConfig,
+    ) -> LlmFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            let connection = Connection::new(provider_name, provider)?;
+            let body = connection
+                .transport
+                .get_json(
+                    &join_url(&connection.base_url, "v1/models?limit=1000"),
+                    &connection.headers,
+                )
+                .await?;
+            // Newest first, as the API lists them.
+            connection.transport.listed_model_ids(&body)
+        })
+    }
+}
+
+/// How to reach the API: base URL, transport and the headers every call needs.
+struct Connection {
+    transport: JsonTransport,
+    base_url: String,
+    headers: HeaderMap,
+}
+
+impl Connection {
+    fn new(provider_name: &str, provider: &ProviderConfig) -> Result<Self, LlmError> {
+        let api_key = provider.resolve_api_key(provider_name)?.ok_or_else(|| {
+            LlmError::Config(format!(
+                "provider `{provider_name}` needs `api_key_env` or `api_key_file`"
+            ))
+        })?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_str(&api_key).map_err(|_| {
+                LlmError::Config(format!(
+                    "provider `{provider_name}`: API key is not a valid header value"
+                ))
+            })?,
+        );
+        headers.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static(API_VERSION),
+        );
+        Ok(Self {
+            transport: JsonTransport::new(
+                provider_name,
+                provider.timeout_seconds,
+                provider.max_retries,
+            )?,
+            base_url: provider
+                .base_url
+                .clone()
+                .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_owned()),
+            headers,
+        })
+    }
 }
 
 /// Claude through the Messages API (`POST /v1/messages`), one route per instance.
@@ -77,30 +137,11 @@ impl AnthropicChatModel {
         provider: &ProviderConfig,
         route: &TaskRoute,
     ) -> Result<Self, LlmError> {
-        let api_key = provider.resolve_api_key(provider_name)?.ok_or_else(|| {
-            LlmError::Config(format!(
-                "provider `{provider_name}` needs `api_key_env` or `api_key_file`"
-            ))
-        })?;
-        let base_url = provider
-            .base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_ANTHROPIC_BASE_URL);
-
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(
-            HeaderName::from_static("x-api-key"),
-            HeaderValue::from_str(&api_key).map_err(|_| {
-                LlmError::Config(format!(
-                    "provider `{provider_name}`: API key is not a valid header value"
-                ))
-            })?,
-        );
-        headers.insert(
-            HeaderName::from_static("anthropic-version"),
-            HeaderValue::from_static(API_VERSION),
-        );
+        let Connection {
+            transport,
+            base_url,
+            mut headers,
+        } = Connection::new(provider_name, provider)?;
         let server_fallbacks = provider.option(SERVER_FALLBACKS_OPTION);
         if server_fallbacks {
             headers.insert(
@@ -110,12 +151,8 @@ impl AnthropicChatModel {
         }
 
         Ok(Self {
-            transport: JsonTransport::new(
-                provider_name,
-                provider.timeout_seconds,
-                provider.max_retries,
-            )?,
-            url: join_url(base_url, "v1/messages"),
+            transport,
+            url: join_url(&base_url, "v1/messages"),
             headers,
             model: route.model.clone(),
             max_tokens: route.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS),

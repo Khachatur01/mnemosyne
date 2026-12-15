@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use axum::Router;
 
-pub use admin::{AdminAction, AdminOutcome, AdminOverview, IssuedToken, SecretUpdate};
+pub use admin::{
+    AdminAction, AdminOutcome, AdminOverview, IssuedToken, ProviderModels, SecretUpdate,
+};
 pub use config::{MembershipConfig, PrincipalConfig, ServerConfig, SpaceConfig, TokenConfig};
 pub use error::ServerError;
 pub use scheduler::run_reminder_scheduler;

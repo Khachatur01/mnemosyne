@@ -23,6 +23,10 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
     ("/v1/admin/actions", &["administer"]),
     ("/v1/admin/history", &["admin_history"]),
     ("/v1/admin/audit", &["audit_log"]),
+    (
+        "/v1/admin/providers/{provider}/models",
+        &["provider_models"],
+    ),
 ];
 
 /// REST paths with no MCP counterpart on purpose.

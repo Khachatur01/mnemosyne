@@ -827,6 +827,7 @@ async fn mcp_over_http_exposes_all_tools_and_enforces_cross_space_isolation() {
             "list_reminders".to_owned(),
             "admin_overview".to_owned(),
             "administer".to_owned(),
+            "provider_models".to_owned(),
             "admin_history".to_owned(),
             "audit_log".to_owned(),
         ])

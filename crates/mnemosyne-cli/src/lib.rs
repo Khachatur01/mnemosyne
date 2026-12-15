@@ -688,6 +688,12 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
+    /// Admins only: the models a configured provider offers.
+    pub async fn provider_models(&self, provider: &str) -> Result<serde_json::Value, CliError> {
+        self.admin_get(&format!("/v1/admin/providers/{provider}/models"), &[])
+            .await
+    }
+
     /// Admins only: configuration revisions, newest first.
     pub async fn admin_history(&self, limit: Option<usize>) -> Result<serde_json::Value, CliError> {
         let query: Vec<(&str, String)> = limit
