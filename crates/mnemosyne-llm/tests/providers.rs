@@ -265,9 +265,6 @@ base_url = "http://{address}/v1"
 [providers.cloud]
 adapter = "anthropic"
 base_url = "http://{address}"
-
-[providers.offline]
-adapter = "hashing"
 "#
     ));
     llm.providers.get_mut("cloud").unwrap().api_key = Some("secret-key".to_owned());
@@ -286,11 +283,9 @@ adapter = "hashing"
 
     assert_eq!(list("local").await, ["alpha-embed", "zeta"], "sorted");
     assert_eq!(list("cloud").await, ["zeta", "alpha-embed"], "API order");
-    assert_eq!(list("offline").await, ["hashing"]);
 
     let seen = seen.lock().unwrap();
     assert_eq!(seen[0].0, "/v1/models");
     assert_eq!(seen[1].0, "/v1/models?limit=1000");
     assert_eq!(seen[1].1["x-api-key"], "secret-key");
-    assert_eq!(seen.len(), 2, "hashing asks nobody");
 }

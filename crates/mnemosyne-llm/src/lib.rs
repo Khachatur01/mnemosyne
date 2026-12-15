@@ -4,8 +4,8 @@
 //!
 //! Providers sit behind adapters (see [`Adapter`]); the rest of the service
 //! uses only generic concepts. This build has adapters for any
-//! OpenAI-compatible server, the Anthropic Messages API, and a local hashing
-//! embedder that needs no model.
+//! OpenAI-compatible server and the Anthropic Messages API. `HashingEmbedder`
+//! and `ScriptedChatModel` are test doubles, not providers.
 
 mod adapter;
 mod anthropic;

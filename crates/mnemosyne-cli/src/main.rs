@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chrono::NaiveDate;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use mnemosyne_cli::{
     CliCommitmentsFilter, CliCompleteCommitmentRequest, CliError, CliIngestRequest,
-    CliNotificationPreferenceUpdate, CliNotificationPreferenceView, CliProposalOutcome,
+    CliNotificationPreferenceUpdate, CliNotificationPreferenceView, CliPage, CliProposalOutcome,
     CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliSourceFormat,
     CliWriteInboxRequest, MnemosyneRestClient,
 };
@@ -45,6 +45,33 @@ struct CliArgs {
     command: Command,
 }
 
+/// Which page of a long list to show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Args)]
+struct PageArgs {
+    /// How many items to show (1 to 500).
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Skip this many items; a listing with more says which offset is next.
+    #[arg(long)]
+    offset: Option<usize>,
+}
+
+impl From<PageArgs> for CliPage {
+    fn from(page: PageArgs) -> Self {
+        Self {
+            limit: page.limit,
+            offset: page.offset,
+        }
+    }
+}
+
+/// Tells how to see the next page when there is one.
+fn print_next_page(next_offset: Option<usize>) {
+    if let Some(next_offset) = next_offset {
+        println!("More: add --offset {next_offset}");
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Search reviewed knowledge entries across authorized spaces.
@@ -64,8 +91,8 @@ enum Command {
         /// Rank staleness as of this date (default: today).
         #[arg(long = "as-of")]
         as_of_date: Option<NaiveDate>,
-        #[arg(long)]
-        limit: Option<usize>,
+        #[command(flatten)]
+        page: PageArgs,
     },
 
     /// Read a full OKF entry (or `index.md`) and its link neighborhood.
@@ -142,8 +169,8 @@ enum Command {
         /// Also list commitments marked done.
         #[arg(long)]
         include_completed: bool,
-        #[arg(long)]
-        limit: Option<usize>,
+        #[command(flatten)]
+        page: PageArgs,
     },
 
     /// Mark a commitment done (no more reminders), or reopen it.
@@ -157,10 +184,21 @@ enum Command {
         reopen: bool,
     },
 
+    /// The knowledge graph: entries and the wikilinks between them.
+    Graph {
+        /// Only these spaces (repeatable; default: all you may read).
+        #[arg(long = "space")]
+        spaces: Vec<SpaceId>,
+        #[arg(long)]
+        include_inbox: bool,
+        #[arg(long)]
+        include_archived: bool,
+    },
+
     /// Show your recent commitment reminders and how they were delivered.
     Reminders {
-        #[arg(long)]
-        limit: Option<usize>,
+        #[command(flatten)]
+        page: PageArgs,
     },
 
     /// Show or change your reminder settings.
@@ -190,13 +228,13 @@ enum AdminCommand {
     Models { provider: String },
     /// Configuration revisions, newest first.
     History {
-        #[arg(long)]
-        limit: Option<usize>,
+        #[command(flatten)]
+        page: PageArgs,
     },
     /// The security audit log, newest first.
     Audit {
-        #[arg(long)]
-        limit: Option<usize>,
+        #[command(flatten)]
+        page: PageArgs,
         /// Only denied requests.
         #[arg(long)]
         denied: bool,
@@ -251,7 +289,11 @@ enum NotifyCommand {
 #[derive(Debug, Subcommand)]
 enum InboxCommand {
     /// List pending inbox items in a space.
-    List { space: SpaceId },
+    List {
+        space: SpaceId,
+        #[command(flatten)]
+        page: PageArgs,
+    },
     /// Promote an inbox item to `active` (optionally editing fields or destination path).
     Accept {
         space: SpaceId,
@@ -344,7 +386,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             include_inbox,
             include_archived,
             as_of_date,
-            limit,
+            page,
         } => {
             let response = client
                 .search(&CliSearchRequest {
@@ -354,7 +396,8 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     include_inbox,
                     include_archived,
                     as_of_date,
-                    limit,
+                    limit: page.limit,
+                    offset: page.offset,
                 })
                 .await?;
             if output_json {
@@ -374,6 +417,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                         snippet = hit.snippet,
                     );
                 }
+                print_next_page(response.page.and_then(|page| page.next_offset));
             }
         }
         Command::Read { space, path } => {
@@ -547,8 +591,8 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             }
         }
         Command::Inbox { action } => match action {
-            InboxCommand::List { space } => {
-                let response = client.list_inbox(&space).await?;
+            InboxCommand::List { space, page } => {
+                let response = client.list_inbox(&space, page.into()).await?;
                 if output_json {
                     println!("{}", serde_json::to_string_pretty(&response)?);
                 } else if response.items.is_empty() {
@@ -574,6 +618,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                             println!("    adds to `{path}`");
                         }
                     }
+                    print_next_page(response.page.and_then(|page| page.next_offset));
                 }
             }
             InboxCommand::Accept {
@@ -709,13 +754,13 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             include_inbox,
             include_archived,
             include_completed,
-            limit,
+            page,
         } => {
             let filter = CliCommitmentsFilter {
                 include_inbox,
                 include_archived,
                 include_completed,
-                limit,
+                page: page.into(),
             };
             let response = client.list_commitments(&spaces, filter).await?;
             if output_json {
@@ -742,6 +787,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                         status = commitment.status,
                     );
                 }
+                print_next_page(response.page.and_then(|page| page.next_offset));
             }
         }
         Command::Complete {
@@ -823,8 +869,8 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     }
                 }
             }
-            AdminCommand::History { limit } => {
-                let history = client.admin_history(limit).await?;
+            AdminCommand::History { page } => {
+                let history = client.admin_history(page.into()).await?;
                 if output_json {
                     println!("{}", serde_json::to_string_pretty(&history)?);
                 } else {
@@ -837,15 +883,20 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                             text_of(&revision["summary"])
                         );
                     }
+                    print_next_page(
+                        history["page"]["next_offset"]
+                            .as_u64()
+                            .map(|next| next as usize),
+                    );
                 }
             }
             AdminCommand::Audit {
-                limit,
+                page,
                 denied,
                 space,
             } => {
                 let audit = client
-                    .admin_audit(limit, denied.then_some("denied"), space.as_ref())
+                    .admin_audit(page.into(), denied.then_some("denied"), space.as_ref())
                     .await?;
                 if output_json {
                     println!("{}", serde_json::to_string_pretty(&audit)?);
@@ -864,6 +915,11 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                                 .unwrap_or_default()
                         );
                     }
+                    print_next_page(
+                        audit["page"]["next_offset"]
+                            .as_u64()
+                            .map(|next| next as usize),
+                    );
                 }
             }
         },
@@ -895,8 +951,35 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
         }
-        Command::Reminders { limit } => {
-            let response = client.list_reminders(limit).await?;
+        Command::Graph {
+            spaces,
+            include_inbox,
+            include_archived,
+        } => {
+            let graph = client
+                .graph(&spaces, include_inbox, include_archived)
+                .await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&graph)?);
+            } else {
+                let nodes = graph["nodes"].as_array().map_or(0, Vec::len);
+                let edges = graph["edges"].as_array().into_iter().flatten();
+                let edges: Vec<&serde_json::Value> = edges.collect();
+                println!("{nodes} nodes, {} links", edges.len());
+                for edge in edges {
+                    println!(
+                        "{} -> {}",
+                        text_of(&edge["source"]),
+                        text_of(&edge["target"])
+                    );
+                }
+                if graph["truncated"] == true {
+                    println!("(truncated: too many entries; pick spaces with --space)");
+                }
+            }
+        }
+        Command::Reminders { page } => {
+            let response = client.list_reminders(page.into()).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&response)?);
             } else if response.reminders.is_empty() {
@@ -924,6 +1007,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                         },
                     );
                 }
+                print_next_page(response.page.and_then(|page| page.next_offset));
             }
         }
         Command::Notify { action } => {
@@ -1363,11 +1447,23 @@ mod tests {
                 .is_err()
         );
 
-        let reminders =
-            CliArgs::try_parse_from(["mnemosyne-cli", "reminders", "--limit", "5"]).unwrap();
+        let reminders = CliArgs::try_parse_from([
+            "mnemosyne-cli",
+            "reminders",
+            "--limit",
+            "5",
+            "--offset",
+            "10",
+        ])
+        .unwrap();
         assert!(matches!(
             reminders.command,
-            Command::Reminders { limit: Some(5) }
+            Command::Reminders {
+                page: PageArgs {
+                    limit: Some(5),
+                    offset: Some(10)
+                }
+            }
         ));
 
         let whoami = CliArgs::try_parse_from(["mnemosyne-cli", "whoami"]).unwrap();

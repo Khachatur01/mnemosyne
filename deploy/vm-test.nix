@@ -65,12 +65,11 @@ pkgs.testers.runNixOSTest {
         })
         secret = issued["issued_token"]["secret"]
         machine.succeed(f"echo {secret} > /tmp/alice.token && chmod 644 /tmp/alice.token")
-        administer({"action": "put_model_provider", "name": "offline", "adapter": "hashing"})
-        administer({"action": "route_task", "task": "embed", "route": {"provider": "offline", "model": "hashing"}})
+        administer({"action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": "http://127.0.0.1:11434/v1"})
         administer({"action": "put_channel", "name": "journal", "kind": "log"})
         outcome = administer({"action": "set_reminder_schedule", "tick_seconds": 2})
-        assert outcome["revision"] >= 6, outcome
-        assert "/var/lib/mnemosyne/spaces/private" in as_operator("mnemosyne-cli admin show")
+        assert outcome["revision"] >= 5, outcome
+        assert "spaces/private" in as_operator("mnemosyne-cli admin show")
 
     with subtest("the new user works at once"):
         alice = "/tmp/alice.token"
@@ -108,7 +107,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl restart mnemosyne.service")
         machine.wait_for_open_port(8080)
         assert "Pay rent" in as_operator("mnemosyne-cli commitments", "/tmp/alice.token")
-        assert "/var/lib/mnemosyne/spaces/private" in as_operator("mnemosyne-cli admin show")
+        assert "spaces/private" in as_operator("mnemosyne-cli admin show")
         machine.succeed("git -c safe.directory='*' -C /var/lib/mnemosyne/spaces/private log --oneline | grep pay-rent > /dev/null")
   '';
 }

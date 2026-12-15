@@ -13,7 +13,6 @@ use serde::Serialize;
 use crate::anthropic::AnthropicAdapter;
 use crate::config::{ProviderConfig, TaskRoute};
 use crate::error::LlmError;
-use crate::hashing::HashingAdapter;
 use crate::model::{ChatModel, EmbeddingModel, LlmFuture, LlmTask};
 use crate::openai_compatible::OpenAiCompatibleAdapter;
 
@@ -93,8 +92,7 @@ pub trait Adapter: Send + Sync {
 }
 
 /// Every adapter this build offers.
-pub const ADAPTERS: [&dyn Adapter; 3] =
-    [&OpenAiCompatibleAdapter, &AnthropicAdapter, &HashingAdapter];
+pub const ADAPTERS: [&dyn Adapter; 2] = [&OpenAiCompatibleAdapter, &AnthropicAdapter];
 
 pub fn find_adapter(id: &str) -> Option<&'static dyn Adapter> {
     ADAPTERS

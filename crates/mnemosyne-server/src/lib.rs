@@ -6,7 +6,9 @@ pub mod admin;
 pub mod api_types;
 pub mod config;
 pub mod error;
+pub mod graph;
 pub mod mcp;
+pub mod paging;
 #[cfg(test)]
 mod parity;
 pub mod rest;
@@ -23,6 +25,7 @@ pub use admin::{
 };
 pub use config::{MembershipConfig, PrincipalConfig, ServerConfig, SpaceConfig, TokenConfig};
 pub use error::ServerError;
+pub use paging::{PageInfo, PageOffset, PageSize};
 pub use scheduler::run_reminder_scheduler;
 pub use service::{MnemosyneService, ReminderTickReport, ServiceOptions};
 pub use settings::{ReminderSettings, ServiceSettings, StatePaths};

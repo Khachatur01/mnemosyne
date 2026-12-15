@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
+use mnemosyne_llm::{EmbeddingModel, HashingEmbedder};
 use mnemosyne_server::{MnemosyneService, ServiceOptions, build_router};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -72,6 +73,39 @@ impl Running {
         assert_eq!(status, StatusCode::OK, "{action} -> {body}");
         body
     }
+}
+
+/// A loopback OpenAI-compatible server: `/v1/models` lists one model and
+/// `/v1/embeddings` answers with the hashing test embedder.
+async fn fake_embedding_server() -> String {
+    async fn models() -> axum::Json<Value> {
+        axum::Json(json!({ "data": [{ "id": "fake-embed" }] }))
+    }
+    async fn embeddings(axum::Json(request): axum::Json<Value>) -> axum::Json<Value> {
+        let inputs: Vec<String> = request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|text| text.as_str().unwrap().to_owned())
+            .collect();
+        let vectors = HashingEmbedder::new(256)
+            .embed_batch(&inputs)
+            .await
+            .unwrap();
+        let data: Vec<Value> = vectors
+            .iter()
+            .enumerate()
+            .map(|(index, vector)| json!({ "index": index, "embedding": vector }))
+            .collect();
+        axum::Json(json!({ "data": data }))
+    }
+    let router = axum::Router::new()
+        .route("/v1/models", axum::routing::get(models))
+        .route("/v1/embeddings", axum::routing::post(embeddings));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{address}/v1")
 }
 
 fn read_token(path: &Path) -> String {
@@ -278,14 +312,15 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // Models: an embedder re-indexes; a provider that cannot be built is refused.
+    let embeddings_url = fake_embedding_server().await;
     server
         .act_ok(
             &admin,
-            json!({ "action": "put_model_provider", "name": "offline", "adapter": "hashing" }),
+            json!({ "action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": embeddings_url }),
         )
         .await;
     server
-        .act_ok(&admin, json!({ "action": "route_task", "task": "embed", "route": { "provider": "offline", "model": "hashing" } }))
+        .act_ok(&admin, json!({ "action": "route_task", "task": "embed", "route": { "provider": "local", "model": "fake-embed" } }))
         .await;
     let (_, search) = server
         .post(&alice, "/v1/search", json!({ "query": "train" }))
@@ -768,20 +803,19 @@ async fn admins_list_the_models_a_provider_offers() {
     let directory = tempfile::tempdir().unwrap();
     let (server, admin_token) = start(directory.path()).await;
     let admin = read_token(&admin_token.unwrap());
+    let embeddings_url = fake_embedding_server().await;
     server
         .act_ok(
             &admin,
-            json!({ "action": "put_model_provider", "name": "offline", "adapter": "hashing" }),
+            json!({ "action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": embeddings_url }),
         )
         .await;
 
-    let (status, listing) = server
-        .get(&admin, "/v1/admin/providers/offline/models")
-        .await;
+    let (status, listing) = server.get(&admin, "/v1/admin/providers/local/models").await;
     assert_eq!(status, StatusCode::OK, "{listing}");
     assert_eq!(
         listing,
-        json!({ "provider": "offline", "models": ["hashing"] })
+        json!({ "provider": "local", "models": ["fake-embed"] })
     );
     assert_eq!(
         server
@@ -813,10 +847,157 @@ async fn admins_list_the_models_a_provider_offers() {
         .await;
     let anna = issued["issued_token"]["secret"].as_str().unwrap();
     assert_eq!(
+        server.get(anna, "/v1/admin/providers/local/models").await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn every_list_comes_in_pages() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    server
+        .act_ok(&admin, json!({ "action": "put_space", "space_id": "home" }))
+        .await;
+    for title in ["First idea", "Second idea", "Third idea"] {
+        let (status, _) = server
+            .post(
+                &admin,
+                "/v1/spaces/home/inbox",
+                json!({ "entry_type": "decision", "title": title, "body": "An idea about pages." }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    let (_, first) = server.get(&admin, "/v1/spaces/home/inbox?limit=2").await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        first["page"],
+        json!({ "offset": 0, "limit": 2, "next_offset": 2 })
+    );
+    let (_, last) = server
+        .get(&admin, "/v1/spaces/home/inbox?limit=2&offset=2")
+        .await;
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    assert_eq!(last["page"]["next_offset"], Value::Null);
+
+    let (_, search) = server
+        .post(
+            &admin,
+            "/v1/search",
+            json!({ "query": "idea", "include_inbox": true, "limit": 1, "offset": 1 }),
+        )
+        .await;
+    assert_eq!(search["hits"].as_array().unwrap().len(), 1, "{search}");
+    assert_eq!(search["page"]["next_offset"], 2);
+
+    let (_, history) = server.get(&admin, "/v1/admin/history?limit=1").await;
+    assert_eq!(history["revisions"].as_array().unwrap().len(), 1);
+    assert_eq!(history["page"]["next_offset"], 1);
+    let (_, audit) = server.get(&admin, "/v1/admin/audit?limit=3").await;
+    assert_eq!(audit["events"].as_array().unwrap().len(), 3);
+
+    for refused in [
+        "/v1/spaces/home/inbox?limit=0",
+        "/v1/spaces/home/inbox?limit=501",
+        "/v1/admin/history?offset=10001",
+        "/v1/commitments?limit=-1",
+    ] {
+        assert_eq!(
+            server.get(&admin, refused).await.0,
+            StatusCode::BAD_REQUEST,
+            "{refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_knowledge_graph_links_entries_in_readable_spaces() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    for space in ["home", "work"] {
         server
-            .get(anna, "/v1/admin/providers/offline/models")
-            .await
-            .0,
+            .act_ok(&admin, json!({ "action": "put_space", "space_id": space }))
+            .await;
+    }
+    let accept = |space: &'static str, title: &'static str, body: &'static str| {
+        let server = &server;
+        let admin = admin.clone();
+        async move {
+            let (status, proposal) = server
+                .post(
+                    &admin,
+                    &format!("/v1/spaces/{space}/inbox"),
+                    json!({ "entry_type": "decision", "title": title, "body": body }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{proposal}");
+            let (status, review) = server
+                .post(
+                    &admin,
+                    &format!("/v1/spaces/{space}/inbox/review"),
+                    json!({ "inbox_path": proposal["inbox_path"], "decision": "accept" }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{review}");
+        }
+    };
+    accept(
+        "home",
+        "Use the train",
+        "Faster than [[decisions/skip-the-car]] and see [[timetable]].",
+    )
+    .await;
+    accept("home", "Skip the car", "Parking is expensive.").await;
+    accept("work", "Use Turso", "Embedded.").await;
+
+    let (status, graph) = server.get(&admin, "/v1/graph?spaces=home").await;
+    assert_eq!(status, StatusCode::OK, "{graph}");
+    let ids: Vec<&str> = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "home:decisions/skip-the-car.md",
+            "home:decisions/use-the-train.md",
+            "home:timetable"
+        ]
+    );
+    assert_eq!(graph["nodes"][2]["missing"], true);
+    assert_eq!(
+        graph["edges"],
+        json!([
+            { "source": "home:decisions/use-the-train.md", "target": "home:decisions/skip-the-car.md" },
+            { "source": "home:decisions/use-the-train.md", "target": "home:timetable" }
+        ])
+    );
+
+    let (_, everything) = server.get(&admin, "/v1/graph").await;
+    assert_eq!(everything["spaces"], json!(["home", "work"]));
+    assert_eq!(everything["nodes"].as_array().unwrap().len(), 4);
+
+    // Someone without a membership sees nothing of a space.
+    server
+        .act_ok(&admin, json!({ "action": "put_principal", "principal_id": "anna", "display_name": "Anna", "kind": "user" }))
+        .await;
+    server
+        .act_ok(&admin, json!({ "action": "set_membership", "space_id": "work", "principal_id": "anna", "role": "reader" }))
+        .await;
+    let issued = server
+        .act_ok(&admin, json!({ "action": "issue_token", "principal_id": "anna", "all_spaces": true, "operations": ["read"] }))
+        .await;
+    let anna = issued["issued_token"]["secret"].as_str().unwrap();
+    let (_, hers) = server.get(anna, "/v1/graph").await;
+    assert_eq!(hers["spaces"], json!(["work"]));
+    assert_eq!(
+        server.get(anna, "/v1/graph?spaces=home").await.0,
         StatusCode::FORBIDDEN
     );
 }

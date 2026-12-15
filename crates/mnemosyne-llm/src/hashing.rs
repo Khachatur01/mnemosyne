@@ -1,57 +1,10 @@
-use std::sync::Arc;
+//! A test double for embeddings: deterministic, offline, and no model. It is
+//! not offered as a provider; tests use it directly or behind a loopback
+//! fake server.
 
-use crate::adapter::{Adapter, AdapterDescriptor, Requirement};
-use crate::config::{ProviderConfig, TaskRoute};
-use crate::error::LlmError;
 use crate::model::{EmbeddingModel, LlmFuture};
 
 pub const DEFAULT_HASHING_DIMENSIONS: usize = 256;
-
-static DESCRIPTOR: AdapterDescriptor = AdapterDescriptor {
-    id: "hashing",
-    label: "Offline hashing embedder",
-    description: "Built in: turns words into vectors without any model or network. Basic semantic search and duplicate detection; nothing leaves the server.",
-    serves_chat: false,
-    serves_embeddings: true,
-    base_url: Requirement::Unused,
-    default_base_url: None,
-    api_key: Requirement::Unused,
-    networked: false,
-    max_output_tokens: false,
-    reasoning_effort: false,
-    dimensions: true,
-    options: &[],
-};
-
-/// The adapter for the built-in hashing embedder.
-pub struct HashingAdapter;
-
-impl Adapter for HashingAdapter {
-    fn descriptor(&self) -> &'static AdapterDescriptor {
-        &DESCRIPTOR
-    }
-
-    fn embedding_model(
-        &self,
-        _provider_name: &str,
-        _provider: &ProviderConfig,
-        route: &TaskRoute,
-    ) -> Result<Arc<dyn EmbeddingModel>, LlmError> {
-        Ok(Arc::new(HashingEmbedder::new(
-            route.dimensions.unwrap_or(DEFAULT_HASHING_DIMENSIONS),
-        )))
-    }
-
-    fn list_models<'a>(
-        &'a self,
-        _provider_name: &'a str,
-        _provider: &'a ProviderConfig,
-    ) -> LlmFuture<'a, Vec<String>> {
-        Box::pin(async { Ok(vec![HASHING_MODEL.to_owned()]) })
-    }
-}
-/// The one model name the hashing embedder answers to.
-const HASHING_MODEL: &str = "hashing";
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;

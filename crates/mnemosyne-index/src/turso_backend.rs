@@ -10,7 +10,8 @@ use turso::{Builder, Connection, Database, Value};
 
 use crate::error::IndexError;
 use crate::model::{
-    BoxFuture, IndexStorage, LinkNeighborhood, SearchHit, SearchQuery, SpaceWatermark, TextEmbedder,
+    BoxFuture, GraphEntry, GraphLink, IndexStorage, LinkNeighborhood, SearchHit, SearchQuery,
+    SpaceGraph, SpaceWatermark, TextEmbedder,
 };
 use crate::ranking::{
     bm25_term_score, combine_hybrid_score, cosine_similarity, decode_vector_le, encode_vector_le,
@@ -728,6 +729,45 @@ impl IndexStorage for TursoIndex {
                 outgoing_targets,
                 backlink_sources,
             })
+        })
+    }
+
+    fn graph<'a>(&'a self, space_id: &'a SpaceId) -> BoxFuture<'a, SpaceGraph> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            let space = Value::Text(space_id.as_str().to_owned());
+            let mut rows = connection
+                .query(
+                    "SELECT entry_path, entry_type, title, status
+                     FROM entries WHERE space_id = ?1 ORDER BY entry_path",
+                    [space.clone()],
+                )
+                .await?;
+            let mut entries = Vec::new();
+            while let Some(row) = rows.next().await? {
+                entries.push(GraphEntry {
+                    path: EntryPath::new(&row.get::<String>(0)?)?,
+                    entry_type: row.get(1)?,
+                    title: row.get(2)?,
+                    status: row.get(3)?,
+                });
+            }
+            let mut rows = connection
+                .query(
+                    "SELECT DISTINCT source_path, normalized_target
+                     FROM entry_links WHERE space_id = ?1
+                     ORDER BY source_path, normalized_target",
+                    [space],
+                )
+                .await?;
+            let mut links = Vec::new();
+            while let Some(row) = rows.next().await? {
+                links.push(GraphLink {
+                    source: EntryPath::new(&row.get::<String>(0)?)?,
+                    target: row.get(1)?,
+                });
+            }
+            Ok(SpaceGraph { entries, links })
         })
     }
 }

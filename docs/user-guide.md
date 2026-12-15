@@ -98,7 +98,7 @@ The server prints where it wrote the admin token.
 Open the web UI, paste the admin token, and go to **Admin**:
 
 1. **Spaces → Add a space.** Give it an id such as `private`. Its repository is created under the state directory, and you become its owner. If repositories already existed in `/var/lib/mnemosyne/spaces/` when the server first started, they were adopted as spaces automatically.
-2. **Models → Add a provider.** For search that understands meaning without any external service, add a provider named `offline` with the adapter `hashing`, then route the **embed** task to it with model `hashing`. To extract entries from pasted text you also need a chat model for **extract** (see [Models](#models)).
+2. **Models → Add a provider.** For search that understands meaning, add an `openai-compatible` provider (a local Ollama at `http://127.0.0.1:11434/v1`, or a hosted API) and route the **embed** task to one of its embedding models, such as `nomic-embed-text`. To extract entries from pasted text you also need a chat model for **extract** (see [Models](#models)). Without any model, search still matches words and exact duplicates are still caught.
 3. **Reminders → Add a channel.** Add `journal` of kind `log` to see reminders in the server log, or a webhook (see [Reminders](#reminders-1)).
 4. **People → Add a person or agent** for everyone else who will use the service, then give them a role in a space (**Spaces → Add member**) and a token (**Tokens → Issue a token**).
 5. Optionally make your own user an admin and stop using the bootstrap `admin` user: add yourself in **People** with **Admin** ticked, issue yourself a token with **Everything**, sign in with it, then revoke the `admin` token.
@@ -115,6 +115,7 @@ Sign in with a token. Tick **Keep me signed in on this device** to remember it i
 |---|---|
 | **Search** | Find entries by words and meaning. Filter by space and type; include inbox or archived entries |
 | *Entry* (from any link) | Read an entry: rendered Markdown, metadata, sources, links to and from it. Commitments get **Mark done** / **Reopen** |
+| **Graph** | Entries as dots and their [[wikilinks]] as lines, like Obsidian: colours by type (click a type to hide it), bigger dots for more links, dashed dots for links to entries not written yet. Drag, scroll to zoom, hover to light up an entry's neighbours, click to open it. **Show in the graph** on an entry draws its neighbourhood 1 to 3 links deep |
 | **Inbox** | Review proposals in a space: accept, edit, merge, reject. Shows source quotes, the model's confidence, and contradictions |
 | **Commitments** | Open commitments, soonest due first, with "in 3 days" / "2 days overdue". Mark them done |
 | **Remember** | Write an entry. It goes to the inbox |
@@ -363,6 +364,7 @@ Other MCP clients take the same URL and header, often as JSON:
 | `read` | Read an entry and its links | `read` |
 | `remember` | Propose an entry (goes to the inbox, attributed `ai-inferred`) | `write_inbox` |
 | `ingest` | Propose entries from a text or transcript | `write_inbox`, an extract model |
+| `graph` | Entries and the wikilinks between them | `read` |
 | `list_commitments` | List commitments | `list_commitments` |
 | `complete_commitment` | Mark a commitment done | `update_commitment` (not in `agent-only`) |
 | `review_inbox` | List or review the inbox | `review_inbox` (not in `agent-only`) |
@@ -479,13 +481,12 @@ The service uses models for five **tasks**. Each task is routed to one **provide
 | `sensitive` | Extraction and conflict checks for sensitive spaces | Ingest into sensitive spaces is unavailable |
 | `summarize` | Digests and index pages (reserved for later features) | — |
 
-A provider is reached through an **adapter**. The service itself knows only generic ideas (chat, embeddings, answer length, reasoning effort, vector size); each adapter translates them for one kind of provider and describes what it takes, and the admin forms are built from that description. This build has three adapters:
+A provider is reached through an **adapter**. The service itself knows only generic ideas (chat, embeddings, answer length, reasoning effort, vector size); each adapter translates them for one kind of provider and describes what it takes, and the admin forms are built from that description. This build has two adapters:
 
 | Adapter | Serves | Takes |
 |---|---|---|
 | `openai-compatible` | chat and embeddings | A base URL including the API prefix (required), an optional API key. Works with hosted APIs and local servers such as Ollama (`http://127.0.0.1:11434/v1`), vLLM and llama.cpp |
 | `anthropic` | chat | An API key (required), an optional base URL, and its own option `server_fallbacks` |
-| `hashing` | embeddings | Nothing: built in, offline, no model. Basic semantic search; a good default |
 
 Settings an adapter does not take are refused, whichever adapter it is. A networked adapter also takes `timeout_seconds` (default 120) and `max_retries` (default 2, at most 10; timeouts, 408, 429 and 5xx are retried).
 
@@ -498,10 +499,6 @@ API keys entered in the UI or API are stored encrypted (see [Secrets](#secrets))
 Examples:
 
 ```bash
-# Offline embeddings
-mnemosyne-cli admin apply '{"action": "put_model_provider", "name": "offline", "adapter": "hashing"}'
-mnemosyne-cli admin apply '{"action": "route_task", "task": "embed", "route": {"provider": "offline", "model": "hashing"}}'
-
 # A local server for everything, including sensitive spaces
 mnemosyne-cli admin apply '{"action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": "http://127.0.0.1:11434/v1"}'
 mnemosyne-cli admin apply '{"action": "route_task", "task": "extract", "route": {"provider": "local", "model": "llama3.1"}}'
@@ -517,7 +514,7 @@ mnemosyne-cli admin apply '{"action": "route_task", "task": "summarize", "route"
 mnemosyne-cli admin apply '{"action": "remove_model_provider", "name": "local"}'
 ```
 
-Changing the **embed** route re-indexes every space with the new model, since old and new vectors cannot be compared. A provider cannot be removed while a task is routed to it.
+Changing the **embed** route re-indexes every space with the new model, since old and new vectors cannot be compared. Earlier versions had a built-in `hashing` embedder; a server updated from one drops that provider and its route on start, so search matches words until you route `embed` to a real model. A provider cannot be removed while a task is routed to it.
 
 <a id="reminders-1"></a>
 ### Reminders
@@ -669,7 +666,7 @@ This issues a new `admin` token for an existing admin user, or recreates the `ad
 | HTTP 409 on an admin change | Someone else changed the configuration meanwhile; reload and retry. Or a guard rail: last admin, removing yourself, revoking your own token, reusing an active token id |
 | A red banner in **Admin**: "could not use part of its configuration at startup" | Something stored no longer works (a repository path gone, a provider key environment variable missing). The server started without it; fix it from **Admin** |
 | No reminders | Check, in order: the commitment is `active`, not done, and has a `due` date; you can read its space and the `assignee` (if any) is you; your **Settings** have reminders on, a channel chosen, and the right time zone and time of day; the admin created that channel; **Reminders** shows the reminder and its delivery state; `journalctl -u mnemosyne` for errors |
-| Search misses obvious matches by meaning | No **embed** route: search matches words only. Route `embed` to `hashing` or a real embedding model |
+| Search misses obvious matches by meaning | No **embed** route: search matches words only. Route `embed` to an embedding model, such as `nomic-embed-text` on a local Ollama |
 | "contains what looks like a … key; remove it" when writing or ingesting | The text contains an API key or private key. Remove it; the service will not commit secrets |
 | Ingest says "already ingested" | That exact text was ingested before. Tick **Extract again** / `--force` to extract anyway |
 | The web UI says it cannot reach the server | `systemctl status mnemosyne`; the web UI forwards to the URL in `services.mnemosyne.web.upstream` |
@@ -680,7 +677,7 @@ This issues a new `admin` token for an existing admin user, or recreates the `ad
 
 ### REST API
 
-All endpoints except `/healthz` need `Authorization: Bearer <token>`. Errors are `{"code": "...", "error": "..."}` with HTTP 400 (including a body that does not fit the request: an unknown field, a field that does not belong with the others, a value out of range; the message names it), 401, 403, 404, 409, 503 (not configured) or 502 (model provider failed).
+All endpoints except `/healthz` need `Authorization: Bearer <token>`. Every list (search hits, inbox items, commitments, reminders, configuration history, audit events) comes in pages: send `limit` (1 to 500; each list has its own default) and `offset` (from 0, at most 10 000), and the answer carries `page: {offset, limit, next_offset}`, where `next_offset` is absent on the last page. Errors are `{"code": "...", "error": "..."}` with HTTP 400 (including a body that does not fit the request: an unknown field, a field that does not belong with the others, a value out of range; the message names it), 401, 403, 404, 409, 503 (not configured) or 502 (model provider failed).
 
 | Method | Path | Body or query | Purpose |
 |---|---|---|---|
@@ -692,6 +689,7 @@ All endpoints except `/healthz` need `Authorization: Bearer <token>`. Errors are
 | `POST` | `/v1/spaces/{space}/inbox` | `entry_type`, `title`, `body`, `attribution`, `sources`, `target_path`, `stale_after`, `due`, `assignee`, `extra` | Propose an entry (201, or 200 with `outcome: duplicate`) |
 | `POST` | `/v1/spaces/{space}/inbox/review` | `inbox_path`, `decision`, and only what that decision takes: `accept`/`edit`: `destination_path`, `title`, `body`, `entry_type`, `stale_after` (an edit changes at least one); `merge`: `merge_into`, `body`; `reject`: nothing | Review a proposal |
 | `POST` | `/v1/spaces/{space}/ingest` | `source_kind`, `source_reference`, `format`, `content`, `captured_at`, `owner_names`, `force` | Ingest a source |
+| `GET` | `/v1/graph` | `spaces` (comma-separated), `include_inbox`, `include_archived` | The knowledge graph: `nodes` (`id` is `space:path`; `missing` for links to nothing), `edges`, `truncated` past 5000 nodes |
 | `GET` | `/v1/commitments` | `spaces` (comma-separated), `include_inbox`, `include_archived`, `include_completed`, `limit` | List commitments |
 | `GET` | `/v1/spaces/{space}/commitments` | as above | List one space's commitments |
 | `POST` | `/v1/spaces/{space}/commitments/complete` | `path`, and `completed_on` or `reopen: true` (not both) | Complete or reopen |
@@ -741,6 +739,8 @@ The answer is `{"summary": "...", "revision": 7}` (the new configuration revisio
 
 ### CLI commands
 
+List commands (`search`, `inbox list`, `commitments`, `reminders`, `admin history`, `admin audit`) take `--limit` and `--offset`; when more follow, they end with `More: add --offset N`. In the web UI every list has **Previous** and **Next** under it.
+
 | Command | Purpose |
 |---|---|
 | `mnemosyne-cli whoami` | Who you are, your spaces, roles and operations |
@@ -753,7 +753,8 @@ The answer is `{"summary": "...", "revision": 7}` (the new configuration revisio
 | `mnemosyne-cli inbox edit <space> <inbox-path> [same options]` | Edit, keep in the inbox |
 | `mnemosyne-cli inbox merge <space> <inbox-path> --into P [--body …]` | Merge into an entry |
 | `mnemosyne-cli inbox reject <space> <inbox-path>` | Reject |
-| `mnemosyne-cli commitments [--space S]… [--include-completed] [--include-inbox] [--include-archived] [--limit N]` | List commitments |
+| `mnemosyne-cli graph [--space S]… [--include-inbox] [--include-archived]` | The knowledge graph, as `source -> target` lines (`--json` for all of it) |
+| `mnemosyne-cli commitments [--space S]… [--include-completed] [--include-inbox] [--include-archived] [--limit N] [--offset N]` | List commitments |
 | `mnemosyne-cli complete <space> <path> [--on D \| --reopen]` | Complete or reopen |
 | `mnemosyne-cli reminders [--limit N]` | Your reminders |
 | `mnemosyne-cli notify show` | Your reminder settings |

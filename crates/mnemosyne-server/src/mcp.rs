@@ -15,10 +15,13 @@ use serde_json::{Value, json};
 
 use crate::admin::{AdminAction, AuditLogQueryParams, HistoryQueryParams};
 use crate::api_types::{
-    CompleteCommitmentRequest, IngestRequest, ListCommitmentsOptions, NotificationPreferenceUpdate,
-    RemindersQueryParams, ReviewInboxRequest, SearchRequest, WriteInboxRequest,
+    CompleteCommitmentRequest, DEFAULT_PAGE_SIZE, IngestRequest, ListCommitmentsOptions,
+    NotificationPreferenceUpdate, PageQuery, RemindersQueryParams, ReviewInboxRequest,
+    SearchRequest, WriteInboxRequest,
 };
 use crate::error::ServerError;
+use crate::graph::GraphOptions;
+use crate::paging::{Page, PageOffset, PageSize};
 use crate::rest::extract_bearer_token;
 use crate::service::MnemosyneService;
 
@@ -290,7 +293,9 @@ struct McpSearchArgs {
     #[serde(default)]
     as_of_date: Option<NaiveDate>,
     #[serde(default)]
-    limit: Option<usize>,
+    limit: Option<PageSize>,
+    #[serde(default)]
+    offset: Option<PageOffset>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -314,13 +319,10 @@ struct McpListCommitmentsArgs {
     #[serde(default)]
     include_completed: bool,
     #[serde(default)]
-    limit: Option<usize>,
+    limit: Option<PageSize>,
+    #[serde(default)]
+    offset: Option<PageOffset>,
 }
-
-/// A tool that takes nothing but `space`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EmptyArguments {}
 
 /// Splits `space` off a tool's arguments and parses the rest as the REST
 /// body type, so MCP and REST accept and refuse exactly the same requests.
@@ -375,6 +377,7 @@ async fn handle_tool_call(
                         include_archived: args.include_archived,
                         as_of_date: args.as_of_date,
                         limit: args.limit,
+                        offset: args.offset,
                     },
                 )
                 .await?;
@@ -427,11 +430,38 @@ async fn handle_tool_call(
                         include_inbox: args.include_inbox,
                         include_archived: args.include_archived,
                         include_completed: args.include_completed,
-                        limit: args.limit,
+                        page: Page::new(args.offset, args.limit, DEFAULT_PAGE_SIZE),
                     },
                 )
                 .await?;
             Ok(serde_json::to_value(response).expect("serializable ListCommitmentsResponse"))
+        }
+        "graph" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct GraphArguments {
+                #[serde(default)]
+                spaces: Vec<SpaceId>,
+                #[serde(default)]
+                include_inbox: bool,
+                #[serde(default)]
+                include_archived: bool,
+            }
+            let args: GraphArguments =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
+                    McpCallFailure::InvalidParams(format!("invalid `graph` arguments: {error}"))
+                })?;
+            let graph = service
+                .knowledge_graph(
+                    raw_token,
+                    &args.spaces,
+                    GraphOptions {
+                        include_inbox: args.include_inbox,
+                        include_archived: args.include_archived,
+                    },
+                )
+                .await?;
+            Ok(serde_json::to_value(graph).expect("serializable GraphView"))
         }
         "complete_commitment" => {
             let (space, request): (String, CompleteCommitmentRequest) =
@@ -453,9 +483,8 @@ async fn handle_tool_call(
                     McpCallFailure::InvalidParams("`review_inbox` needs an `action`".to_owned())
                 })?;
             if action == "list" {
-                let (space, _): (String, EmptyArguments) =
-                    space_and_body("review_inbox", arguments)?;
-                let response = service.list_inbox(raw_token, &space).await?;
+                let (space, page): (String, PageQuery) = space_and_body("review_inbox", arguments)?;
+                let response = service.list_inbox(raw_token, &space, page).await?;
                 return Ok(serde_json::to_value(response).expect("serializable ListInboxResponse"));
             }
             if let Some(fields) = arguments.as_object_mut() {
@@ -497,7 +526,7 @@ async fn handle_tool_call(
                         "invalid `list_reminders` arguments: {error}"
                     ))
                 })?;
-            let response = service.list_reminders(raw_token, args.limit).await?;
+            let response = service.list_reminders(raw_token, args).await?;
             Ok(serde_json::to_value(response).expect("serializable ListRemindersResponse"))
         }
         "admin_overview" => {
@@ -536,16 +565,16 @@ async fn handle_tool_call(
                         "invalid `admin_history` arguments: {error}"
                     ))
                 })?;
-            let revisions = service.admin_history(raw_token, args.limit).await?;
-            Ok(json!({ "revisions": revisions }))
+            let history = service.admin_history(raw_token, args).await?;
+            Ok(serde_json::to_value(history).expect("serializable HistoryPage"))
         }
         "audit_log" => {
             let args: AuditLogQueryParams =
                 serde_json::from_value(parsed.arguments).map_err(|error| {
                     McpCallFailure::InvalidParams(format!("invalid `audit_log` arguments: {error}"))
                 })?;
-            let events = service.admin_audit_log(raw_token, args).await?;
-            Ok(json!({ "events": events }))
+            let audit = service.admin_audit_log(raw_token, args).await?;
+            Ok(serde_json::to_value(audit).expect("serializable AuditPage"))
         }
         unknown => Err(McpCallFailure::UnknownTool(unknown.to_owned())),
     }
@@ -566,7 +595,8 @@ pub(crate) fn tool_definitions() -> Value {
                     "include_inbox": { "type": "boolean", "default": false },
                     "include_archived": { "type": "boolean", "default": false },
                     "as_of_date": { "type": "string", "format": "date", "description": "Rank staleness as of this `YYYY-MM-DD` (default: today)." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." }
                 },
                 "required": ["query"]
             }
@@ -637,7 +667,20 @@ pub(crate) fn tool_definitions() -> Value {
                     "include_inbox": { "type": "boolean", "default": false },
                     "include_archived": { "type": "boolean", "default": false },
                     "include_completed": { "type": "boolean", "default": false, "description": "Also list commitments marked done." },
-                    "limit": { "type": "integer", "minimum": 1 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." }
+                }
+            }
+        },
+        {
+            "name": "graph",
+            "description": "The knowledge graph: entries (nodes, `space:path` ids) and the wikilinks between them (edges), across the spaces you may read. Links resolve by path or, when unique, by file name; a link to nothing is a `missing` node. Inbox and archived entries are left out unless asked for.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spaces": { "type": "array", "items": { "type": "string" }, "description": "Space slugs; default: every space you may read." },
+                    "include_inbox": { "type": "boolean" },
+                    "include_archived": { "type": "boolean" }
                 }
             }
         },
@@ -669,6 +712,8 @@ pub(crate) fn tool_definitions() -> Value {
                     "title": { "type": "string", "description": "Optional edited title when accepting." },
                     "body": { "type": "string", "description": "Optional edited Markdown body; for `merge`, the full merged body (default: appended)." },
                     "entry_type": { "type": "string", "description": "Optional edited OKF entry type when accepting." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size (`list` only)." },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts (`list` only)." },
                     "stale_after": { "type": "string", "format": "date", "description": "Optional edited `YYYY-MM-DD` staleness date." }
                 },
                 "required": ["space", "action"]
@@ -703,7 +748,10 @@ pub(crate) fn tool_definitions() -> Value {
             "description": "Users only: your commitment reminders, newest first, with how each channel delivered them.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." }
+                }
             }
         },
         {
@@ -741,7 +789,10 @@ pub(crate) fn tool_definitions() -> Value {
             "description": "Admins only: configuration revisions, newest first, with who made each and why.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "limit": { "type": "integer", "minimum": 1 } }
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." }
+                }
             }
         },
         {
@@ -750,7 +801,8 @@ pub(crate) fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." },
                     "space": { "type": "string" },
                     "outcome": { "type": "string", "enum": ["allowed", "denied"] }
                 }

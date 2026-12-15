@@ -11,11 +11,16 @@ use mnemosyne_store::EntryPath;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::paging::{Page, PageInfo, PageOffset, PageSize};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorResponse {
     pub code: String,
     pub error: String,
 }
+
+/// The page size of lists whose request does not name one; search uses its own.
+pub const DEFAULT_PAGE_SIZE: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,7 +37,9 @@ pub struct SearchRequest {
     #[serde(default)]
     pub as_of_date: Option<NaiveDate>,
     #[serde(default)]
-    pub limit: Option<usize>,
+    pub limit: Option<PageSize>,
+    #[serde(default)]
+    pub offset: Option<PageOffset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +58,7 @@ pub struct SearchHitView {
 pub struct SearchResponse {
     pub spaces_searched: Vec<SpaceId>,
     pub hits: Vec<SearchHitView>,
+    pub page: PageInfo,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -225,6 +233,7 @@ pub struct InboxItemView {
 pub struct ListInboxResponse {
     pub space_id: SpaceId,
     pub items: Vec<InboxItemView>,
+    pub page: PageInfo,
 }
 
 /// One review decision. Each carries only the fields that mean something
@@ -411,7 +420,9 @@ pub struct CommitmentsQueryParams {
     #[serde(default)]
     pub include_completed: bool,
     #[serde(default)]
-    pub limit: Option<usize>,
+    pub limit: Option<PageSize>,
+    #[serde(default)]
+    pub offset: Option<PageOffset>,
 }
 
 impl CommitmentsQueryParams {
@@ -420,18 +431,18 @@ impl CommitmentsQueryParams {
             include_inbox: self.include_inbox,
             include_archived: self.include_archived,
             include_completed: self.include_completed,
-            limit: self.limit,
+            page: Page::new(self.offset, self.limit, DEFAULT_PAGE_SIZE),
         }
     }
 }
 
 /// Which commitments `list_commitments` returns besides open live ones.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListCommitmentsOptions {
     pub include_inbox: bool,
     pub include_archived: bool,
     pub include_completed: bool,
-    pub limit: Option<usize>,
+    pub page: Page,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,6 +465,7 @@ pub struct CommitmentView {
 pub struct ListCommitmentsResponse {
     pub spaces: Vec<SpaceId>,
     pub commitments: Vec<CommitmentView>,
+    pub page: PageInfo,
 }
 
 /// Mark a commitment done (on a date, default today) or reopen it; never both.
@@ -569,14 +581,28 @@ pub struct NotificationPreferenceUpdate {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemindersQueryParams {
     #[serde(default)]
-    pub limit: Option<usize>,
+    pub limit: Option<PageSize>,
+    #[serde(default)]
+    pub offset: Option<PageOffset>,
+}
+
+/// Just a page of a list, for lists with no other filters.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageQuery {
+    #[serde(default)]
+    pub limit: Option<PageSize>,
+    #[serde(default)]
+    pub offset: Option<PageOffset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListRemindersResponse {
     pub reminders: Vec<ReminderRecord>,
+    pub page: PageInfo,
 }
 
 /// Who a token belongs to and what it may do, for clients that adapt their UI.

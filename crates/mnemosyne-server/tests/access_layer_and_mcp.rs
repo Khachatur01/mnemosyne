@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use mnemosyne_cli::{
-    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliProposalOutcome, CliReviewDecision,
-    CliReviewInboxRequest, CliSearchRequest, CliWriteInboxRequest, MnemosyneRestClient,
+    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliPage, CliProposalOutcome,
+    CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliWriteInboxRequest,
+    MnemosyneRestClient,
 };
 use mnemosyne_core::{ClaimAttribution, SpaceId};
 use mnemosyne_okf::{Document, Frontmatter};
@@ -276,6 +277,7 @@ async fn space_a_token_cannot_access_space_b_on_any_rest_endpoint() {
             include_archived: true,
             as_of_date: None,
             limit: None,
+            offset: None,
         })
         .await
         .unwrap_err();
@@ -290,6 +292,7 @@ async fn space_a_token_cannot_access_space_b_on_any_rest_endpoint() {
             include_archived: false,
             as_of_date: None,
             limit: None,
+            offset: None,
         })
         .await
         .unwrap_err();
@@ -305,6 +308,7 @@ async fn space_a_token_cannot_access_space_b_on_any_rest_endpoint() {
             include_archived: true,
             as_of_date: None,
             limit: None,
+            offset: None,
         })
         .await
         .unwrap();
@@ -347,7 +351,10 @@ async fn space_a_token_cannot_access_space_b_on_any_rest_endpoint() {
     assert_eq!(err.http_status(), Some(403));
 
     // 4. Negative: `GET /v1/spaces/space-b/inbox` (list inbox).
-    let err = client_a.list_inbox(&space_b).await.unwrap_err();
+    let err = client_a
+        .list_inbox(&space_b, CliPage::default())
+        .await
+        .unwrap_err();
     assert_eq!(err.http_status(), Some(403));
 
     // 5. Negative: `POST /v1/spaces/space-b/inbox/review` (review inbox).
@@ -547,6 +554,7 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
             include_archived: false,
             as_of_date: None,
             limit: None,
+            offset: None,
         })
         .await
         .unwrap();
@@ -555,7 +563,7 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
     // AgentOnly role CANNOT list or review the inbox!
     assert_eq!(
         agent_client
-            .list_inbox(&space_a)
+            .list_inbox(&space_a, CliPage::default())
             .await
             .unwrap_err()
             .http_status(),
@@ -583,7 +591,10 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
     );
 
     // Owner lists inbox, accepts the commitment (with an edited title), and rejects the noise.
-    let inbox_listing = owner_client.list_inbox(&space_a).await.unwrap();
+    let inbox_listing = owner_client
+        .list_inbox(&space_a, CliPage::default())
+        .await
+        .unwrap();
     assert_eq!(inbox_listing.items.len(), 2);
 
     let accepted = owner_client
@@ -627,7 +638,7 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
 
     assert!(
         owner_client
-            .list_inbox(&space_a)
+            .list_inbox(&space_a, CliPage::default())
             .await
             .unwrap()
             .items
@@ -700,6 +711,7 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
             include_archived: false,
             as_of_date: None,
             limit: None,
+            offset: None,
         })
         .await
         .unwrap();
@@ -719,6 +731,7 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
                 include_archived: false,
                 as_of_date: None,
                 limit: None,
+                offset: None,
             },
         )
         .await
@@ -822,6 +835,7 @@ async fn mcp_over_http_exposes_all_tools_and_enforces_cross_space_isolation() {
             "list_commitments".to_owned(),
             "complete_commitment".to_owned(),
             "review_inbox".to_owned(),
+            "graph".to_owned(),
             "whoami".to_owned(),
             "reminder_settings".to_owned(),
             "list_reminders".to_owned(),

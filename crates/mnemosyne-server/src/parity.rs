@@ -11,6 +11,7 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
     ("/v1/spaces/{space_id}/inbox", &["review_inbox", "remember"]),
     ("/v1/spaces/{space_id}/inbox/review", &["review_inbox"]),
     ("/v1/spaces/{space_id}/ingest", &["ingest"]),
+    ("/v1/graph", &["graph"]),
     ("/v1/commitments", &["list_commitments"]),
     ("/v1/spaces/{space_id}/commitments", &["list_commitments"]),
     (

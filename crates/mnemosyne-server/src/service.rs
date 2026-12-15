@@ -29,21 +29,19 @@ use serde_yaml_ng::Value as YamlValue;
 
 use crate::api_types::{
     CommitmentChange, CommitmentView, CompleteCommitmentRequest, CompleteCommitmentResponse,
-    EntryEdits, EntryView, InboxItemView, IngestRequest, IngestResponse, ListCommitmentsOptions,
-    ListCommitmentsResponse, ListInboxResponse, ListRemindersResponse,
-    NotificationPreferenceUpdate, NotificationPreferenceView, PreferenceOrigin, ProposalOutcome,
-    ReviewAction, ReviewInboxRequest, ReviewInboxResponse, SearchHitView, SearchRequest,
-    SearchResponse, SessionSpaceView, SessionView, SpaceMemberView, WriteInboxRequest,
-    WriteInboxResponse,
+    DEFAULT_PAGE_SIZE, EntryEdits, EntryView, InboxItemView, IngestRequest, IngestResponse,
+    ListCommitmentsOptions, ListCommitmentsResponse, ListInboxResponse, ListRemindersResponse,
+    NotificationPreferenceUpdate, NotificationPreferenceView, PageQuery, PreferenceOrigin,
+    ProposalOutcome, RemindersQueryParams, ReviewAction, ReviewInboxRequest, ReviewInboxResponse,
+    SearchHitView, SearchRequest, SearchResponse, SessionSpaceView, SessionView, SpaceMemberView,
+    WriteInboxRequest, WriteInboxResponse,
 };
 use crate::config::ServerConfig;
 use crate::error::ServerError;
+use crate::paging::Page;
 use crate::settings::{ServiceSettings, StatePaths};
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
-const MAX_SEARCH_LIMIT: usize = 200;
-const DEFAULT_REMINDER_LIMIT: usize = 50;
-const MAX_REMINDER_LIMIT: usize = 500;
 
 /// Per-space settings that shape ingestion.
 #[derive(Debug, Clone, Default)]
@@ -72,8 +70,8 @@ pub(crate) struct Runtime {
 /// Core access-controlled operations shared by REST endpoints and MCP tools.
 pub struct MnemosyneService {
     pub(crate) paths: StatePaths,
-    index: Arc<dyn IndexStorage>,
-    policy: Arc<dyn PolicyStorage>,
+    pub(crate) index: Arc<dyn IndexStorage>,
+    pub(crate) policy: Arc<dyn PolicyStorage>,
     pub(crate) config_store: ConfigStore,
     pipeline: IngestPipeline,
     notify_store: Option<Arc<dyn NotifyStorage>>,
@@ -577,10 +575,7 @@ impl MnemosyneService {
         let as_of_date = request
             .as_of_date
             .unwrap_or_else(|| Utc::now().date_naive());
-        let limit = request
-            .limit
-            .unwrap_or(DEFAULT_SEARCH_LIMIT)
-            .clamp(1, MAX_SEARCH_LIMIT);
+        let page = Page::new(request.offset, request.limit, DEFAULT_SEARCH_LIMIT);
 
         // An unavailable embedder degrades search to lexical-only.
         let query_embedding = match (
@@ -597,10 +592,10 @@ impl MnemosyneService {
         search_query.entry_types = request.entry_types.into_iter().map(String::from).collect();
         search_query.include_inbox = request.include_inbox;
         search_query.include_archived = request.include_archived;
-        search_query.limit = limit;
+        search_query.limit = page.read_up_to();
 
         let raw_hits = self.index.search(&search_query).await?;
-        let hits = raw_hits
+        let hits: Vec<SearchHitView> = raw_hits
             .into_iter()
             .map(|hit| SearchHitView {
                 space_id: hit.space_id,
@@ -613,10 +608,12 @@ impl MnemosyneService {
                 score: hit.score,
             })
             .collect();
+        let (hits, page) = page.cut(hits);
 
         Ok(SearchResponse {
             spaces_searched: authorized_spaces,
             hits,
+            page,
         })
     }
 
@@ -805,6 +802,7 @@ impl MnemosyneService {
         &self,
         raw_token: Option<&str>,
         raw_space_id: &str,
+        query: PageQuery,
     ) -> Result<ListInboxResponse, ServerError> {
         let space_id = SpaceId::new(raw_space_id)?;
         self.authorize(raw_token, &space_id, Operation::ReviewInbox, INBOX_FOLDER)
@@ -838,7 +836,12 @@ impl MnemosyneService {
             });
         }
 
-        Ok(ListInboxResponse { space_id, items })
+        let (items, page) = Page::new(query.offset, query.limit, DEFAULT_PAGE_SIZE).cut(items);
+        Ok(ListInboxResponse {
+            space_id,
+            items,
+            page,
+        })
     }
 
     pub async fn review_inbox(
@@ -1292,13 +1295,12 @@ impl MnemosyneService {
                 .then_with(|| left.space_id.cmp(&right.space_id))
                 .then_with(|| left.path.cmp(&right.path))
         });
-        if let Some(max_items) = options.limit {
-            commitments.truncate(max_items);
-        }
+        let (commitments, page) = options.page.cut(commitments);
 
         Ok(ListCommitmentsResponse {
             spaces: authorized_spaces,
             commitments,
+            page,
         })
     }
 
@@ -1464,7 +1466,7 @@ impl MnemosyneService {
     pub async fn list_reminders(
         &self,
         raw_token: Option<&str>,
-        limit: Option<usize>,
+        query: RemindersQueryParams,
     ) -> Result<ListRemindersResponse, ServerError> {
         let authenticated = self
             .policy
@@ -1475,30 +1477,43 @@ impl MnemosyneService {
             .await?;
         let runtime = self.notify_runtime()?;
         let principal_id = &authenticated.principal.principal_id;
-        let limit = limit
-            .unwrap_or(DEFAULT_REMINDER_LIMIT)
-            .clamp(1, MAX_REMINDER_LIMIT);
+        let page = Page::new(query.offset, query.limit, DEFAULT_PAGE_SIZE);
 
+        // Reminders of spaces the caller can no longer read are left out, so
+        // read further until the page is full or the log ends.
         let mut readable_spaces = BTreeMap::new();
-        let mut reminders = Vec::new();
-        for record in runtime.store.list_reminders(principal_id, limit).await? {
-            let space_id = record.event.space_id.clone();
-            let readable = match readable_spaces.get(&space_id) {
-                Some(readable) => *readable,
-                None => {
-                    let readable = authenticated.covers_space(&space_id)
-                        && self
-                            .member_may_list_commitments(&space_id, principal_id)
-                            .await?;
-                    readable_spaces.insert(space_id, readable);
-                    readable
+        let mut read_up_to = page.read_up_to();
+        let reminders = loop {
+            let records = runtime
+                .store
+                .list_reminders(principal_id, read_up_to)
+                .await?;
+            let log_ended = records.len() < read_up_to;
+            let mut reminders = Vec::new();
+            for record in records {
+                let space_id = record.event.space_id.clone();
+                let readable = match readable_spaces.get(&space_id) {
+                    Some(readable) => *readable,
+                    None => {
+                        let readable = authenticated.covers_space(&space_id)
+                            && self
+                                .member_may_list_commitments(&space_id, principal_id)
+                                .await?;
+                        readable_spaces.insert(space_id, readable);
+                        readable
+                    }
+                };
+                if readable {
+                    reminders.push(record);
                 }
-            };
-            if readable {
-                reminders.push(record);
             }
-        }
-        Ok(ListRemindersResponse { reminders })
+            if log_ended || reminders.len() >= page.read_up_to() {
+                break reminders;
+            }
+            read_up_to *= 2;
+        };
+        let (reminders, page) = page.cut(reminders);
+        Ok(ListRemindersResponse { reminders, page })
     }
 
     /// One scheduler pass: plans the reminders every subscribed user is owed

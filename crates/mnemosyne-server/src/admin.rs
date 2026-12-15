@@ -5,7 +5,7 @@
 //! admin, with `administer` in their token scope, get through.
 //!
 //! Every action is parsed into a type that can only hold a valid shape: a
-//! `hashing` provider has no API key field, a `log` channel no URL, a token
+//! provider takes only the settings its adapter declares, a `log` channel no URL, a token
 //! covers all spaces or a non-empty set, never both. What depends on other
 //! state (the provider a route names, the principal a token is for) is
 //! checked when the action runs.
@@ -33,14 +33,13 @@ use mnemosyne_policy::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::api_types::DEFAULT_PAGE_SIZE;
 use crate::config::SpaceConfig;
 use crate::error::ServerError;
+use crate::paging::{Page, PageInfo, PageOffset, PageSize};
 use crate::service::MnemosyneService;
 use crate::settings::{ServiceSettings, channel_secret_name, provider_secret_name};
 
-const DEFAULT_HISTORY_LIMIT: usize = 50;
-const DEFAULT_AUDIT_LIMIT: usize = 200;
-const MAX_LIST_LIMIT: usize = 2000;
 const MAX_RETRIES: u32 = 10;
 const DEFAULT_CHANNEL_TIMEOUT_SECONDS: u64 = 10;
 
@@ -682,7 +681,9 @@ pub struct AdminOverview {
 #[serde(deny_unknown_fields)]
 pub struct AuditLogQueryParams {
     #[serde(default)]
-    pub limit: Option<usize>,
+    pub limit: Option<PageSize>,
+    #[serde(default)]
+    pub offset: Option<PageOffset>,
     #[serde(default)]
     pub space: Option<SpaceId>,
     #[serde(default)]
@@ -693,7 +694,23 @@ pub struct AuditLogQueryParams {
 #[serde(deny_unknown_fields)]
 pub struct HistoryQueryParams {
     #[serde(default)]
-    pub limit: Option<usize>,
+    pub limit: Option<PageSize>,
+    #[serde(default)]
+    pub offset: Option<PageOffset>,
+}
+
+/// A page of configuration revisions, newest first.
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryPage {
+    pub revisions: Vec<Revision>,
+    pub page: PageInfo,
+}
+
+/// A page of the audit log, newest first.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditPage {
+    pub events: Vec<AuditEvent>,
+    pub page: PageInfo,
 }
 
 fn invalid(message: impl Into<String>) -> ServerError {
@@ -783,13 +800,13 @@ impl MnemosyneService {
     pub async fn admin_history(
         &self,
         raw_token: Option<&str>,
-        limit: Option<usize>,
-    ) -> Result<Vec<Revision>, ServerError> {
+        query: HistoryQueryParams,
+    ) -> Result<HistoryPage, ServerError> {
         self.authorize_admin(raw_token, "admin:history").await?;
-        let limit = limit
-            .unwrap_or(DEFAULT_HISTORY_LIMIT)
-            .clamp(1, MAX_LIST_LIMIT);
-        Ok(self.config_store.history(limit).await?)
+        let page = Page::new(query.offset, query.limit, DEFAULT_PAGE_SIZE);
+        let revisions = self.config_store.history(page.read_up_to()).await?;
+        let (revisions, page) = page.cut(revisions);
+        Ok(HistoryPage { revisions, page })
     }
 
     /// The security audit log, newest first.
@@ -797,24 +814,21 @@ impl MnemosyneService {
         &self,
         raw_token: Option<&str>,
         params: AuditLogQueryParams,
-    ) -> Result<Vec<AuditEvent>, ServerError> {
+    ) -> Result<AuditPage, ServerError> {
         self.authorize_admin(raw_token, "admin:audit").await?;
+        let page = Page::new(params.offset, params.limit, DEFAULT_PAGE_SIZE);
         let mut events = self
             .policy()
             .query_audit_log(&AuditQuery {
                 space_id: params.space,
                 token_id: None,
                 outcome: params.outcome,
-                limit: Some(
-                    params
-                        .limit
-                        .unwrap_or(DEFAULT_AUDIT_LIMIT)
-                        .clamp(1, MAX_LIST_LIMIT),
-                ),
+                limit: Some(page.read_up_to()),
             })
             .await?;
         events.reverse();
-        Ok(events)
+        let (events, page) = page.cut(events);
+        Ok(AuditPage { events, page })
     }
 
     pub async fn administer(
@@ -1529,11 +1543,10 @@ mod tests {
             json!({"action": "issue_token", "principal_id": "anna", "operations": ["read"]}),
             json!({"action": "issue_token", "principal_id": "anna", "spaces": ["family"], "all_spaces": true, "operations": ["read"]}),
             json!({"action": "issue_token", "principal_id": "anna", "all_spaces": true, "operations": []}),
-            json!({"action": "put_model_provider", "name": "offline", "adapter": "hashing", "api_key": {"set": "x"}}),
-            json!({"action": "put_model_provider", "name": "offline", "adapter": "hashing", "base_url": "http://x"}),
+            json!({"action": "put_model_provider", "name": "offline", "adapter": "hashing"}),
             json!({"action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": "http://x.org/v1", "options": {"server_fallbacks": false}}),
             json!({"action": "put_model_provider", "name": "local", "adapter": "openai-compatible"}),
-            json!({"action": "put_model_provider", "name": "offline", "adapter": "hashing", "timeout_seconds": 5}),
+            json!({"action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": "http://x.org/v1", "timeout_seconds": 0}),
             json!({"action": "put_model_provider", "name": "x", "adapter": "no-such-adapter"}),
             json!({"action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": "localhost:11434"}),
             json!({"action": "put_model_provider", "name": "a", "adapter": "anthropic", "api_key": {"set": "  "}}),
@@ -1580,13 +1593,12 @@ mod tests {
                 ..
             })
         ));
-        let provider =
-            parse(json!({"action": "put_model_provider", "name": "offline", "adapter": "hashing"}))
-                .unwrap();
+        let provider = parse(json!({"action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": "http://127.0.0.1:11434/v1"}))
+            .unwrap();
         let AdminAction::PutModelProvider(spec) = provider else {
             panic!("provider");
         };
-        assert_eq!(spec.adapter.as_str(), "hashing");
+        assert_eq!(spec.adapter.as_str(), "openai-compatible");
         let with_option = parse(
             json!({"action": "put_model_provider", "name": "cloud", "adapter": "anthropic", "options": {"server_fallbacks": false}}),
         );

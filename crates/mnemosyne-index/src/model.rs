@@ -85,6 +85,30 @@ pub struct LinkNeighborhood {
     pub backlink_sources: Vec<EntryPath>,
 }
 
+/// One indexed entry, as a knowledge graph shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphEntry {
+    pub path: EntryPath,
+    pub entry_type: String,
+    pub title: Option<String>,
+    pub status: String,
+}
+
+/// A wikilink as written: from an entry to a normalized target, which may
+/// name an entry by path or only by file name, or nothing at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphLink {
+    pub source: EntryPath,
+    pub target: String,
+}
+
+/// Every entry of a space and every link between them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpaceGraph {
+    pub entries: Vec<GraphEntry>,
+    pub links: Vec<GraphLink>,
+}
+
 /// Engine-agnostic storage trait for the rebuildable knowledge index.
 pub trait IndexStorage: Send + Sync {
     fn migrate(&self) -> BoxFuture<'_, ()>;
@@ -129,4 +153,7 @@ pub trait IndexStorage: Send + Sync {
         space_id: &'a SpaceId,
         path: &'a EntryPath,
     ) -> BoxFuture<'a, LinkNeighborhood>;
+
+    /// All entries of a space and the links they write, for graph views.
+    fn graph<'a>(&'a self, space_id: &'a SpaceId) -> BoxFuture<'a, SpaceGraph>;
 }

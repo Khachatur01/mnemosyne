@@ -114,25 +114,20 @@ mod tests {
     #[test]
     fn rejects_mismatched_provider_capabilities() {
         let mut config = LlmConfig::default();
-        config.providers.insert(
-            "local-hash".to_owned(),
-            ProviderConfig::new(crate::config::AdapterId::new("hashing").unwrap()),
-        );
-        config.tasks.extract = Some(TaskRoute::new("local-hash", "none"));
+        let mut chat_only =
+            ProviderConfig::new(crate::config::AdapterId::new("anthropic").unwrap());
+        chat_only.api_key = Some("key".to_owned());
+        config.providers.insert("cloud".to_owned(), chat_only);
+        config.tasks.embed = Some(TaskRoute::new("cloud", "any"));
         assert!(matches!(
             ModelRouter::from_config(&config),
             Err(LlmError::Config(_))
         ));
 
-        config.tasks.extract = None;
         config.tasks.embed = Some(TaskRoute::new("missing", "none"));
         assert!(matches!(
             ModelRouter::from_config(&config),
             Err(LlmError::Config(_))
         ));
-
-        config.tasks.embed = Some(TaskRoute::new("local-hash", "fnv"));
-        let router = ModelRouter::from_config(&config).unwrap();
-        assert_eq!(router.embedder().unwrap().describe(), "hashing/256");
     }
 }

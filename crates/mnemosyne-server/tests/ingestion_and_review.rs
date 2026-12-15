@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use mnemosyne_cli::{
-    CliIngestRequest, CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest,
+    CliIngestRequest, CliPage, CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest,
     CliSourceFormat, CliWriteInboxRequest, MnemosyneRestClient,
 };
 use mnemosyne_core::SpaceId;
@@ -262,7 +262,10 @@ async fn ingest_extracts_quoted_proposals_once() {
     );
 
     let owner = MnemosyneRestClient::new(&server.base_url, OWNER_TOKEN).unwrap();
-    let inbox = owner.list_inbox(&private).await.unwrap();
+    let inbox = owner
+        .list_inbox(&private, CliPage::default())
+        .await
+        .unwrap();
     let deck = inbox
         .items
         .iter()
@@ -435,7 +438,14 @@ async fn duplicates_contradictions_merges_and_edits() {
         archived.extra.get("merged_into"),
         Some(&json!("projects/atlas.md"))
     );
-    assert!(owner.list_inbox(&private).await.unwrap().items.is_empty());
+    assert!(
+        owner
+            .list_inbox(&private, CliPage::default())
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
 
     // Each review is one commit, with the conflict named in the message.
     let history = server

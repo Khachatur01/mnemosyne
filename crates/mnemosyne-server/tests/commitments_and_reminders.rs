@@ -9,7 +9,7 @@ use std::sync::Arc;
 use chrono::{NaiveDate, TimeZone, Utc};
 use mnemosyne_cli::{
     CliCommitmentsFilter, CliCompleteCommitmentRequest, CliError, CliNotificationPreferenceUpdate,
-    MnemosyneRestClient,
+    CliPage, MnemosyneRestClient,
 };
 use mnemosyne_core::SpaceId;
 use mnemosyne_llm::ModelRouter;
@@ -443,12 +443,19 @@ async fn preferences_ticks_completion_and_revocation() {
     assert_eq!(bob_last.slot, "before-2");
 
     // The reminder feed, newest first, with delivery outcomes.
-    let alice_feed = alice.list_reminders(None).await.unwrap();
+    let alice_feed = alice.list_reminders(CliPage::default()).await.unwrap();
     assert_eq!(alice_feed.reminders.len(), 3);
     assert_eq!(alice_feed.reminders[0].kind, "due_today");
     assert_eq!(alice_feed.reminders[0].deliveries[0].state, "delivered");
     assert_eq!(
-        bob.list_reminders(Some(1)).await.unwrap().reminders.len(),
+        bob.list_reminders(CliPage {
+            limit: Some(1),
+            offset: None
+        })
+        .await
+        .unwrap()
+        .reminders
+        .len(),
         1
     );
 
@@ -459,7 +466,13 @@ async fn preferences_ticks_completion_and_revocation() {
         .remove_membership(&private, "bob")
         .await
         .unwrap();
-    assert!(bob.list_reminders(None).await.unwrap().reminders.is_empty());
+    assert!(
+        bob.list_reminders(CliPage::default())
+            .await
+            .unwrap()
+            .reminders
+            .is_empty()
+    );
     let third_tick = Utc.with_ymd_and_hms(2027, 3, 11, 10, 0, 0).unwrap();
     let phone_before = server.phone.delivered().len();
     server.service.run_reminder_tick(third_tick).await.unwrap();

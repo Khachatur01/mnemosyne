@@ -16,6 +16,7 @@ use mnemosyne_llm::{LlmConfig, LlmTask, check_provider, check_route};
 use mnemosyne_notify::{ChannelConfig, DeliverySettings};
 use mnemosyne_store::Committer;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::config::{ServerConfig, SpaceConfig};
 use crate::error::ServerError;
@@ -176,7 +177,7 @@ impl ReminderSettings {
 /// The stored configuration document. Secrets are not in it: providers and
 /// channels pick theirs up from the secret store by name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(from = "StoredSettings")]
+#[serde(try_from = "StoredSettings")]
 pub struct ServiceSettings {
     #[serde(default = "default_committer_name")]
     pub committer_name: Line,
@@ -211,15 +212,17 @@ struct StoredSettings {
     #[serde(default, rename = "entry_types")]
     earlier_custom_types: Vec<EntryType>,
     #[serde(default)]
-    llm: LlmConfig,
+    llm: Value,
     #[serde(default)]
     ingest: IngestSettings,
     #[serde(default)]
     reminders: ReminderSettings,
 }
 
-impl From<StoredSettings> for ServiceSettings {
-    fn from(stored: StoredSettings) -> Self {
+impl TryFrom<StoredSettings> for ServiceSettings {
+    type Error = String;
+
+    fn try_from(stored: StoredSettings) -> Result<Self, Self::Error> {
         let entry_types = stored.types.unwrap_or_else(|| {
             let mut types = seed_types();
             for custom_type in stored.earlier_custom_types {
@@ -229,16 +232,51 @@ impl From<StoredSettings> for ServiceSettings {
             }
             types
         });
-        Self {
+        let llm = match without_retired_providers(stored.llm) {
+            Value::Null => LlmConfig::default(),
+            llm => serde_json::from_value(llm).map_err(|error| format!("llm: {error}"))?,
+        };
+        Ok(Self {
             committer_name: stored.committer_name,
             committer_email: stored.committer_email,
             spaces: stored.spaces,
             entry_types,
-            llm: stored.llm,
+            llm,
             ingest: stored.ingest,
             reminders: stored.reminders,
-        }
+        })
     }
+}
+
+/// Adapters earlier builds offered and this one does not.
+const RETIRED_ADAPTERS: [&str; 1] = ["hashing"];
+
+/// Leaves out providers of retired adapters, and the routes to them, so an
+/// earlier revision still reads; those tasks are unrouted from then on.
+fn without_retired_providers(mut llm: Value) -> Value {
+    let mut retired = Vec::new();
+    if let Some(providers) = llm.get_mut("providers").and_then(Value::as_object_mut) {
+        providers.retain(|name, provider| {
+            let adapter = provider
+                .get("adapter")
+                .or_else(|| provider.get("kind"))
+                .and_then(Value::as_str);
+            let keep = !adapter.is_some_and(|adapter| RETIRED_ADAPTERS.contains(&adapter));
+            if !keep {
+                retired.push(name.clone());
+            }
+            keep
+        });
+    }
+    if let Some(tasks) = llm.get_mut("tasks").and_then(Value::as_object_mut) {
+        tasks.retain(|_, route| {
+            !route
+                .get("provider")
+                .and_then(Value::as_str)
+                .is_some_and(|provider| retired.iter().any(|name| name == provider))
+        });
+    }
+    llm
 }
 
 impl Default for ServiceSettings {
@@ -436,5 +474,25 @@ mod tests {
         .unwrap();
         assert_eq!(type_names(&trimmed), ["note"]);
         assert!(serde_json::from_value::<ServiceSettings>(json!({ "surprise": 1 })).is_err());
+    }
+
+    #[test]
+    fn providers_of_retired_adapters_are_left_out_with_their_routes() {
+        let earlier: ServiceSettings = serde_json::from_value(json!({
+            "llm": {
+                "providers": {
+                    "offline": { "kind": "hashing" },
+                    "local": { "adapter": "openai-compatible", "base_url": "http://127.0.0.1:11434/v1" }
+                },
+                "tasks": {
+                    "embed": { "provider": "offline", "model": "hashing" },
+                    "extract": { "provider": "local", "model": "qwen3" }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(earlier.llm.providers.keys().collect::<Vec<_>>(), ["local"]);
+        assert!(earlier.llm.tasks.embed.is_none());
+        assert_eq!(earlier.llm.tasks.extract.as_ref().unwrap().model, "qwen3");
     }
 }

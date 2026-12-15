@@ -59,7 +59,7 @@ The state directory holds:
 | Memberships | Each person's role per space |
 | Entry types | The types entries may have, all editable and removable (nine to start with). Each has a folder, a description that guides extraction, and options: `due_dates` (assignee, completion, reminders) and `extractable` |
 | Tokens | Which operations a token allows, in which spaces (or all spaces the holder belongs to, including future ones). The secret is shown once; the server keeps only its hash |
-| Models | Providers, each reached through an adapter (this build: `openai-compatible` for hosted or local servers such as Ollama, `anthropic`, and the offline `hashing` embedder), and which provider and model serves each task: `extract`, `embed`, `summarize`, `sensitive`, `conflict_check`. The service uses only generic options (answer length, reasoning effort, vector size); each adapter maps them and declares what it takes, so a provider is one module to add or replace. Changing the embedder re-indexes every space |
+| Models | Providers, each reached through an adapter (this build: `openai-compatible` for hosted or local servers such as Ollama and `anthropic`), and which provider and model serves each task: `extract`, `embed`, `summarize`, `sensitive`, `conflict_check`. The service uses only generic options (answer length, reasoning effort, vector size); each adapter maps them and declares what it takes, so a provider is one module to add or replace. Changing the embedder re-indexes every space |
 | Reminders | Delivery channels (`log` to the server journal, `webhook` with an optional bearer token) and the scheduler: tick interval, delivery attempts, give-up age |
 | General | The git identity for the service's commits, and the ingestion limits and similarity thresholds |
 
@@ -111,7 +111,7 @@ Entry types are `commitment`, `decision`, `person`, `preference`, `project`, `ev
 mnemosyne-web --listen 127.0.0.1:8081 --upstream http://127.0.0.1:8080
 ```
 
-Sign in with a token (the first one is `admin.token`). The app shows only what that token and your roles allow: search and read entries (Markdown with wikilinks and backlinks), review the inbox (accept, edit, merge, reject, with source quotes and conflicts), list and complete commitments, propose entries, ingest text or files, see your reminders, and change your reminder settings. Admins also get an Administration section with a tab for each area above, plus the configuration history and the audit log. The token stays in the browser tab (or in local storage if you tick "keep me signed in"); `mnemosyne-web` keeps no state and holds no secrets. Pages carry a strict content security policy, and entry text is never inserted as HTML.
+Sign in with a token (the first one is `admin.token`). The app shows only what that token and your roles allow: search and read entries (Markdown with wikilinks and backlinks), explore them as an Obsidian-style knowledge graph (whole, or around one entry), review the inbox (accept, edit, merge, reject, with source quotes and conflicts), list and complete commitments, propose entries, ingest text or files, see your reminders, and change your reminder settings. Every list comes in pages. Admins also get an Administration section with a tab for each area above, plus the configuration history and the audit log. The token stays in the browser tab (or in local storage if you tick "keep me signed in"); `mnemosyne-web` keeps no state and holds no secrets. Pages carry a strict content security policy, and entry text is never inserted as HTML.
 
 `mnemosyne-web` takes `--timeout-seconds` (300; ingestion waits for the model) and `--max-body-bytes` (8 MiB). Each flag can also be set from the environment: `MNEMOSYNE_WEB_LISTEN`, `MNEMOSYNE_URL`, `MNEMOSYNE_WEB_TIMEOUT_SECONDS` and `MNEMOSYNE_WEB_MAX_BODY_BYTES`.
 
@@ -169,7 +169,7 @@ The admin actions are `put_space`, `remove_space`, `put_principal`, `remove_prin
 | `crates/mnemosyne-okf` | Parse and render OKF Markdown, wikilinks; unknown frontmatter keys survive a round trip |
 | `crates/mnemosyne-store` | Git-backed spaces: batch commits, archive, `hard_forget`, raw source archive |
 | `crates/mnemosyne-index` | Turso index: full-text, vectors, link graph, rebuilds |
-| `crates/mnemosyne-llm` | Routes each model task to a provider (Anthropic, OpenAI-compatible, local hashing embedder) |
+| `crates/mnemosyne-llm` | Routes each model task to a provider (OpenAI-compatible, Anthropic); `HashingEmbedder` and `ScriptedChatModel` are test doubles |
 | `crates/mnemosyne-ingest` | Ingestion pipeline: secret scan, extraction with verified quotes, dedupe, conflict check |
 | `crates/mnemosyne-policy` | Tokens, roles, authorization, audit log |
 | `crates/mnemosyne-config` | Versioned configuration revisions and secrets sealed with the master key (`config.turso`) |
@@ -188,4 +188,4 @@ nix develop --command bash -c 'cargo fmt --all --check && cargo clippy --workspa
 nix flake check
 ```
 
-Tests never call real model providers: they use scripted models, the hashing embedder, or loopback fake servers. Agents working in this repository should read [`AGENTS.md`](AGENTS.md) first.
+Tests never call real model providers: they use scripted models, the hashing test embedder, or loopback fake servers. Agents working in this repository should read [`AGENTS.md`](AGENTS.md) first.

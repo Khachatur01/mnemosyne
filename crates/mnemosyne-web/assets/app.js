@@ -200,6 +200,89 @@ function navigate(href) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Paging
+
+/** How many items one page of a list shows. */
+const PAGE_SIZE = 25;
+/** The deepest page start the server accepts. */
+const MAX_PAGE_OFFSET = 10000;
+
+/** Where a list starts, from `name` in the address (`offset` by default). */
+function offsetFrom(route, name) {
+  const offset = Number(route.query.get(name || "offset"));
+  return Number.isInteger(offset) && offset > 0 ? Math.min(offset, MAX_PAGE_OFFSET) : 0;
+}
+
+/** The current address with the list starting at `offset`. */
+function hrefWithOffset(name, offset) {
+  const route = currentRoute();
+  const query = new URLSearchParams(route.query);
+  if (offset > 0) {
+    query.set(name, String(offset));
+  } else {
+    query.delete(name);
+  }
+  const path = [route.name, ...route.segments].map(encodeURIComponent).join("/");
+  const queryText = query.toString();
+  return `#/${path}${queryText ? `?${queryText}` : ""}`;
+}
+
+/** Previous and Next with the range shown, or nothing when one page holds everything. */
+function pageControls(from, shown, hasPrevious, hasNext, goPrevious, goNext) {
+  if (!hasPrevious && !hasNext) {
+    return null;
+  }
+  return element(
+    "nav",
+    { class: "pager", "aria-label": "Pages" },
+    element("button", { type: "button", class: "small", disabled: !hasPrevious, onclick: goPrevious }, "← Previous"),
+    element("span", { class: "hint" }, shown ? `${from + 1}–${from + shown}` : "Nothing on this page"),
+    element("button", { type: "button", class: "small", disabled: !hasNext, onclick: goNext }, "Next →"),
+  );
+}
+
+/** Page controls for a list the server pages; `name` is its offset in the address. */
+function pager(page, shown, name) {
+  const offsetName = name || "offset";
+  if (!page) {
+    return null;
+  }
+  return pageControls(
+    page.offset,
+    shown,
+    page.offset > 0,
+    page.next_offset !== null && page.next_offset !== undefined,
+    () => navigate(hrefWithOffset(offsetName, Math.max(0, page.offset - page.limit))),
+    () => navigate(hrefWithOffset(offsetName, page.next_offset)),
+  );
+}
+
+/** A list the browser already holds, shown a page at a time. `options` may
+ *  set the list element's `tag` and `attributes`, and the page `size`. */
+function pagedList(items, renderItem, options) {
+  const settings = options || {};
+  const pageSize = settings.size || PAGE_SIZE;
+  const list = element(settings.tag || "div", settings.attributes || null);
+  const wrapper = element("div", null, list);
+  const show = (offset) => {
+    const shown = items.slice(offset, offset + pageSize);
+    list.replaceChildren(...shown.map(renderItem).flat(Infinity).filter(Boolean));
+    const controls = pageControls(
+      offset,
+      shown.length,
+      offset > 0,
+      offset + pageSize < items.length,
+      () => show(Math.max(0, offset - pageSize)),
+      () => show(offset + pageSize),
+    );
+    wrapper.replaceChildren(...[list, controls].filter(Boolean));
+  };
+  show(0);
+  return wrapper;
+}
+
+
 /** Links to an entry; wikilink targets may omit `.md`. */
 function linkTargetPath(target) {
   const trimmed = target.trim().replace(/^\.\//, "").replace(/^\/+/, "");
@@ -715,6 +798,9 @@ function navigationItems() {
   if (spacesAllowing("search").length) {
     items.push(["search", "Search"]);
   }
+  if (spacesAllowing("read").length && VIEWS.graph) {
+    items.push(["graph", "Graph"]);
+  }
   if (spacesAllowing("review_inbox").length) {
     items.push(["inbox", "Inbox"]);
   }
@@ -839,10 +925,11 @@ async function searchView(route) {
       include_inbox: route.query.has("inbox"),
       include_archived: route.query.has("archived"),
       as_of_date: route.query.get("asof") || null,
-      limit: 50,
+      limit: PAGE_SIZE,
+      offset: offsetFrom(route),
     });
     results.replaceChildren();
-    if (!response.hits.length) {
+    if (!response.hits.length && !response.page.offset) {
       results.append(emptyState(`Nothing found for “${query}”.`));
     }
     for (const hit of response.hits) {
@@ -863,6 +950,7 @@ async function searchView(route) {
         ),
       );
     }
+    results.append(...[pager(response.page, response.hits.length)].filter(Boolean));
   } catch (error) {
     results.replaceChildren(errorNotice(error));
   }
@@ -979,6 +1067,9 @@ async function entryView(route) {
     element("div", { class: "card" }, renderMarkdown(entry.body, spaceId)),
     fields,
     element("div", { class: "links" }, linkList("Links to", entry.outgoing_links), linkList("Linked from", entry.backlinks)),
+    VIEWS.graph && entry.status !== "inbox"
+      ? element("p", null, element("a", { href: routeHref("graph", { focus: `${entry.space_id}:${entry.path}`, space: entry.space_id }) }, "Show in the graph"))
+      : null,
   );
 }
 
@@ -1196,15 +1287,16 @@ async function inboxView(route) {
     viewHeader("Inbox", "Proposals wait here until you accept, edit, merge or reject them.", spaces.length > 1 ? spaceSelect : null),
     list,
   );
-  const response = await api("GET", `${spacePath(spaceId)}/inbox`);
+  const response = await api("GET", `${spacePath(spaceId)}/inbox?limit=${PAGE_SIZE}&offset=${offsetFrom(route)}`);
   list.replaceChildren();
-  if (!response.items.length) {
+  if (!response.items.length && !response.page.offset) {
     list.append(emptyState(`The ${spaceId} inbox is empty.`));
   }
   const reload = () => render();
   for (const item of response.items) {
     list.append(inboxCard(spaceId, item, reload));
   }
+  list.append(...[pager(response.page, response.items.length)].filter(Boolean));
   return view;
 }
 
@@ -1252,10 +1344,11 @@ async function commitmentsView(route) {
       parameters.set(name, "true");
     }
   }
-  parameters.set("limit", "500");
+  parameters.set("limit", String(PAGE_SIZE));
+  parameters.set("offset", String(offsetFrom(route)));
   const response = await api("GET", `/v1/commitments?${parameters}`);
   list.replaceChildren();
-  if (!response.commitments.length) {
+  if (!response.commitments.length && !response.page.offset) {
     list.append(emptyState("No open commitments."));
   }
   for (const commitment of response.commitments) {
@@ -1291,6 +1384,7 @@ async function commitmentsView(route) {
       ),
     );
   }
+  list.append(...[pager(response.page, response.commitments.length)].filter(Boolean));
   return view;
 }
 
@@ -1658,10 +1752,10 @@ function reminderKindText(reminder) {
   }
 }
 
-async function remindersView() {
-  const response = await api("GET", "/v1/reminders?limit=200");
+async function remindersView(route) {
+  const response = await api("GET", `/v1/reminders?limit=${PAGE_SIZE}&offset=${offsetFrom(route)}`);
   const list = element("div");
-  if (!response.reminders.length) {
+  if (!response.reminders.length && !response.page.offset) {
     list.append(
       emptyState("No reminders yet. They appear here once a commitment you can read comes due under your reminder settings."),
     );
@@ -1696,6 +1790,7 @@ async function remindersView() {
       ),
     );
   }
+  list.append(...[pager(response.page, response.reminders.length)].filter(Boolean));
   return element(
     "div",
     null,

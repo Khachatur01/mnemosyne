@@ -11,17 +11,18 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::admin::{
-    AdminAction, AdminOutcome, AdminOverview, AuditLogQueryParams, HistoryQueryParams,
-    ProviderModels,
+    AdminAction, AdminOutcome, AdminOverview, AuditLogQueryParams, AuditPage, HistoryPage,
+    HistoryQueryParams, ProviderModels,
 };
 use crate::api_types::{
     CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse, EntryView,
     IngestRequest, IngestResponse, ListCommitmentsResponse, ListInboxResponse,
-    ListRemindersResponse, NotificationPreferenceUpdate, NotificationPreferenceView,
+    ListRemindersResponse, NotificationPreferenceUpdate, NotificationPreferenceView, PageQuery,
     ProposalOutcome, RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse, SearchRequest,
     SearchResponse, SessionView, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::error::ServerError;
+use crate::graph::{GraphQueryParams, GraphView};
 use crate::service::MnemosyneService;
 
 /// A JSON body; malformed or invalid bodies are a 400 in the API's own error
@@ -94,6 +95,7 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
             post(handle_review_inbox),
         )
         .route("/v1/spaces/{space_id}/ingest", post(handle_ingest))
+        .route("/v1/graph", get(handle_graph))
         .route("/v1/commitments", get(handle_list_commitments))
         .route(
             "/v1/spaces/{space_id}/commitments",
@@ -181,9 +183,10 @@ async fn handle_list_inbox(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
     Path(space_id): Path<String>,
+    ApiQuery(page): ApiQuery<PageQuery>,
 ) -> Result<Json<ListInboxResponse>, ServerError> {
     let token = extract_bearer_token(&headers);
-    let response = service.list_inbox(token, &space_id).await?;
+    let response = service.list_inbox(token, &space_id, page).await?;
     Ok(Json(response))
 }
 
@@ -196,6 +199,20 @@ async fn handle_review_inbox(
     let token = extract_bearer_token(&headers);
     let response = service.review_inbox(token, &space_id, request).await?;
     Ok(Json(response))
+}
+
+async fn handle_graph(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiQuery(params): ApiQuery<GraphQueryParams>,
+) -> Result<Json<GraphView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let spaces = params.spaces()?;
+    Ok(Json(
+        service
+            .knowledge_graph(token, &spaces, params.options())
+            .await?,
+    ))
 }
 
 async fn handle_list_commitments(
@@ -283,7 +300,7 @@ async fn handle_list_reminders(
     ApiQuery(params): ApiQuery<RemindersQueryParams>,
 ) -> Result<Json<ListRemindersResponse>, ServerError> {
     let token = extract_bearer_token(&headers);
-    Ok(Json(service.list_reminders(token, params.limit).await?))
+    Ok(Json(service.list_reminders(token, params).await?))
 }
 
 async fn handle_admin_overview(
@@ -307,10 +324,9 @@ async fn handle_admin_history(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
     ApiQuery(params): ApiQuery<HistoryQueryParams>,
-) -> Result<Json<serde_json::Value>, ServerError> {
+) -> Result<Json<HistoryPage>, ServerError> {
     let token = extract_bearer_token(&headers);
-    let revisions = service.admin_history(token, params.limit).await?;
-    Ok(Json(json!({ "revisions": revisions })))
+    Ok(Json(service.admin_history(token, params).await?))
 }
 
 async fn handle_provider_models(
@@ -328,8 +344,7 @@ async fn handle_admin_audit(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
     ApiQuery(params): ApiQuery<AuditLogQueryParams>,
-) -> Result<Json<serde_json::Value>, ServerError> {
+) -> Result<Json<AuditPage>, ServerError> {
     let token = extract_bearer_token(&headers);
-    let events = service.admin_audit_log(token, params).await?;
-    Ok(Json(json!({ "events": events })))
+    Ok(Json(service.admin_audit_log(token, params).await?))
 }

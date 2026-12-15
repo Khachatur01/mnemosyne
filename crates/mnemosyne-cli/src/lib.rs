@@ -57,6 +57,8 @@ pub struct CliSearchRequest {
     pub as_of_date: Option<NaiveDate>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,6 +77,8 @@ pub struct CliSearchHit {
 pub struct CliSearchResponse {
     pub spaces_searched: Vec<SpaceId>,
     pub hits: Vec<CliSearchHit>,
+    #[serde(default)]
+    pub page: Option<CliPageInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -174,6 +178,8 @@ pub struct CliInboxItem {
 pub struct CliListInboxResponse {
     pub space_id: SpaceId,
     pub items: Vec<CliInboxItem>,
+    #[serde(default)]
+    pub page: Option<CliPageInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +312,34 @@ pub struct CliCommitmentView {
 pub struct CliListCommitmentsResponse {
     pub spaces: Vec<SpaceId>,
     pub commitments: Vec<CliCommitmentView>,
+    #[serde(default)]
+    pub page: Option<CliPageInfo>,
+}
+
+/// Which page of a list to ask for; the server's defaults when empty.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CliPage {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+impl CliPage {
+    fn add_to(self, query: &mut Vec<(&'static str, String)>) {
+        if let Some(limit) = self.limit {
+            query.push(("limit", limit.to_string()));
+        }
+        if let Some(offset) = self.offset {
+            query.push(("offset", offset.to_string()));
+        }
+    }
+}
+
+/// Which page an answer holds, and where the next one starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliPageInfo {
+    pub offset: usize,
+    pub limit: usize,
+    pub next_offset: Option<usize>,
 }
 
 /// Which commitments to list besides open live ones.
@@ -314,7 +348,7 @@ pub struct CliCommitmentsFilter {
     pub include_inbox: bool,
     pub include_archived: bool,
     pub include_completed: bool,
-    pub limit: Option<usize>,
+    pub page: CliPage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,6 +474,8 @@ pub struct CliReminder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliListRemindersResponse {
     pub reminders: Vec<CliReminder>,
+    #[serde(default)]
+    pub page: Option<CliPageInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -528,12 +564,19 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    pub async fn list_inbox(&self, space: &SpaceId) -> Result<CliListInboxResponse, CliError> {
+    pub async fn list_inbox(
+        &self,
+        space: &SpaceId,
+        page: CliPage,
+    ) -> Result<CliListInboxResponse, CliError> {
         let endpoint = format!("{}/v1/spaces/{space}/inbox", self.base_url);
+        let mut query_pairs = Vec::new();
+        page.add_to(&mut query_pairs);
         let response = self
             .http
             .get(endpoint)
             .bearer_auth(&self.bearer_token)
+            .query(&query_pairs)
             .send()
             .await?;
         decode_json_response(response).await
@@ -579,9 +622,7 @@ impl MnemosyneRestClient {
         if filter.include_completed {
             query_pairs.push(("include_completed", "true".to_owned()));
         }
-        if let Some(max_items) = filter.limit {
-            query_pairs.push(("limit", max_items.to_string()));
-        }
+        filter.page.add_to(&mut query_pairs);
 
         let response = self
             .http
@@ -650,12 +691,39 @@ impl MnemosyneRestClient {
 
     pub async fn list_reminders(
         &self,
-        limit: Option<usize>,
+        page: CliPage,
     ) -> Result<CliListRemindersResponse, CliError> {
         let endpoint = format!("{}/v1/reminders", self.base_url);
+        let mut query_pairs = Vec::new();
+        page.add_to(&mut query_pairs);
+        let response = self
+            .http
+            .get(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .query(&query_pairs)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// The knowledge graph: entries and the wikilinks between them.
+    pub async fn graph(
+        &self,
+        spaces: &[SpaceId],
+        include_inbox: bool,
+        include_archived: bool,
+    ) -> Result<serde_json::Value, CliError> {
+        let endpoint = format!("{}/v1/graph", self.base_url);
         let mut query_pairs: Vec<(&str, String)> = Vec::new();
-        if let Some(max_items) = limit {
-            query_pairs.push(("limit", max_items.to_string()));
+        if !spaces.is_empty() {
+            let joined: Vec<String> = spaces.iter().map(ToString::to_string).collect();
+            query_pairs.push(("spaces", joined.join(",")));
+        }
+        if include_inbox {
+            query_pairs.push(("include_inbox", "true".to_owned()));
+        }
+        if include_archived {
+            query_pairs.push(("include_archived", "true".to_owned()));
         }
         let response = self
             .http
@@ -695,28 +763,24 @@ impl MnemosyneRestClient {
     }
 
     /// Admins only: configuration revisions, newest first.
-    pub async fn admin_history(&self, limit: Option<usize>) -> Result<serde_json::Value, CliError> {
-        let query: Vec<(&str, String)> = limit
-            .map(|limit| ("limit", limit.to_string()))
-            .into_iter()
-            .collect();
+    pub async fn admin_history(&self, page: CliPage) -> Result<serde_json::Value, CliError> {
+        let mut query = Vec::new();
+        page.add_to(&mut query);
         self.admin_get("/v1/admin/history", &query).await
     }
 
     /// Admins only: the audit log, newest first; `outcome` is `allowed` or `denied`.
     pub async fn admin_audit(
         &self,
-        limit: Option<usize>,
+        page: CliPage,
         outcome: Option<&str>,
         space: Option<&SpaceId>,
     ) -> Result<serde_json::Value, CliError> {
-        let mut query: Vec<(&str, String)> = Vec::new();
+        let mut query = Vec::new();
         if let Some(space) = space {
             query.push(("space", space.to_string()));
         }
-        if let Some(limit) = limit {
-            query.push(("limit", limit.to_string()));
-        }
+        page.add_to(&mut query);
         if let Some(outcome) = outcome {
             query.push(("outcome", outcome.to_owned()));
         }

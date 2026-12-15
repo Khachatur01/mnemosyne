@@ -21,6 +21,7 @@ use serde_json::json;
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const ADMIN_JS: &str = include_str!("../assets/admin.js");
+const GRAPH_JS: &str = include_str!("../assets/graph.js");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
 const ICON_SVG: &str = include_str!("../assets/icon.svg");
 
@@ -101,6 +102,7 @@ pub fn build_router(config: WebConfig) -> Result<Router, WebError> {
         .route("/", get(index))
         .route("/app.js", get(app_script))
         .route("/admin.js", get(admin_script))
+        .route("/graph.js", get(graph_script))
         .route("/style.css", get(stylesheet))
         .route("/icon.svg", get(icon))
         .route("/healthz", get(health_check))
@@ -120,6 +122,10 @@ async fn app_script() -> Response {
 
 async fn admin_script() -> Response {
     asset("text/javascript; charset=utf-8", ADMIN_JS)
+}
+
+async fn graph_script() -> Response {
+    asset("text/javascript; charset=utf-8", GRAPH_JS)
 }
 
 async fn stylesheet() -> Response {

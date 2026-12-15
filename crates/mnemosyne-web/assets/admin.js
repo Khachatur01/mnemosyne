@@ -235,11 +235,11 @@ function spacesTab(overview) {
   if (!overview.settings.spaces.length) {
     parts.push(notice("info", "No spaces yet. Add one below; each space is its own git repository."));
   }
-  for (const space of overview.settings.spaces) {
+  parts.push(pagedList(overview.settings.spaces, (space) => {
     const messageArea = element("div");
     const members = overview.memberships.filter((membership) => membership.space_id === space.id);
     const owners = ownerCount(overview, space.id);
-    const memberRows = members.map((membership) => {
+    const memberRow = (membership) => {
       const principal = findPrincipal(overview, membership.principal_id);
       const soleOwner = membership.role === "owner" && owners === 1;
       const roles = select(roleOptions(overview, principal), membership.role, {
@@ -263,7 +263,7 @@ function spacesTab(overview) {
           blockedBecause: soleOwner ? "only owner" : null,
         }),
       );
-    });
+    };
 
     const candidates = overview.principals.filter((principal) => !members.some((member) => member.principal_id === principal.principal_id));
     const newMember = select(principalOptions(candidates), candidates.length ? candidates[0].principal_id : "", { "aria-label": "Person" });
@@ -300,7 +300,7 @@ function spacesTab(overview) {
       labelled("Owner names", ownerNames.element, "Used to tell the owner's statements from other people's."),
     );
 
-    parts.push(
+    return (
       element(
         "article",
         { class: "card" },
@@ -312,7 +312,9 @@ function spacesTab(overview) {
           space.sensitive ? badge("sensitive", "warning") : null,
           badge(`${members.length} member${members.length === 1 ? "" : "s"}`),
         ),
-        members.length ? element("ul", { class: "plain" }, memberRows) : element("p", { class: "hint" }, "No members: nobody can read this space."),
+        members.length
+          ? pagedList(members, memberRow, { tag: "ul", attributes: { class: "plain" }, size: 10 })
+          : element("p", { class: "hint" }, "No members: nobody can read this space."),
         candidates.length ? addMember : null,
         messageArea,
         details("Settings", false, editForm),
@@ -325,9 +327,9 @@ function spacesTab(overview) {
             confirm: `Remove “${space.id}”? Its memberships end; the repository stays at ${space.path}.`,
           }),
         ),
-      ),
+      )
     );
-  }
+  }));
 
   const spaceId = textInput("", { required: true, placeholder: "family", pattern: "[a-z0-9][a-z0-9_\\-]*", maxlength: 64 });
   const path = textInput("", { class: "path", placeholder: `${overview.spaces_dir}/<id>`, pattern: "/.*" });
@@ -417,7 +419,7 @@ function principalForm(overview, principal) {
 
 function peopleTab(overview) {
   const parts = [];
-  for (const principal of overview.principals) {
+  parts.push(pagedList(overview.principals, (principal) => {
     const messageArea = element("div");
     const memberships = overview.memberships.filter((membership) => membership.principal_id === principal.principal_id);
     const tokens = overview.tokens.filter((token) => token.principal_id === principal.principal_id && !token.revoked_at);
@@ -430,7 +432,7 @@ function peopleTab(overview) {
     } else if (lastAdmin) {
       blockedBecause = "the last admin";
     }
-    parts.push(
+    return (
       element(
         "article",
         { class: "card" },
@@ -458,9 +460,9 @@ function peopleTab(overview) {
             }`,
           }),
         ),
-      ),
+      )
     );
-  }
+  }));
   parts.push(sectionCard("Add a person or agent", "Then give them a role in a space (Spaces) and a token (Tokens).", principalForm(overview, null)));
   return parts;
 }
@@ -513,10 +515,10 @@ function rolesTab(overview) {
       "A role is what a person may do inside a space. A token may narrow it further, never widen it. Personal settings and administration are granted on tokens, not roles.",
     ),
   ];
-  for (const role of overview.roles) {
+  parts.push(pagedList(overview.roles, (role) => {
     const messageArea = element("div");
     const holders = overview.memberships.filter((membership) => membership.role === role.name).length;
-    parts.push(
+    return (
       element(
         "article",
         { class: "card" },
@@ -539,9 +541,9 @@ function rolesTab(overview) {
                 }),
               ),
             ],
-      ),
+      )
     );
-  }
+  }));
   parts.push(sectionCard("Add a role", null, roleForm(overview, null)));
   return parts;
 }
@@ -585,7 +587,7 @@ function tokensTab(overview) {
           ),
     );
   };
-  parts.push(...active.map(tokenCard));
+  parts.push(pagedList(active, tokenCard));
 
   const principal = select(principalOptions(overview.principals), overview.principals.length ? overview.principals[0].principal_id : "");
   const tokenId = textInput("", { placeholder: "Generated if empty", pattern: IDENTIFIER_PATTERN, maxlength: 64 });
@@ -682,7 +684,7 @@ function tokensTab(overview) {
     ),
   );
   if (revoked.length) {
-    parts.push(details(`Revoked tokens (${revoked.length})`, false, revoked.map(tokenCard)));
+    parts.push(details(`Revoked tokens (${revoked.length})`, false, pagedList(revoked, tokenCard)));
   }
   return parts;
 }
@@ -732,11 +734,11 @@ function typesTab(overview) {
       "Every type can be changed or removed. What the service does differently follows each type's options: types with due dates get reminders and appear under Commitments; only extractable types are proposed by extraction. Removing a type keeps existing entries, but new ones cannot use it.",
     ),
   ];
-  for (const definition of types) {
+  parts.push(pagedList(types, (definition) => {
     const messageArea = element("div");
     const lastOne = types.length === 1 ? "The last type stays: entries need a type." : null;
     const warning = definition.due_dates ? " Its entries will no longer be tracked or reminded." : "";
-    parts.push(
+    return (
       element(
         "article",
         { class: "card" },
@@ -761,9 +763,9 @@ function typesTab(overview) {
             confirm: `Remove type “${definition.name}”? Existing entries keep it; new ones cannot use it.${warning}`,
           }),
         ),
-      ),
+      )
     );
-  }
+  }));
   parts.push(sectionCard("Add an entry type", null, entryTypeForm(null)));
   return parts;
 }
@@ -987,14 +989,14 @@ function modelsTab(overview) {
   const providers = Object.entries(overview.settings.llm.providers);
   parts.push(element("h3", null, "Providers"));
   if (!providers.length) {
-    parts.push(notice("info", "No providers. Add the offline embedder for basic semantic search, a local server, or a hosted API for extraction."));
+    parts.push(notice("info", "No providers. Add a local server (such as Ollama) or a hosted API: an embedding model makes search understand meaning, a chat model extracts entries."));
   }
-  for (const [name, provider] of providers) {
+  parts.push(pagedList(providers, ([name, provider]) => {
     const messageArea = element("div");
     const descriptor = adapterById(overview, provider.adapter);
     const hasKey = overview.stored_secrets.includes(`provider:${name}:api_key`);
     const routedTasks = overview.catalog.tasks.filter((task) => overview.settings.llm.tasks[task] && overview.settings.llm.tasks[task].provider === name);
-    parts.push(
+    return (
       element(
         "article",
         { class: "card" },
@@ -1019,9 +1021,9 @@ function modelsTab(overview) {
             confirm: `Remove provider “${name}” and its stored key?`,
           }),
         ),
-      ),
+      )
     );
-  }
+  }));
   parts.push(sectionCard("Add a provider", null, providerForm(overview, null, null)));
   parts.push(element("h3", null, "Tasks"), element("p", { class: "hint" }, "Each kind of work goes to one provider and model. A task with no route is unavailable."));
   for (const task of overview.catalog.tasks) {
@@ -1102,9 +1104,9 @@ function remindersAdminTab(overview) {
   if (!reminders.channels.length) {
     parts.push(notice("info", "No channels: reminders are only listed in the web UI. Add “log” to see them in the server journal, or a webhook."));
   }
-  for (const channel of reminders.channels) {
+  parts.push(pagedList(reminders.channels, (channel) => {
     const messageArea = element("div");
-    parts.push(
+    return (
       element(
         "article",
         { class: "card" },
@@ -1127,9 +1129,9 @@ function remindersAdminTab(overview) {
             confirm: `Remove channel “${channel.name}”? Reminders to it are abandoned.`,
           }),
         ),
-      ),
+      )
     );
-  }
+  }));
   parts.push(sectionCard("Add a channel", null, channelForm(overview, null)));
   return parts;
 }
@@ -1188,7 +1190,7 @@ function generalTab(overview) {
 async function historyTab(route, overview) {
   const deniedOnly = route.query.has("denied");
   const spaceFilter = route.query.get("space") || "";
-  const auditQuery = new URLSearchParams({ limit: "200" });
+  const auditQuery = new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(offsetFrom(route, "audit_offset")) });
   if (deniedOnly) {
     auditQuery.set("outcome", "denied");
   }
@@ -1196,7 +1198,7 @@ async function historyTab(route, overview) {
     auditQuery.set("space", spaceFilter);
   }
   const [history, audit] = await Promise.all([
-    api("GET", "/v1/admin/history?limit=100"),
+    api("GET", `/v1/admin/history?limit=${PAGE_SIZE}&offset=${offsetFrom(route, "history_offset")}`),
     api("GET", `/v1/admin/audit?${auditQuery}`),
   ]);
   const denied = checkbox("Denied only", deniedOnly);
@@ -1223,6 +1225,7 @@ async function historyTab(route, overview) {
         ),
       ),
     ),
+    pager(history.page, history.revisions.length, "history_offset"),
     element("div", { class: "view-header" }, element("h3", null, "Audit log"), element("div", { class: "filters" }, space, denied.label)),
     audit.events.length
       ? element(
@@ -1251,6 +1254,7 @@ async function historyTab(route, overview) {
           ),
         )
       : emptyState("Nothing logged."),
+    pager(audit.page, audit.events.length, "audit_offset"),
   ];
 }
 
