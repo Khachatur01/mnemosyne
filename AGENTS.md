@@ -5,7 +5,7 @@ Entry point for agents working in this repository.
 ## Project at a glance
 - An always-on memory and knowledge-sharing service (Rust). Knowledge lives as OKF Markdown files (YAML frontmatter) in git repositories, one per space, **outside this project**; their paths are service configuration.
 - The service is the only writer of those repositories. The index (Turso) is a rebuildable cache.
-- Design documents: architecture proposal and implementation plan (milestones M0–M8) in the planning conversation artifacts.
+- Design documents: [`docs/architecture.md`](docs/architecture.md) and [`docs/implementation-plan.md`](docs/implementation-plan.md).
 
 ## Constraints
 - Rust edition 2024, resolver 3. Descriptive names; no one-letter identifiers except tiny loop indices.
