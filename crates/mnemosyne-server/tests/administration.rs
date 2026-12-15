@@ -601,3 +601,73 @@ async fn a_new_reminder_schedule_wakes_the_running_scheduler() {
         "a reminder within seconds of the schedule change"
     );
 }
+
+#[tokio::test]
+async fn spaces_keep_working_after_the_state_directory_moves() {
+    let directory = tempfile::tempdir().unwrap();
+    let before = directory.path().join("before");
+    let after = directory.path().join("after");
+    let outside = directory.path().join("outside/legacy");
+
+    let (server, admin_token) = start(&before).await;
+    let admin = read_token(&admin_token.unwrap());
+    server
+        .act_ok(&admin, json!({ "action": "put_space", "space_id": "team" }))
+        .await;
+    server
+        .act_ok(
+            &admin,
+            json!({ "action": "put_space", "space_id": "legacy", "path": outside }),
+        )
+        .await;
+    let (_, overview) = server.get(&admin, "/v1/admin").await;
+    assert_eq!(overview["settings"]["spaces"][0]["path"], "spaces/team");
+    assert_eq!(
+        overview["settings"]["spaces"][1]["path"],
+        outside.to_str().unwrap()
+    );
+    drop(server);
+
+    // The whole state directory moves, and the outside repository is moved
+    // into its `spaces/` folder: both are found again.
+    std::fs::rename(&before, &after).unwrap();
+    std::fs::rename(&outside, after.join("spaces/legacy")).unwrap();
+    let (server, _) = start(&after).await;
+    let (_, overview) = server.get(&admin, "/v1/admin").await;
+    assert!(
+        overview["problems"].as_array().unwrap().is_empty(),
+        "{overview}"
+    );
+    assert_eq!(overview["settings"]["spaces"][1]["path"], "spaces/legacy");
+    assert!(
+        overview["revision"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("`legacy`")
+    );
+    for space in ["team", "legacy"] {
+        let (status, proposal) = server
+            .post(
+                &admin,
+                &format!("/v1/spaces/{space}/inbox"),
+                json!({ "entry_type": "decision", "title": "Use the train", "body": "Faster than the bus." }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{space}: {proposal}");
+    }
+
+    // Re-pointing a space needs a repository at the new place.
+    let (status, reply) = server
+        .act(
+            &admin,
+            json!({ "action": "put_space", "space_id": "team", "path": directory.path().join("nowhere") }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("no git repository")
+    );
+}

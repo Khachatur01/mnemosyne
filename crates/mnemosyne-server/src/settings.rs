@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use mnemosyne_core::{
     CheckedValueError, CustomEntryType, EmailAddress, EntryTypeCatalog, Line, RESERVED_FOLDERS,
@@ -33,6 +33,9 @@ pub fn channel_secret_name(channel: &str) -> String {
 /// Files and folders of one service instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatePaths {
+    /// The state directory; relative space paths are inside it, so the whole
+    /// directory can move without breaking them.
+    pub root: PathBuf,
     pub index_db: PathBuf,
     pub policy_db: PathBuf,
     pub config_db: PathBuf,
@@ -51,6 +54,7 @@ impl StatePaths {
     /// Everything under one state directory, such as `/var/lib/mnemosyne`.
     pub fn in_directory(root: &Path) -> Self {
         Self {
+            root: root.to_path_buf(),
             index_db: root.join("index.turso"),
             policy_db: root.join("policy.turso"),
             config_db: root.join("config.turso"),
@@ -71,6 +75,7 @@ impl StatePaths {
             .map(Path::to_path_buf)
             .unwrap_or_default();
         Self {
+            root: state_dir.clone(),
             index_db: config.index_db_path.clone(),
             policy_db: config.policy_db_path.clone(),
             config_db: state_dir.join("config.turso"),
@@ -80,6 +85,23 @@ impl StatePaths {
             spaces_dir: state_dir.join("spaces"),
             admin_token: state_dir.join("admin.token"),
         }
+    }
+
+    /// Where a space repository is: a relative path is inside the state directory.
+    pub fn resolve(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        }
+    }
+
+    /// How to store a repository path: relative when inside the state
+    /// directory, so moving the directory keeps it valid.
+    pub fn portable(&self, path: &Path) -> PathBuf {
+        path.strip_prefix(&self.root)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| path.to_path_buf())
     }
 
     /// State that must never end up inside a space repository.
@@ -269,24 +291,29 @@ impl ServiceSettings {
             if !space_ids.insert(space.id.as_str()) {
                 return invalid(format!("space `{}` is defined twice", space.id));
             }
-            if !space.path.is_absolute() {
+            let plain = space
+                .path
+                .components()
+                .all(|component| matches!(component, Component::Normal(_) | Component::RootDir));
+            if !plain || space.path.as_os_str().is_empty() {
                 return invalid(format!(
-                    "space `{}`: the repository path must be absolute",
+                    "space `{}`: the repository path must be absolute, or relative to the state directory without `.` or `..`",
                     space.id
                 ));
             }
+            let resolved = paths.resolve(&space.path);
             for protected in paths.protected() {
-                if protected.starts_with(&space.path) || space.path.starts_with(protected) {
+                if protected.starts_with(&resolved) || resolved.starts_with(protected) {
                     return invalid(format!(
                         "space `{}`: `{}` overlaps the service's own state at `{}`",
                         space.id,
-                        space.path.display(),
+                        resolved.display(),
                         protected.display()
                     ));
                 }
             }
             for other in &self.spaces {
-                if other.id != space.id && other.path.starts_with(&space.path) {
+                if other.id != space.id && paths.resolve(&other.path).starts_with(&resolved) {
                     return invalid(format!("spaces `{}` and `{}` overlap", space.id, other.id));
                 }
             }

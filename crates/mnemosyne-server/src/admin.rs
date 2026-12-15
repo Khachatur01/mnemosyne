@@ -546,8 +546,9 @@ pub enum AdminAction {
     /// settings. A new space gets `owner` (default: the acting admin) as owner.
     PutSpace {
         space_id: SpaceId,
-        /// Absolute path of the repository; only on creation (default:
-        /// `spaces/<id>` in the state directory).
+        /// The repository: absolute, or relative to the state directory
+        /// (default `spaces/<id>`). On an existing space it re-points the
+        /// space to another existing repository, keeping its members.
         #[serde(default)]
         path: Option<PathBuf>,
         #[serde(default)]
@@ -800,11 +801,18 @@ impl MnemosyneService {
                 owner,
             } => {
                 let owner_names: Vec<String> = owner_names.into_iter().map(String::from).collect();
+                let path = path.map(|path| self.paths.portable(&path));
                 if let Some(existing) = self.runtime().settings.space(space_id.as_str()).cloned() {
-                    if path.as_ref().is_some_and(|path| *path != existing.path) {
+                    // Re-pointing a space (its repository moved) keeps its members,
+                    // but only onto a repository that exists: a typo must not
+                    // quietly start an empty one.
+                    let moved_to = path.filter(|path| *path != existing.path);
+                    if let Some(new_path) = &moved_to
+                        && !self.paths.resolve(new_path).join(".git").is_dir()
+                    {
                         return Err(invalid(format!(
-                            "space `{space_id}` stays at `{}`; remove it and add it again to move it",
-                            existing.path.display()
+                            "no git repository at `{}`; to start a new space, add one with another id",
+                            self.paths.resolve(new_path).display()
                         )));
                     }
                     if owner.is_some() {
@@ -812,7 +820,12 @@ impl MnemosyneService {
                             "space `{space_id}` exists; change its members with `set_membership`"
                         )));
                     }
-                    let summary = format!("Change space `{space_id}`");
+                    let summary = match &moved_to {
+                        Some(new_path) => {
+                            format!("Move space `{space_id}` to `{}`", new_path.display())
+                        }
+                        None => format!("Change space `{space_id}`"),
+                    };
                     let revision = self
                         .reconfigure(&actor_id, &summary, BTreeMap::new(), |settings| {
                             let space = settings
@@ -822,6 +835,9 @@ impl MnemosyneService {
                                 .expect("space present in the snapshot");
                             space.sensitive = sensitive;
                             space.owner_names = owner_names;
+                            if let Some(new_path) = moved_to {
+                                space.path = new_path;
+                            }
                             Ok(())
                         })
                         .await?;
@@ -830,7 +846,7 @@ impl MnemosyneService {
 
                 let owner = owner.map(String::from).unwrap_or_else(|| actor_id.clone());
                 self.require_principal(&owner).await?;
-                let path = path.unwrap_or_else(|| self.paths.spaces_dir.join(space_id.as_str()));
+                let path = path.unwrap_or_else(|| PathBuf::from("spaces").join(space_id.as_str()));
                 let summary = format!("Add space `{space_id}` at `{}`", path.display());
                 let new_space = SpaceConfig {
                     id: space_id.clone(),

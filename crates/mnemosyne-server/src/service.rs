@@ -253,7 +253,7 @@ impl MnemosyneService {
                 let settings = match seed {
                     Some(config) => ServiceSettings::from_server_config(config)?,
                     None => ServiceSettings {
-                        spaces: existing_space_repositories(&paths.spaces_dir),
+                        spaces: existing_space_repositories(&paths),
                         ..ServiceSettings::default()
                     },
                 };
@@ -289,10 +289,13 @@ impl MnemosyneService {
             }
         };
 
+        let stored = adopt_moved_spaces(&config_store, &paths, stored).await?;
+
         let secrets = config_store.secrets().await?;
         let runtime = build_runtime(
             RuntimeInputs {
                 index: &index_store,
+                paths: &paths,
                 router_override: options.router.as_ref(),
                 channel_overrides: &options.channels,
                 strictness: Strictness::Lenient,
@@ -401,6 +404,7 @@ impl MnemosyneService {
         let mut next = build_runtime(
             RuntimeInputs {
                 index: &self.index,
+                paths: &self.paths,
                 router_override: self.router_override.as_ref(),
                 channel_overrides: &self.channel_overrides,
                 strictness: Strictness::Strict,
@@ -2035,6 +2039,7 @@ async fn write_admin_token(
 
 struct RuntimeInputs<'a> {
     index: &'a Arc<dyn IndexStorage>,
+    paths: &'a StatePaths,
     router_override: Option<&'a ModelRouter>,
     channel_overrides: &'a BTreeMap<String, Arc<dyn DeliveryChannel>>,
     strictness: Strictness,
@@ -2098,7 +2103,10 @@ async fn build_runtime(
             .and_then(|previous| previous.spaces.get(&space.id).cloned());
         let repository = match reused {
             Some(repository) => repository,
-            None => match SpaceRepository::init_or_open(&space.path, committer.clone()) {
+            None => match SpaceRepository::init_or_open(
+                &inputs.paths.resolve(&space.path),
+                committer.clone(),
+            ) {
                 Ok(repository) => Arc::new(repository),
                 Err(error) if !strict => {
                     problems.push(format!("space `{}`: {error}", space.id));
@@ -2170,8 +2178,50 @@ async fn build_runtime(
 /// Git repositories already in the spaces directory, as spaces: a state
 /// directory from before configuration lived in the database keeps its
 /// spaces (their memberships are still in the policy database).
-fn existing_space_repositories(spaces_dir: &Path) -> Vec<crate::config::SpaceConfig> {
-    let Ok(entries) = fs::read_dir(spaces_dir) else {
+/// Points spaces whose repository is gone at `spaces/<id>` in the state
+/// directory when a repository is there: the state directory moved (older
+/// revisions stored absolute paths). Paths inside the state directory are
+/// stored relative from then on.
+async fn adopt_moved_spaces(
+    config_store: &ConfigStore,
+    paths: &StatePaths,
+    mut stored: StoredConfiguration<ServiceSettings>,
+) -> Result<StoredConfiguration<ServiceSettings>, ServerError> {
+    let mut moved = Vec::new();
+    for space in &mut stored.document.spaces {
+        let candidate = paths.spaces_dir.join(space.id.as_str());
+        let current = paths.resolve(&space.path);
+        if current != candidate && !current.join(".git").is_dir() && candidate.join(".git").is_dir()
+        {
+            moved.push(format!("`{}`", space.id));
+            space.path = paths.portable(&candidate);
+        }
+    }
+    if moved.is_empty() {
+        return Ok(stored);
+    }
+    let summary = format!(
+        "Found the repository of {} under `spaces/` after a move",
+        moved.join(", ")
+    );
+    let revision = config_store
+        .commit(ConfigChange {
+            based_on: Some(stored.revision.revision),
+            document: &stored.document,
+            secrets: &BTreeMap::new(),
+            actor: SYSTEM_ACTOR,
+            summary: &summary,
+        })
+        .await?;
+    eprintln!("{summary}");
+    Ok(StoredConfiguration {
+        revision,
+        document: stored.document,
+    })
+}
+
+fn existing_space_repositories(paths: &StatePaths) -> Vec<crate::config::SpaceConfig> {
+    let Ok(entries) = fs::read_dir(&paths.spaces_dir) else {
         return Vec::new();
     };
     let mut spaces: Vec<_> = entries
@@ -2181,7 +2231,7 @@ fn existing_space_repositories(spaces_dir: &Path) -> Vec<crate::config::SpaceCon
             let space_id = SpaceId::new(entry.file_name().to_str()?).ok()?;
             Some(crate::config::SpaceConfig {
                 id: space_id,
-                path: entry.path(),
+                path: paths.portable(&entry.path()),
                 sensitive: false,
                 owner_names: Vec::new(),
             })

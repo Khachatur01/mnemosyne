@@ -351,7 +351,7 @@ function spacesTab(overview) {
         }),
         "Add space",
         element("div", { class: "row" }, labelled("Id", spaceId, "Lowercase letters, digits, “_” and “-”."), labelled("Owner", owner)),
-        labelled("Repository path", path, "Absolute; leave empty for the default."),
+        labelled("Repository path", path, "Absolute, or relative to the state directory; leave empty for spaces/<id>."),
         labelled("Owner names", ownerNames.element),
         sensitive.label,
       ),

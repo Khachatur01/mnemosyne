@@ -45,6 +45,11 @@
   box-sizing: border-box;
 }
 
+/* Elements a form hides must stay hidden, whatever display rule they have. */
+[hidden] {
+  display: none !important;
+}
+
 html {
   -webkit-text-size-adjust: 100%;
 }

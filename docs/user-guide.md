@@ -392,8 +392,8 @@ Access changes (people, memberships, tokens) take effect at once and are recorde
 
 ### Spaces
 
-- **Add a space:** id (lowercase letters, digits, dashes), optional repository path (default `/var/lib/mnemosyne/spaces/<id>`; an existing repository at the path is adopted), owner (default: you), owner names, sensitive.
-- **Settings:** sensitive flag and owner names. A space's path cannot change; remove it and add it again at the new path.
+- **Add a space:** id (lowercase letters, digits, dashes), optional repository path (absolute, or relative to the state directory; default `spaces/<id>`; an existing repository at the path is adopted), owner (default: you), owner names, sensitive.
+- **Settings:** sensitive flag and owner names. If you moved a repository, `put_space` with the new `path` points the space there and keeps its members; the path must hold a git repository. Paths inside the state directory are stored relative to it, so moving the whole state directory needs nothing; a space whose repository is gone but found at `spaces/<id>` is pointed there at startup.
 - **Members:** add a person with a role, change a role, remove a member.
 - **Remove space:** ends all memberships. The repository stays on disk; adding a space with the same id and path later brings it back (with no members).
 
