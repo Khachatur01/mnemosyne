@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
-use mnemosyne_core::{ClaimAttribution, EntryTypeCatalog, Fraction, SpaceId};
+use mnemosyne_core::{ClaimAttribution, EntryTypeCatalog, Fraction, SpaceId, seed_types};
 use mnemosyne_index::{IndexStorage, SearchQuery};
 use mnemosyne_llm::prompts::{
     ExtractableType, ExtractionContext, OfferedEntry, ProposalRelation, conflict_request,
@@ -200,7 +200,7 @@ impl IngestPipeline {
             router: RwLock::new(router),
             index,
             settings: RwLock::new(settings),
-            entry_types: RwLock::new(EntryTypeCatalog::default()),
+            entry_types: RwLock::new(EntryTypeCatalog::new(seed_types())),
             space_locks: Mutex::new(BTreeMap::new()),
         }
     }
@@ -291,6 +291,11 @@ impl IngestPipeline {
         let archive = self.raw_archive.as_ref().ok_or_else(|| {
             IngestError::NotConfigured("`raw_archive_path` is not set".to_owned())
         })?;
+        if self.entry_types().extractable().next().is_none() {
+            return Err(IngestError::NotConfigured(
+                "no entry type may be extracted; mark one as extractable".to_owned(),
+            ));
+        }
         let model = self.router().chat_model(if target.sensitive {
             LlmTask::Sensitive
         } else {
@@ -334,11 +339,17 @@ impl IngestPipeline {
             .extractable()
             .map(|definition| ExtractableType {
                 name: definition.name.as_str(),
-                description: &definition.description,
+                description: definition.description.as_str(),
+                due_dates: definition.due_dates,
             })
             .collect();
         let allowed_types: Vec<&str> = extractable
             .iter()
+            .map(|entry_type| entry_type.name)
+            .collect();
+        let dated_types: Vec<&str> = extractable
+            .iter()
+            .filter(|entry_type| entry_type.due_dates)
             .map(|entry_type| entry_type.name)
             .collect();
         let mut proposals = Vec::new();
@@ -375,6 +386,7 @@ impl IngestPipeline {
                 extracted_by: &extracted_by,
                 min_confidence: self.settings().min_confidence.get(),
                 entry_types: &allowed_types,
+                dated_types: &dated_types,
             };
             for item in items {
                 let title = item.title.clone();

@@ -7,9 +7,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use mnemosyne_config::{
     ConfigChange, ConfigStore, MasterKey, Revision, SecretChange, StoredConfiguration,
 };
-use mnemosyne_core::{
-    ClaimAttribution, EntryKind, EntryTypeCatalog, LifecycleStatus, SpaceId, Text,
-};
+use mnemosyne_core::{ClaimAttribution, EntryTypeCatalog, LifecycleStatus, SpaceId, Text};
 use mnemosyne_index::{IndexStorage, SearchQuery, TextEmbedder, TursoIndex};
 use mnemosyne_ingest::inbox::{ARCHIVE_FOLDER, INBOX_FOLDER, keys, validate_promoted_path};
 use mnemosyne_ingest::{
@@ -673,6 +671,17 @@ impl MnemosyneService {
         let principal_id = authenticated.principal.principal_id.clone();
 
         self.require_entry_type(fields.entry_type.as_str())?;
+        if (fields.due.is_some() || fields.assignee.is_some())
+            && !self
+                .runtime()
+                .catalog
+                .has_due_dates(fields.entry_type.as_str())
+        {
+            return Err(ServerError::BadRequest(format!(
+                "`due` and `assignee` need an entry type with due dates; `{}` has none",
+                fields.entry_type
+            )));
+        }
         let attribution = fields
             .attribution
             .unwrap_or(match authenticated.principal.kind {
@@ -1232,11 +1241,12 @@ impl MnemosyneService {
             )
             .await?;
 
+        let catalog = self.runtime().catalog.clone();
         let mut commitments = Vec::new();
         for space_id in &authorized_spaces {
             let repository = self.require_space(space_id)?;
             for (path, document) in repository.read_all_entries()? {
-                if document.frontmatter.entry_type != EntryKind::Commitment.as_str() {
+                if !catalog.has_due_dates(&document.frontmatter.entry_type) {
                     continue;
                 }
                 let status = document
@@ -1316,9 +1326,13 @@ impl MnemosyneService {
         let _guard = space_lock.lock().await;
         let mut document = repository.read(&path)?;
 
-        if document.frontmatter.entry_type != EntryKind::Commitment.as_str() {
+        if !self
+            .runtime()
+            .catalog
+            .has_due_dates(&document.frontmatter.entry_type)
+        {
             return Err(ServerError::BadRequest(format!(
-                "entry `{path}` is a `{}`, not a commitment",
+                "entry `{path}` is a `{}`, a type without due dates, so it cannot be completed",
                 document.frontmatter.entry_type
             )));
         }
@@ -1634,10 +1648,11 @@ impl MnemosyneService {
     /// Live, not yet completed commitments with a due date.
     fn open_commitments(&self, space_id: &SpaceId) -> Result<Vec<CommitmentDue>, ServerError> {
         let repository = self.require_space(space_id)?;
+        let catalog = self.runtime().catalog.clone();
         let mut commitments = Vec::new();
         for (path, document) in repository.read_all_entries()? {
             let frontmatter = &document.frontmatter;
-            if frontmatter.entry_type != EntryKind::Commitment.as_str() {
+            if !catalog.has_due_dates(&frontmatter.entry_type) {
                 continue;
             }
             let status = frontmatter
@@ -2164,7 +2179,7 @@ async fn build_runtime(
     Ok(Runtime {
         revision,
         space_ids: spaces.keys().cloned().collect(),
-        catalog: EntryTypeCatalog::with_custom(&settings.entry_types),
+        catalog: EntryTypeCatalog::new(settings.entry_types.clone()),
         settings,
         spaces,
         profiles,

@@ -91,7 +91,7 @@ enum Command {
         stale_after: Option<NaiveDate>,
         #[arg(long)]
         due: Option<NaiveDate>,
-        /// For a commitment: the only person reminded of it (id or display name).
+        /// For a type with due dates: the only person reminded (id or display name).
         #[arg(long)]
         assignee: Option<String>,
         /// Another frontmatter field, `KEY=VALUE` (VALUE is JSON or text; repeatable).

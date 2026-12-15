@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use mnemosyne_core::{
-    ChannelName, ClaimAttribution, EntryKind, EntryTypeDefinition, EntryTypeName, Line, SpaceId,
-    Text,
+    ChannelName, ClaimAttribution, EntryType, EntryTypeName, Line, SpaceId, Text,
 };
 use mnemosyne_ingest::{DuplicateReason, IngestReport, SourceFormat};
 use mnemosyne_notify::{DeliveryTime, LeadDays, NotificationPreference, ReminderRecord};
@@ -95,7 +94,8 @@ pub const SERVICE_KEYS: [&str; 20] = [
     "merged_into",
 ];
 
-/// A proposed entry. `due` and `assignee` exist only on commitments, and
+/// A proposed entry. `due` and `assignee` need a type with due dates (checked
+/// against the catalog when the request runs), and
 /// `extra` holds only fields of the caller's own, never the service's.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "WriteInboxFields", into = "WriteInboxFields")]
@@ -132,13 +132,6 @@ impl TryFrom<WriteInboxFields> for WriteInboxRequest {
     type Error = String;
 
     fn try_from(fields: WriteInboxFields) -> Result<Self, Self::Error> {
-        let is_commitment = fields.entry_type.as_str() == EntryKind::Commitment.as_str();
-        if !is_commitment && (fields.due.is_some() || fields.assignee.is_some()) {
-            return Err(format!(
-                "`due` and `assignee` belong to commitments, not `{}` entries",
-                fields.entry_type
-            ));
-        }
         for key in fields.extra.keys() {
             if SERVICE_KEYS.contains(&key.as_str()) {
                 return Err(format!(
@@ -602,7 +595,7 @@ pub struct SessionView {
     #[serde(default)]
     pub admin: bool,
     /// The entry types this server offers, for pickers.
-    pub entry_types: Vec<EntryTypeDefinition>,
+    pub entry_types: Vec<EntryType>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -671,3 +671,94 @@ async fn spaces_keep_working_after_the_state_directory_moves() {
             .contains("no git repository")
     );
 }
+
+#[tokio::test]
+async fn entry_types_are_data_and_behaviour_follows_their_options() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    server
+        .act_ok(&admin, json!({ "action": "put_space", "space_id": "home" }))
+        .await;
+    let (_, session) = server.get(&admin, "/v1/session").await;
+    assert_eq!(
+        session["entry_types"].as_array().unwrap().len(),
+        9,
+        "seeded"
+    );
+
+    // A new type with due dates behaves like a commitment; the seeded
+    // `commitment` can go.
+    server
+        .act_ok(
+            &admin,
+            json!({ "action": "put_entry_type", "name": "chore", "folder": "chores", "description": "Housework", "due_dates": true }),
+        )
+        .await;
+    server
+        .act_ok(
+            &admin,
+            json!({ "action": "remove_entry_type", "name": "commitment" }),
+        )
+        .await;
+    let propose = |entry: Value| server.post(&admin, "/v1/spaces/home/inbox", entry);
+    let (status, proposal) = propose(
+        json!({ "entry_type": "chore", "title": "Clean the gutters", "body": "Before winter.", "due": "2030-11-01" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{proposal}");
+    let (status, _) =
+        propose(json!({ "entry_type": "commitment", "title": "Pay rent", "body": "Monthly." }))
+            .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "removed type");
+    let (status, reply) = propose(
+        json!({ "entry_type": "decision", "title": "Use the train", "body": "Faster.", "due": "2030-11-01" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        reply["error"].as_str().unwrap().contains("due dates"),
+        "{reply}"
+    );
+
+    server
+        .post(
+            &admin,
+            "/v1/spaces/home/inbox/review",
+            json!({ "inbox_path": proposal["inbox_path"], "decision": "accept" }),
+        )
+        .await;
+    let (_, commitments) = server.get(&admin, "/v1/commitments").await;
+    assert_eq!(commitments["commitments"][0]["title"], "Clean the gutters");
+    assert!(
+        commitments["commitments"][0]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("chores/")
+    );
+
+    // Every type can go except the last one.
+    let (_, session) = server.get(&admin, "/v1/session").await;
+    let names: Vec<String> = session["entry_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry_type| entry_type["name"].as_str().unwrap().to_owned())
+        .collect();
+    for name in &names[..names.len() - 1] {
+        server
+            .act_ok(
+                &admin,
+                json!({ "action": "remove_entry_type", "name": name }),
+            )
+            .await;
+    }
+    let (status, reply) = server
+        .act(
+            &admin,
+            json!({ "action": "remove_entry_type", "name": names.last().unwrap() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(reply["error"].as_str().unwrap().contains("at least one"));
+}

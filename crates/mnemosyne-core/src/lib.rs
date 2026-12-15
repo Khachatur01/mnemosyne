@@ -2,7 +2,6 @@
 
 mod checked;
 mod claim;
-mod entry_kind;
 mod entry_types;
 mod lifecycle;
 mod space;
@@ -12,7 +11,6 @@ pub use checked::{
     Line, PrincipalId, ProviderName, Text, TokenId,
 };
 pub use claim::{ClaimAttribution, UnknownClaimAttribution};
-pub use entry_kind::EntryKind;
-pub use entry_types::{CustomEntryType, EntryTypeCatalog, EntryTypeDefinition, RESERVED_FOLDERS};
+pub use entry_types::{EntryType, EntryTypeCatalog, RESERVED_FOLDERS, seed_types};
 pub use lifecycle::{LifecycleError, LifecycleStatus};
 pub use space::{SpaceId, SpaceIdError};

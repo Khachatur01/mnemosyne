@@ -17,8 +17,8 @@ use std::path::PathBuf;
 
 use mnemosyne_config::{Revision, SecretChange};
 use mnemosyne_core::{
-    ChannelName, EmailAddress, EntryTypeCatalog, EntryTypeName, FolderName, HttpUrl, Line,
-    PrincipalId, ProviderName, SpaceId, TokenId,
+    ChannelName, EmailAddress, EntryType, EntryTypeName, HttpUrl, Line, PrincipalId, ProviderName,
+    SpaceId, TokenId,
 };
 use mnemosyne_ingest::IngestSettings;
 use mnemosyne_llm::{
@@ -604,13 +604,11 @@ pub enum AdminAction {
         name: Line,
         email: EmailAddress,
     },
-    /// Adds or changes a custom entry type; built-in types are fixed.
-    PutEntryType {
-        name: EntryTypeName,
-        folder: FolderName,
-        description: Line,
-    },
-    /// Removes a custom entry type. Existing entries keep it; new ones cannot use it.
+    /// Adds an entry type, or changes the one with that name.
+    PutEntryType(EntryType),
+    /// Removes an entry type (not the last one). Existing entries keep it,
+    /// but new ones cannot use it and, without a type with due dates, they
+    /// are no longer tracked or reminded.
     RemoveEntryType {
         name: EntryTypeName,
     },
@@ -660,7 +658,6 @@ pub struct AdminCatalog {
 pub struct AdminOverview {
     pub revision: Revision,
     pub settings: ServiceSettings,
-    pub entry_types: EntryTypeCatalog,
     pub stored_secrets: Vec<String>,
     pub principals: Vec<Principal>,
     pub memberships: Vec<SpaceMembership>,
@@ -722,7 +719,6 @@ impl MnemosyneService {
         Ok(AdminOverview {
             revision: runtime.revision.clone(),
             settings: runtime.settings.clone(),
-            entry_types: runtime.catalog.clone(),
             stored_secrets,
             principals: self.policy().list_principals().await?,
             memberships: self.policy().list_memberships(None).await?,
@@ -1217,31 +1213,20 @@ impl MnemosyneService {
                 Ok(config_outcome(summary, revision))
             }
 
-            AdminAction::PutEntryType {
-                name,
-                folder,
-                description,
-            } => {
-                if EntryTypeCatalog::is_builtin(name.as_str()) {
-                    return Err(invalid(format!(
-                        "`{name}` is a built-in entry type and cannot be changed"
-                    )));
-                }
-                let summary = format!("Set entry type `{name}` (folder `{folder}`)");
+            AdminAction::PutEntryType(entry_type) => {
+                let summary = format!(
+                    "Set entry type `{}` (folder `{}`)",
+                    entry_type.name, entry_type.folder
+                );
                 let revision = self
                     .reconfigure(&actor_id, &summary, BTreeMap::new(), |settings| {
-                        let custom = mnemosyne_core::CustomEntryType {
-                            name,
-                            folder,
-                            description,
-                        };
                         match settings
                             .entry_types
                             .iter_mut()
-                            .find(|existing| existing.name == custom.name)
+                            .find(|existing| existing.name == entry_type.name)
                         {
-                            Some(existing) => *existing = custom,
-                            None => settings.entry_types.push(custom),
+                            Some(existing) => *existing = entry_type,
+                            None => settings.entry_types.push(entry_type),
                         }
                         Ok(())
                     })
@@ -1277,11 +1262,6 @@ impl MnemosyneService {
             }
 
             AdminAction::RemoveEntryType { name } => {
-                if EntryTypeCatalog::is_builtin(name.as_str()) {
-                    return Err(invalid(format!(
-                        "`{name}` is a built-in entry type and cannot be removed"
-                    )));
-                }
                 let summary = format!("Remove entry type `{name}`");
                 let revision = self
                     .reconfigure(&actor_id, &summary, BTreeMap::new(), |settings| {
@@ -1482,7 +1462,7 @@ fn action_target(action: &AdminAction) -> String {
         AdminAction::SetReminderSchedule(_) => ("set_reminder_schedule", String::new()),
         AdminAction::SetIngestSettings { .. } => ("set_ingest_settings", String::new()),
         AdminAction::SetCommitter { .. } => ("set_committer", String::new()),
-        AdminAction::PutEntryType { name, .. } => ("put_entry_type", name.to_string()),
+        AdminAction::PutEntryType(entry_type) => ("put_entry_type", entry_type.name.to_string()),
         AdminAction::RemoveEntryType { name } => ("remove_entry_type", name.to_string()),
         AdminAction::PutRole(spec) => ("put_role", spec.0.name.to_string()),
         AdminAction::RemoveRole { name } => ("remove_role", name.to_string()),
@@ -1533,6 +1513,7 @@ mod tests {
             json!({"action": "put_space", "space_id": "family", "owner_names": [""]}),
             json!({"action": "remove_space", "space_id": "family", "extra": 1}),
             json!({"action": "put_entry_type", "name": "howto", "folder": "../etc", "description": "x"}),
+            json!({"action": "put_entry_type", "name": "chore", "folder": "chores", "description": "x", "due_dates": "yes"}),
             json!({"action": "put_role", "name": "owner", "description": "x", "operations": ["read"]}),
             json!({"action": "put_role", "name": "helper", "description": "x", "operations": []}),
             json!({"action": "put_role", "name": "helper", "description": "x", "operations": ["administer"]}),
@@ -1545,6 +1526,15 @@ mod tests {
 
     #[test]
     fn valid_actions_parse_into_their_one_shape() {
+        let chore = parse(json!({"action": "put_entry_type", "name": "chore", "folder": "chores", "description": "Housework", "due_dates": true})).unwrap();
+        assert!(matches!(
+            chore,
+            AdminAction::PutEntryType(EntryType {
+                due_dates: true,
+                extractable: true,
+                ..
+            })
+        ));
         let token = parse(json!({"action": "issue_token", "principal_id": "anna", "all_spaces": true, "operations": ["read"]})).unwrap();
         assert!(matches!(
             token,

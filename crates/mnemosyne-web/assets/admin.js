@@ -699,47 +699,68 @@ function entryTypeForm(definition) {
     maxlength: 300,
     placeholder: "Step-by-step instructions for recurring tasks",
   });
+  const dueDates = checkbox("Due dates: entries can have a due date and an assignee, be completed, and get reminders", definition ? definition.due_dates : false);
+  const extractable = checkbox("Extractable: extraction from sources may propose this type", definition ? definition.extractable : true);
   // Folders the service reserves are never accepted.
   folder.addEventListener("input", () => {
     folder.setCustomValidity(["inbox", "archive"].includes(folder.value.trim()) ? "inbox and archive are reserved" : "");
   });
   return actionForm(
     { class: "stack" },
-    () => ({ action: "put_entry_type", name: name.value.trim(), folder: folder.value.trim(), description: description.value.trim() }),
+    () => ({
+      action: "put_entry_type",
+      name: name.value.trim(),
+      folder: folder.value.trim(),
+      description: description.value.trim(),
+      due_dates: dueDates.input.checked,
+      extractable: extractable.input.checked,
+    }),
     isNew ? "Add type" : "Save type",
     element("div", { class: "row" }, labelled("Name", name, isNew ? IDENTIFIER_HINT : "Names do not change."), labelled("Folder", folder, "Accepted entries go here; not inbox or archive.")),
     labelled("Description", description, "Shown to people, and to the model when it extracts entries."),
+    dueDates.label,
+    extractable.label,
   );
 }
 
 function typesTab(overview) {
+  const types = overview.settings.types;
   const parts = [
-    element("p", { class: "hint" }, "Built-in types are fixed: commitments get reminders, sensitive entries are never extracted. Add your own types for anything else."),
+    element(
+      "p",
+      { class: "hint" },
+      "Every type can be changed or removed. What the service does differently follows each type's options: types with due dates get reminders and appear under Commitments; only extractable types are proposed by extraction. Removing a type keeps existing entries, but new ones cannot use it.",
+    ),
   ];
-  for (const definition of overview.entry_types.types) {
+  for (const definition of types) {
     const messageArea = element("div");
+    const lastOne = types.length === 1 ? "The last type stays: entries need a type." : null;
+    const warning = definition.due_dates ? " Its entries will no longer be tracked or reminded." : "";
     parts.push(
       element(
         "article",
         { class: "card" },
-        element("h3", null, definition.name, " ", definition.builtin ? badge("built in", "accent") : null),
+        element("h3", null, definition.name),
         element("p", { class: "snippet" }, definition.description),
-        element("div", { class: "meta" }, element("span", { class: "path" }, `${definition.folder}/`), definition.extractable ? badge("extractable") : badge("not extracted")),
+        element(
+          "div",
+          { class: "meta" },
+          element("span", { class: "path" }, `${definition.folder}/`),
+          definition.due_dates ? badge("due dates", "accent") : null,
+          definition.extractable ? badge("extractable") : badge("not extracted"),
+        ),
         messageArea,
-        definition.builtin
-          ? null
-          : [
-              details("Edit", false, entryTypeForm(definition)),
-              element(
-                "div",
-                { class: "actions" },
-                actionButton("Remove type", { action: "remove_entry_type", name: definition.name }, {
-                  tone: "danger",
-                  messageArea,
-                  confirm: `Remove type “${definition.name}”? Existing entries keep it; new ones cannot use it.`,
-                }),
-              ),
-            ],
+        details("Edit", false, entryTypeForm(definition)),
+        element(
+          "div",
+          { class: "actions" },
+          actionButton("Remove type", { action: "remove_entry_type", name: definition.name }, {
+            tone: "danger",
+            messageArea,
+            blockedBecause: lastOne,
+            confirm: `Remove type “${definition.name}”? Existing entries keep it; new ones cannot use it.${warning}`,
+          }),
+        ),
       ),
     );
   }

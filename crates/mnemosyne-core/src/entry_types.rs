@@ -1,76 +1,91 @@
-//! The entry types a service offers: the built-in ones, whose behaviour the
-//! code relies on (commitments get reminders, sensitive entries are never
-//! extracted), and custom ones an admin adds with their own folder.
+//! The entry types a service offers. Every type is data an admin may change
+//! or remove; a new service starts with [`seed_types`]. What the code does
+//! differently for some entries hangs on a type's options, never on its name:
+//! entries of a type with `due_dates` can be assigned, completed and get
+//! reminders, and extraction proposes only `extractable` types.
 
 use serde::{Deserialize, Serialize};
 
 use crate::checked::{EntryTypeName, FolderName, Line};
 
-/// A custom entry type, as stored in the service configuration.
+/// One entry type, as stored in the service configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CustomEntryType {
+pub struct EntryType {
     pub name: EntryTypeName,
     /// Where accepted entries of this type go by default.
     pub folder: FolderName,
     /// What the type is for; shown to people and to the extraction model.
     pub description: Line,
-}
-
-/// One entry type with everything callers need to know about it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EntryTypeDefinition {
-    pub name: EntryTypeName,
-    pub folder: FolderName,
-    pub description: String,
-    /// Built-in types cannot be removed or redefined.
-    pub builtin: bool,
-    /// Whether extraction from sources may propose it.
+    /// Entries can have a due date and an assignee, be completed, and get
+    /// reminders.
+    #[serde(default)]
+    pub due_dates: bool,
+    /// Extraction from sources may propose it.
+    #[serde(default = "extractable_by_default")]
     pub extractable: bool,
 }
 
-const BUILTIN_TYPES: [(&str, &str, &str, bool); 9] = [
+fn extractable_by_default() -> bool {
+    true
+}
+
+/// (name, folder, description, due dates, extractable)
+const SEED_TYPES: [(&str, &str, &str, bool, bool); 9] = [
     (
         "commitment",
         "commitments",
-        "Someone will do something: who, what and by when. Commitments with a due date get reminders.",
+        "Someone will do something: who, what and by when.",
+        true,
         true,
     ),
-    ("decision", "decisions", "What was decided, and why.", true),
+    (
+        "decision",
+        "decisions",
+        "What was decided, and why.",
+        false,
+        true,
+    ),
     (
         "person",
         "people",
         "Lasting facts about a person, such as role, relationship or how the owner knows them.",
+        false,
         true,
     ),
     (
         "preference",
         "preferences",
         "What someone likes, dislikes, or wants done a certain way.",
+        false,
         true,
     ),
     (
         "project",
         "projects",
         "The goal, scope or status of an ongoing effort.",
+        false,
         true,
     ),
     (
         "event",
         "events",
         "Something that happened or is scheduled, with its date.",
+        false,
         true,
     ),
     (
         "reference",
         "references",
         "Something worth finding again, such as a document, link, account or place.",
+        false,
         true,
     ),
     (
         "concept",
         "concepts",
         "An idea or explanation worth keeping on its own.",
+        false,
         true,
     ),
     (
@@ -78,82 +93,70 @@ const BUILTIN_TYPES: [(&str, &str, &str, bool); 9] = [
         "sensitive",
         "Private material written by hand; never proposed by extraction.",
         false,
+        false,
     ),
 ];
+
+/// The types a new service starts with; all of them can be changed or removed.
+pub fn seed_types() -> Vec<EntryType> {
+    SEED_TYPES
+        .iter()
+        .map(
+            |(name, folder, description, due_dates, extractable)| EntryType {
+                name: EntryTypeName::new(name).expect("seed type name"),
+                folder: FolderName::new(folder).expect("seed folder"),
+                description: Line::new(description).expect("seed description"),
+                due_dates: *due_dates,
+                extractable: *extractable,
+            },
+        )
+        .collect()
+}
 
 /// Folders a type may not use: they hold the review inbox and the archive.
 pub const RESERVED_FOLDERS: [&str; 2] = ["inbox", "archive"];
 
-/// The built-in types followed by the custom ones.
+/// The types on offer, in the order the admin keeps them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryTypeCatalog {
-    types: Vec<EntryTypeDefinition>,
-}
-
-impl Default for EntryTypeCatalog {
-    fn default() -> Self {
-        Self::with_custom(&[])
-    }
+    types: Vec<EntryType>,
 }
 
 impl EntryTypeCatalog {
-    /// The built-ins plus `custom`. Custom types that clash with a built-in
-    /// name are skipped; configuration validation refuses them earlier.
-    pub fn with_custom(custom: &[CustomEntryType]) -> Self {
-        let mut types: Vec<EntryTypeDefinition> = BUILTIN_TYPES
-            .iter()
-            .map(
-                |(name, folder, description, extractable)| EntryTypeDefinition {
-                    name: EntryTypeName::new(name).expect("built-in type name"),
-                    folder: FolderName::new(folder).expect("built-in folder"),
-                    description: (*description).to_owned(),
-                    builtin: true,
-                    extractable: *extractable,
-                },
-            )
-            .collect();
-        for custom_type in custom {
-            if Self::is_builtin(custom_type.name.as_str()) {
-                continue;
-            }
-            types.push(EntryTypeDefinition {
-                name: custom_type.name.clone(),
-                folder: custom_type.folder.clone(),
-                description: custom_type.description.to_string(),
-                builtin: false,
-                extractable: true,
-            });
-        }
+    pub fn new(types: Vec<EntryType>) -> Self {
         Self { types }
     }
 
-    pub fn is_builtin(name: &str) -> bool {
-        BUILTIN_TYPES.iter().any(|(builtin, ..)| *builtin == name)
-    }
-
-    pub fn types(&self) -> &[EntryTypeDefinition] {
+    pub fn types(&self) -> &[EntryType] {
         &self.types
     }
 
-    pub fn get(&self, name: &str) -> Option<&EntryTypeDefinition> {
+    pub fn get(&self, name: &str) -> Option<&EntryType> {
         self.types
             .iter()
-            .find(|definition| definition.name.as_str() == name)
+            .find(|entry_type| entry_type.name.as_str() == name)
     }
 
     /// The default folder for an entry of `name`; types no longer offered
-    /// (entries written before a custom type was removed) go to `notes`.
+    /// (entries written before their type was removed) go to `notes`.
     pub fn folder_for(&self, name: &str) -> &str {
         self.get(name)
-            .map(|definition| definition.folder.as_str())
+            .map(|entry_type| entry_type.folder.as_str())
             .unwrap_or("notes")
     }
 
+    /// Whether entries of `name` are tracked by due date. Entries whose type
+    /// was removed, or lost the option, are no longer tracked.
+    pub fn has_due_dates(&self, name: &str) -> bool {
+        self.get(name)
+            .is_some_and(|entry_type| entry_type.due_dates)
+    }
+
     /// Types extraction may propose, in catalog order.
-    pub fn extractable(&self) -> impl Iterator<Item = &EntryTypeDefinition> {
+    pub fn extractable(&self) -> impl Iterator<Item = &EntryType> {
         self.types
             .iter()
-            .filter(|definition| definition.extractable)
+            .filter(|entry_type| entry_type.extractable)
     }
 }
 
@@ -161,33 +164,38 @@ impl EntryTypeCatalog {
 mod tests {
     use super::*;
 
-    fn custom(name: &str, folder: &str) -> CustomEntryType {
-        CustomEntryType {
-            name: EntryTypeName::new(name).unwrap(),
-            folder: FolderName::new(folder).unwrap(),
-            description: Line::new("Step-by-step instructions").unwrap(),
-        }
+    #[test]
+    fn behaviour_follows_the_options_not_the_names() {
+        let mut types = seed_types();
+        types.retain(|entry_type| entry_type.name.as_str() != "commitment");
+        types.push(EntryType {
+            name: EntryTypeName::new("chore").unwrap(),
+            folder: FolderName::new("chores").unwrap(),
+            description: Line::new("Housework with a date").unwrap(),
+            due_dates: true,
+            extractable: true,
+        });
+        let catalog = EntryTypeCatalog::new(types);
+        assert!(catalog.has_due_dates("chore"));
+        assert!(!catalog.has_due_dates("commitment"), "removed");
+        assert!(!catalog.has_due_dates("decision"));
+        assert_eq!(catalog.folder_for("chore"), "chores");
+        assert_eq!(catalog.folder_for("commitment"), "notes");
+        let extractable: Vec<&str> = catalog
+            .extractable()
+            .map(|entry_type| entry_type.name.as_str())
+            .collect();
+        assert!(extractable.contains(&"chore"));
+        assert!(!extractable.contains(&"sensitive"));
     }
 
     #[test]
-    fn builtins_come_first_and_custom_types_add_folders() {
-        let catalog =
-            EntryTypeCatalog::with_custom(&[custom("howto", "howtos"), custom("commitment", "x")]);
-        assert_eq!(
-            catalog.types().len(),
-            10,
-            "a clash with a built-in is skipped"
-        );
-        assert_eq!(catalog.folder_for("commitment"), "commitments");
-        assert_eq!(catalog.folder_for("howto"), "howtos");
-        assert_eq!(catalog.folder_for("removed-type"), "notes");
-        assert!(!catalog.get("howto").unwrap().builtin);
-        assert!(EntryTypeCatalog::is_builtin("person"));
-        let extractable: Vec<&str> = catalog
-            .extractable()
-            .map(|definition| definition.name.as_str())
-            .collect();
-        assert!(extractable.contains(&"howto"));
-        assert!(!extractable.contains(&"sensitive"));
+    fn options_default_to_a_plain_extractable_type() {
+        let entry_type: EntryType = serde_json::from_value(serde_json::json!({
+            "name": "howto", "folder": "howtos", "description": "Steps"
+        }))
+        .unwrap();
+        assert!(!entry_type.due_dates);
+        assert!(entry_type.extractable);
     }
 }

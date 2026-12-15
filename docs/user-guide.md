@@ -44,7 +44,7 @@ reviewed_by: alice
 Decided on 2026-11-30 to go skiing. Ask [[people/sam]] about the cabin.
 ```
 
-Every entry has a **type**: one of the built-in `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, `sensitive`, or a type an admin added. The type chooses the folder an entry goes to (`commitments/`, `decisions/`, `people/`, …). `[[wikilinks]]` link entries to each other.
+Every entry has a **type** from the list the admin keeps. A new server starts with `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept` and `sensitive`; the admin may change or remove any of them and add others (see [Entry types](#entry-types)). A type with **due dates** makes its entries commitments: they can have a due date and an assignee, be completed, and get reminders. The type chooses the folder an entry goes to (`commitments/`, `decisions/`, `people/`, …). `[[wikilinks]]` link entries to each other.
 
 **Review first.** Nothing becomes trusted knowledge on its own. New entries, whether typed by you, proposed by an AI agent or extracted from an imported chat, land in the space's **inbox**. A person with the right role then accepts, edits, merges or rejects them.
 
@@ -168,13 +168,13 @@ Write an entry from **Remember** in the web UI, with `mnemosyne-cli remember`, t
 | Type | One of the types the server offers (Admin → Entry types) |
 | Title | Short name; also used to build the file name |
 | Text (body) | Markdown. Link other entries with `[[path/to/entry]]` (`.md` optional) or `[[path\|label]]` |
-| Due | For commitments: `YYYY-MM-DD`. Drives reminders |
+| Due | For types with due dates: `YYYY-MM-DD`. Drives reminders |
 | Stale after | A date after which the entry should be checked again; it then ranks lower in search |
 | Attribution | `stated-by-owner`, `stated-by-other` or `ai-inferred`. Defaults to `stated-by-owner` for users and `ai-inferred` for agents |
 | Sources | Where it came from: URLs, "meeting 2026-12-01", a message id |
 | Path | Where the accepted entry should live, such as `people/sam.md`. Default: the type's folder and the title, for example `commitments/renew-passport.md` |
 
-A commitment can also get an **assignee** (web UI field, `--assignee anna`, or `"extra": {"assignee": "anna"}` over REST and MCP): only that person is reminded. Other header fields of your own can be added with `--extra KEY=VALUE` or `extra`.
+An entry of a type with due dates can also get an **assignee** (web UI field, `--assignee anna`, or `"extra": {"assignee": "anna"}` over REST and MCP): only that person is reminded. Other header fields of your own can be added with `--extra KEY=VALUE` or `extra`.
 
 **Duplicates.** The service checks a new entry against the space. An exact duplicate (same type, title and text) or, with an embedder configured, a near duplicate is not saved: the answer is `duplicate`, naming the entry that already says it. If an existing entry is related, the proposal is marked as **refining** it (consider merging) or **contradicting** it.
 
@@ -266,7 +266,7 @@ mnemosyne-cli read private index.md
 
 ### Commitments
 
-A commitment is an entry of type `commitment`. Its header fields:
+A commitment is an entry whose type has due dates (`commitment` on a new server). Its header fields:
 
 | Field | Meaning |
 |---|---|
@@ -450,10 +450,21 @@ mnemosyne-cli admin apply '{"action": "remove_role", "name": "reviewer"}'
 
 ### Entry types
 
-The built-in types (`commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, `sensitive`) are fixed, because the service relies on them: commitments get reminders, sensitive entries are never extracted. Add your own in **Admin → Entry types** with a name, the folder accepted entries go to, and a description. The description is shown to people and given to the model when it extracts entries, so it decides what the model files under the type. Removing a type keeps existing entries; new entries cannot use it.
+Entry types are data. A new server starts with nine (below); change, remove or add types in **Admin → Entry types**. A type has:
+
+- **Name** (fixed once created) and **folder** (where accepted entries go; not `inbox` or `archive`).
+- **Description:** shown to people, and given to the model when it extracts entries, so it decides what the model files under the type.
+- **Due dates:** its entries can have a due date and an assignee, be completed, and get reminders; they are the ones listed under **Commitments**. Without it, `due` and `assignee` are refused.
+- **Extractable** (default on): extraction from sources may propose it, and gives a due date only to types with due dates.
+
+The starting types: `commitment` (due dates), `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, and `sensitive` (not extractable).
+
+Removing a type keeps existing entries as they are, but new entries cannot use it, and if it had due dates its entries are no longer listed or reminded. The last type cannot be removed. With no extractable type, ingest is unavailable.
 
 ```bash
+mnemosyne-cli admin apply '{"action": "put_entry_type", "name": "chore", "folder": "chores", "description": "Housework with a date", "due_dates": true}'
 mnemosyne-cli admin apply '{"action": "put_entry_type", "name": "howto", "folder": "howtos", "description": "Step-by-step instructions for recurring tasks"}'
+mnemosyne-cli admin apply '{"action": "remove_entry_type", "name": "concept"}'
 ```
 
 ### Models
@@ -712,8 +723,8 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 | `set_reminder_schedule` | at least one of `tick_seconds`, `max_attempts`, `max_delivery_age_hours` (each 1 or more) |
 | `set_ingest_settings` | `settings`: `{max_part_chars, max_parts, max_source_bytes, duplicate_similarity, related_similarity, max_neighbors, min_confidence}` |
 | `set_committer` | `name`, `email` |
-| `put_entry_type` | `name`, `folder`, `description` (custom types only) |
-| `remove_entry_type` | `name` (custom types only) |
+| `put_entry_type` | `name`, `folder`, `description`, `due_dates?` (default false), `extractable?` (default true) |
+| `remove_entry_type` | `name` (not the last type) |
 | `put_role` | `name`, `description`, `operations` (space operations, at least one; not `owner`) |
 | `remove_role` | `name` (when nobody holds it) |
 

@@ -560,9 +560,14 @@ function splitList(text) {
     .filter(Boolean);
 }
 
-/** The entry types this server offers (built-in first), from the session. */
+/** The entry types this server offers, in the admin's order, from the session. */
 function entryTypes() {
   return (state.session && state.session.entry_types) || [];
+}
+
+/** Whether entries of type `name` have due dates, assignees and reminders. */
+function hasDueDates(name) {
+  return entryTypes().some((definition) => definition.name === name && definition.due_dates);
 }
 
 /** A picker of offered entry types; `anyText` adds an "any" choice. */
@@ -937,7 +942,7 @@ async function entryView(route) {
     addField(key.replaceAll("_", " "), formatExtraValue(value));
   }
 
-  const isCommitment = entry.entry_type === "commitment";
+  const isCommitment = hasDueDates(entry.entry_type);
   const completed = isCommitment ? entry.extra.completed : null;
   const linkList = (title, paths) =>
     element(
@@ -1322,7 +1327,7 @@ function proposalResult(spaceId, response) {
 function rememberView() {
   const spaces = spacesAllowing("write_inbox");
   const spaceSelect = select(spaceOptions(spaces, false), spaces[0]);
-  const typeSelect = entryTypeSelect("commitment");
+  const typeSelect = entryTypeSelect((entryTypes().find((definition) => definition.due_dates) || entryTypes()[0] || {}).name);
   const typeHint = element("span", { class: "hint" });
   const titleInput = element("input", { type: "text", required: true, maxlength: 300 });
   const bodyInput = element("textarea", { required: true });
@@ -1357,11 +1362,11 @@ function rememberView() {
       ),
     );
   };
-  // Commitment fields exist only for commitments.
+  // Due date and assignee exist only for types with due dates.
   const syncType = () => {
     const definition = entryTypes().find((candidate) => candidate.name === typeSelect.value);
     typeHint.textContent = definition ? definition.description : "";
-    commitmentFields.hidden = typeSelect.value !== "commitment";
+    commitmentFields.hidden = !hasDueDates(typeSelect.value);
   };
   spaceSelect.addEventListener("change", syncMembers);
   typeSelect.addEventListener("change", syncType);
@@ -1378,7 +1383,7 @@ function rememberView() {
         event.preventDefault();
         busy(submit, result, async () => {
           const spaceId = spaceSelect.value;
-          const isCommitment = typeSelect.value === "commitment";
+          const isCommitment = hasDueDates(typeSelect.value);
           const response = await api("POST", `${spacePath(spaceId)}/inbox`, {
             entry_type: typeSelect.value,
             title: titleInput.value.trim(),

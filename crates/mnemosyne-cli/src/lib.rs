@@ -109,7 +109,7 @@ pub struct CliWriteInboxRequest {
     pub stale_after: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<NaiveDate>,
-    /// Commitments only: the one person reminded.
+    /// Only for entry types with due dates: the one person reminded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

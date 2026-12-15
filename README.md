@@ -57,7 +57,7 @@ The state directory holds:
 | People | Users and agents (AI clients); which users are admins. Only users can be admins; the last admin cannot be removed |
 | Roles | What each role may do inside a space. `owner` is built in; `editor`, `reader` and `agent-only` are defaults you may change, and you add your own |
 | Memberships | Each person's role per space |
-| Entry types | Custom types (name, folder, description) besides the built-in ones; the description guides extraction |
+| Entry types | The types entries may have, all editable and removable (nine to start with). Each has a folder, a description that guides extraction, and options: `due_dates` (assignee, completion, reminders) and `extractable` |
 | Tokens | Which operations a token allows, in which spaces (or all spaces the holder belongs to, including future ones). The secret is shown once; the server keeps only its hash |
 | Models | Providers, each reached through an adapter (this build: `openai-compatible` for hosted or local servers such as Ollama, `anthropic`, and the offline `hashing` embedder), and which provider and model serves each task: `extract`, `embed`, `summarize`, `sensitive`, `conflict_check`. The service uses only generic options (answer length, reasoning effort, vector size); each adapter maps them and declares what it takes, so a provider is one module to add or replace. Changing the embedder re-indexes every space |
 | Reminders | Delivery channels (`log` to the server journal, `webhook` with an optional bearer token) and the scheduler: tick interval, delivery attempts, give-up age |

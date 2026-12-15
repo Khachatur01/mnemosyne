@@ -9,7 +9,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Component, Path, PathBuf};
 
 use mnemosyne_core::{
-    CheckedValueError, CustomEntryType, EmailAddress, EntryTypeCatalog, Line, RESERVED_FOLDERS,
+    CheckedValueError, EmailAddress, EntryType, Line, RESERVED_FOLDERS, seed_types,
 };
 use mnemosyne_ingest::IngestSettings;
 use mnemosyne_llm::{LlmConfig, LlmTask, check_provider, check_route};
@@ -176,7 +176,7 @@ impl ReminderSettings {
 /// The stored configuration document. Secrets are not in it: providers and
 /// channels pick theirs up from the secret store by name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "StoredSettings")]
 pub struct ServiceSettings {
     #[serde(default = "default_committer_name")]
     pub committer_name: Line,
@@ -184,9 +184,9 @@ pub struct ServiceSettings {
     pub committer_email: EmailAddress,
     #[serde(default)]
     pub spaces: Vec<SpaceConfig>,
-    /// Entry types besides the built-in ones.
-    #[serde(default)]
-    pub entry_types: Vec<CustomEntryType>,
+    /// Every entry type on offer, in order.
+    #[serde(rename = "types")]
+    pub entry_types: Vec<EntryType>,
     #[serde(default)]
     pub llm: LlmConfig,
     #[serde(default)]
@@ -195,13 +195,59 @@ pub struct ServiceSettings {
     pub reminders: ReminderSettings,
 }
 
+/// The stored document as read. Revisions before entry types became data
+/// have no `types`, only the custom ones under `entry_types`; they get the
+/// seed types followed by those.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredSettings {
+    #[serde(default = "default_committer_name")]
+    committer_name: Line,
+    #[serde(default = "default_committer_email")]
+    committer_email: EmailAddress,
+    #[serde(default)]
+    spaces: Vec<SpaceConfig>,
+    types: Option<Vec<EntryType>>,
+    #[serde(default, rename = "entry_types")]
+    earlier_custom_types: Vec<EntryType>,
+    #[serde(default)]
+    llm: LlmConfig,
+    #[serde(default)]
+    ingest: IngestSettings,
+    #[serde(default)]
+    reminders: ReminderSettings,
+}
+
+impl From<StoredSettings> for ServiceSettings {
+    fn from(stored: StoredSettings) -> Self {
+        let entry_types = stored.types.unwrap_or_else(|| {
+            let mut types = seed_types();
+            for custom_type in stored.earlier_custom_types {
+                if !types.iter().any(|seed| seed.name == custom_type.name) {
+                    types.push(custom_type);
+                }
+            }
+            types
+        });
+        Self {
+            committer_name: stored.committer_name,
+            committer_email: stored.committer_email,
+            spaces: stored.spaces,
+            entry_types,
+            llm: stored.llm,
+            ingest: stored.ingest,
+            reminders: stored.reminders,
+        }
+    }
+}
+
 impl Default for ServiceSettings {
     fn default() -> Self {
         Self {
             committer_name: default_committer_name(),
             committer_email: default_committer_email(),
             spaces: Vec::new(),
-            entry_types: Vec::new(),
+            entry_types: seed_types(),
             llm: LlmConfig::default(),
             ingest: IngestSettings::default(),
             reminders: ReminderSettings::default(),
@@ -223,7 +269,7 @@ impl ServiceSettings {
             committer_email: EmailAddress::new(&config.committer_email)
                 .map_err(|error| checked("committer_email", error))?,
             spaces: config.spaces.clone(),
-            entry_types: Vec::new(),
+            entry_types: seed_types(),
             llm: config.llm.clone(),
             ingest: config.ingest.clone(),
             reminders: ReminderSettings {
@@ -267,21 +313,18 @@ impl ServiceSettings {
     /// providers, and space repositories clear of each other and of state.
     pub fn validate(&self, paths: &StatePaths) -> Result<(), ServerError> {
         let invalid = |message: String| Err(ServerError::BadRequest(message));
+        if self.entry_types.is_empty() {
+            return invalid("keep at least one entry type".to_owned());
+        }
         let mut type_names = BTreeSet::new();
-        for custom_type in &self.entry_types {
-            if EntryTypeCatalog::is_builtin(custom_type.name.as_str()) {
-                return invalid(format!("`{}` is a built-in entry type", custom_type.name));
+        for entry_type in &self.entry_types {
+            if !type_names.insert(entry_type.name.as_str()) {
+                return invalid(format!("entry type `{}` is defined twice", entry_type.name));
             }
-            if !type_names.insert(custom_type.name.as_str()) {
-                return invalid(format!(
-                    "entry type `{}` is defined twice",
-                    custom_type.name
-                ));
-            }
-            if RESERVED_FOLDERS.contains(&custom_type.folder.as_str()) {
+            if RESERVED_FOLDERS.contains(&entry_type.folder.as_str()) {
                 return invalid(format!(
                     "entry type `{}` cannot use the `{}` folder",
-                    custom_type.name, custom_type.folder
+                    entry_type.name, entry_type.folder
                 ));
             }
         }
@@ -352,5 +395,46 @@ impl ServiceSettings {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn type_names(settings: &ServiceSettings) -> Vec<&str> {
+        settings
+            .entry_types
+            .iter()
+            .map(|entry_type| entry_type.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn earlier_revisions_get_the_seed_types_and_keep_their_own() {
+        let earlier: ServiceSettings = serde_json::from_value(json!({
+            "entry_types": [{ "name": "howto", "folder": "howtos", "description": "Steps" }]
+        }))
+        .unwrap();
+        let names = type_names(&earlier);
+        assert_eq!(names.len(), 10);
+        assert_eq!(names[0], "commitment");
+        assert_eq!(names[9], "howto");
+        assert!(earlier.entry_types[0].due_dates);
+
+        // Stored again, the document has the whole list and reads back as is.
+        let stored = serde_json::to_value(&earlier).unwrap();
+        assert!(stored.get("entry_types").is_none());
+        let again: ServiceSettings = serde_json::from_value(stored).unwrap();
+        assert_eq!(type_names(&again), names);
+
+        let trimmed: ServiceSettings = serde_json::from_value(json!({
+            "types": [{ "name": "note", "folder": "notes", "description": "Anything" }]
+        }))
+        .unwrap();
+        assert_eq!(type_names(&trimmed), ["note"]);
+        assert!(serde_json::from_value::<ServiceSettings>(json!({ "surprise": 1 })).is_err());
     }
 }

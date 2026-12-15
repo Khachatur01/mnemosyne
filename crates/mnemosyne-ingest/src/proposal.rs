@@ -193,6 +193,8 @@ pub struct ExtractionProvenance<'a> {
     pub min_confidence: f64,
     /// Entry types the item may have.
     pub entry_types: &'a [&'a str],
+    /// Of those, the ones that take a due date; other items lose theirs.
+    pub dated_types: &'a [&'a str],
 }
 
 /// Validates one extracted item against its source. Returns the reason when
@@ -261,7 +263,11 @@ pub fn proposal_from_extracted(
     proposal.sources = provenance.sources.to_vec();
     proposal.quotes = verified_quotes;
     proposal.speaker = speaker;
-    proposal.due = due;
+    proposal.due = due.filter(|_| {
+        provenance
+            .dated_types
+            .contains(&proposal.entry_type.as_str())
+    });
     proposal.stale_after = stale_after;
     proposal.confidence = confidence;
     proposal.extracted_by = Some(provenance.extracted_by.to_owned());
@@ -323,6 +329,7 @@ mod tests {
             extracted_by: "scripted/test",
             min_confidence: 0.5,
             entry_types: &["commitment", "decision", "person"],
+            dated_types: &["commitment"],
         }
     }
 

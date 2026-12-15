@@ -33,7 +33,7 @@ For each item:
 - quotes: one to three passages copied character for character from the source that support the item. Copy, never paraphrase: an item whose quotes do not appear verbatim in the source is discarded.
 - speaker: who said or wrote the quoted passage, as named in the source, or null when the source does not say.
 - attribution: "stated-by-owner" when the owner said or wrote it, "stated-by-other" when someone else did, "ai-inferred" when you concluded it rather than anyone stating it.
-- due and stale_after: a date as YYYY-MM-DD, or null. Use stale_after for facts likely to change (a current role, a plan) as the date to re-check them. Resolve relative dates such as "next Friday" against the capture date; when you cannot, use null.
+- due and stale_after: a date as YYYY-MM-DD, or null. Give due only for types that take a due date: the date by which something must be done. Use stale_after for facts likely to change (a current role, a plan) as the date to re-check them. Resolve relative dates such as "next Friday" against the capture date; when you cannot, use null.
 - confidence: from 0 to 1, how sure you are that the item is correct and worth keeping.
 
 Return one item per distinct fact; do not split one fact across items or join unrelated facts. Answer with JSON only: {"items": [...]}. When nothing is worth keeping, answer {"items": []}."#;
@@ -55,6 +55,8 @@ For every relation except unrelated, name the existing entry by its id exactly a
 pub struct ExtractableType<'a> {
     pub name: &'a str,
     pub description: &'a str,
+    /// Whether items of this type take a due date.
+    pub due_dates: bool,
 }
 
 /// What the extraction prompt needs to know about one part of a source.
@@ -100,7 +102,14 @@ pub fn extraction_request(context: &ExtractionContext<'_>) -> ChatRequest {
     let type_list = context
         .entry_types
         .iter()
-        .map(|entry_type| format!("- {}: {}", entry_type.name, entry_type.description))
+        .map(|entry_type| {
+            let dated = if entry_type.due_dates {
+                " (takes a due date)"
+            } else {
+                ""
+            };
+            format!("- {}: {}{dated}", entry_type.name, entry_type.description)
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let nonce = fresh_nonce();
@@ -326,10 +335,12 @@ mod tests {
             ExtractableType {
                 name: "commitment",
                 description: "Someone will do something.",
+                due_dates: true,
             },
             ExtractableType {
                 name: "howto",
                 description: "Step-by-step instructions.",
+                due_dates: false,
             },
         ];
         let request = extraction_request(&ExtractionContext {
