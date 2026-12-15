@@ -5,52 +5,64 @@ use std::sync::Arc;
 use chrono::{NaiveDate, Utc};
 use memory_core::{ClaimAttribution, EntryKind, LifecycleStatus, SpaceId};
 use memory_index::{IndexStorage, SearchQuery, TextEmbedder, TursoIndex};
+use memory_ingest::inbox::{
+    ARCHIVE_FOLDER, INBOX_FOLDER, RESERVED_KEYS, default_folder_for_type, keys,
+    validate_promoted_path,
+};
+use memory_ingest::{
+    IndexEmbedder, IngestOptions, IngestPipeline, Proposal, SourceInput, SpaceTarget,
+};
+use memory_llm::ModelRouter;
 use memory_okf::{Document, Frontmatter, OkfError};
-use memory_policy::{Operation, PolicyStorage, PrincipalKind, TursoPolicyStore};
-use memory_store::{BatchOperation, EntryPath, SpaceRepository, StoreError};
+use memory_policy::{
+    AuthenticatedToken, Operation, PolicyStorage, PrincipalKind, TursoPolicyStore,
+};
+use memory_store::{BatchOperation, EntryPath, RawArchive, SpaceRepository, StoreError};
+use serde_yaml_ng::Value as YamlValue;
 
 use crate::api_types::{
-    CommitmentView, EntryView, InboxItemView, ListCommitmentsResponse, ListInboxResponse,
-    ReviewDecision, ReviewInboxRequest, ReviewInboxResponse, SearchHitView, SearchRequest,
-    SearchResponse, WriteInboxRequest, WriteInboxResponse,
+    CommitmentView, EntryView, InboxItemView, IngestRequest, IngestResponse,
+    ListCommitmentsResponse, ListInboxResponse, ProposalOutcome, ReviewDecision,
+    ReviewInboxRequest, ReviewInboxResponse, SearchHitView, SearchRequest, SearchResponse,
+    WriteInboxRequest, WriteInboxResponse,
 };
 use crate::config::ServerConfig;
 use crate::error::ServerError;
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 const MAX_SEARCH_LIMIT: usize = 200;
-const TARGET_PATH_EXTRA_KEY: &str = "x-target-path";
-const ATTRIBUTION_EXTRA_KEY: &str = "attribution";
-const DUE_EXTRA_KEY: &str = "due";
-const REVIEWED_BY_EXTRA_KEY: &str = "reviewed_by";
+
+/// Per-space settings that shape ingestion.
+#[derive(Debug, Clone, Default)]
+pub struct SpaceProfile {
+    pub sensitive: bool,
+    pub owner_names: Vec<String>,
+}
 
 /// Core access-controlled operations shared by REST endpoints and MCP tools.
 pub struct MemoryService {
     spaces: BTreeMap<SpaceId, Arc<SpaceRepository>>,
+    profiles: BTreeMap<SpaceId, SpaceProfile>,
     configured_space_ids: Vec<SpaceId>,
     index: Arc<dyn IndexStorage>,
     policy: Arc<dyn PolicyStorage>,
     embedder: Option<Arc<dyn TextEmbedder>>,
+    pipeline: IngestPipeline,
 }
 
 impl MemoryService {
-    pub fn new(
-        spaces: BTreeMap<SpaceId, Arc<SpaceRepository>>,
-        index: Arc<dyn IndexStorage>,
-        policy: Arc<dyn PolicyStorage>,
-        embedder: Option<Arc<dyn TextEmbedder>>,
-    ) -> Self {
-        let configured_space_ids = spaces.keys().cloned().collect();
-        Self {
-            spaces,
-            configured_space_ids,
-            index,
-            policy,
-            embedder,
-        }
+    pub async fn from_config(config: &ServerConfig) -> Result<Self, ServerError> {
+        let router = ModelRouter::from_config(&config.llm)
+            .map_err(|error| ServerError::Config(error.to_string()))?;
+        Self::from_config_with_models(config, router).await
     }
 
-    pub async fn from_config(config: &ServerConfig) -> Result<Self, ServerError> {
+    /// Like [`Self::from_config`], with the models supplied by the caller
+    /// instead of built from `[llm]` (tests, embedded use).
+    pub async fn from_config_with_models(
+        config: &ServerConfig,
+        router: ModelRouter,
+    ) -> Result<Self, ServerError> {
         config.validate()?;
 
         let policy_store = TursoPolicyStore::open(&config.policy_db_path).await?;
@@ -75,11 +87,16 @@ impl MemoryService {
             policy_store.sync_bootstrap_token(&resolved).await?;
         }
 
-        let index_store = TursoIndex::open(&config.index_db_path).await?;
+        let index_store: Arc<dyn IndexStorage> =
+            Arc::new(TursoIndex::open(&config.index_db_path).await?);
         index_store.migrate().await?;
+        let embedder: Option<Arc<dyn TextEmbedder>> = router
+            .embedder()
+            .map(|model| Arc::new(IndexEmbedder::new(model)) as Arc<dyn TextEmbedder>);
 
         let committer = config.committer();
         let mut spaces = BTreeMap::new();
+        let mut profiles = BTreeMap::new();
         for space_cfg in &config.spaces {
             let repository = Arc::new(SpaceRepository::init_or_open(
                 &space_cfg.path,
@@ -92,18 +109,39 @@ impl MemoryService {
             };
             if needs_rebuild {
                 index_store
-                    .rebuild_space(&space_cfg.id, &repository, None)
+                    .rebuild_space(&space_cfg.id, &repository, embedder.as_deref())
                     .await?;
             }
             spaces.insert(space_cfg.id.clone(), repository);
+            profiles.insert(
+                space_cfg.id.clone(),
+                SpaceProfile {
+                    sensitive: space_cfg.sensitive,
+                    owner_names: space_cfg.owner_names.clone(),
+                },
+            );
         }
 
-        Ok(Self::new(
+        let raw_archive = match &config.raw_archive_path {
+            Some(path) => Some(Arc::new(RawArchive::open(path)?)),
+            None => None,
+        };
+        let pipeline = IngestPipeline::new(
+            raw_archive,
+            router,
+            index_store.clone(),
+            config.ingest.clone(),
+        );
+        let configured_space_ids = spaces.keys().cloned().collect();
+        Ok(Self {
             spaces,
-            Arc::new(index_store),
-            Arc::new(policy_store),
-            None,
-        ))
+            profiles,
+            configured_space_ids,
+            index: index_store,
+            policy: Arc::new(policy_store),
+            embedder,
+            pipeline,
+        })
     }
 
     pub fn policy(&self) -> &Arc<dyn PolicyStorage> {
@@ -155,8 +193,9 @@ impl MemoryService {
             .unwrap_or(DEFAULT_SEARCH_LIMIT)
             .clamp(1, MAX_SEARCH_LIMIT);
 
+        // An unavailable embedder degrades search to lexical-only.
         let query_embedding = match (&self.embedder, request.query.trim().is_empty()) {
-            (Some(provider), false) => Some(provider.embed(&request.query)?),
+            (Some(provider), false) => provider.embed(&request.query).await.ok(),
             _ => None,
         };
 
@@ -196,22 +235,7 @@ impl MemoryService {
         raw_entry_path: &str,
     ) -> Result<EntryView, ServerError> {
         let space_id = SpaceId::new(raw_space_id)?;
-        let authenticated = self
-            .policy
-            .authenticate(
-                raw_token,
-                Operation::Read,
-                Some(&space_id),
-                Some(raw_entry_path),
-            )
-            .await?;
-        self.policy
-            .authorize_space(
-                &authenticated,
-                &space_id,
-                Operation::Read,
-                Some(raw_entry_path),
-            )
+        self.authorize(raw_token, &space_id, Operation::Read, raw_entry_path)
             .await?;
 
         let entry_path = EntryPath::new(raw_entry_path)?;
@@ -232,6 +256,9 @@ impl MemoryService {
         ))
     }
 
+    /// Proposes one entry (REST inbox write, MCP `remember`). Exact and
+    /// near-duplicates are reported instead of written; contradictions with
+    /// existing entries are marked on the proposal.
     pub async fn write_inbox(
         &self,
         raw_token: Option<&str>,
@@ -239,40 +266,12 @@ impl MemoryService {
         request: WriteInboxRequest,
     ) -> Result<WriteInboxResponse, ServerError> {
         let space_id = SpaceId::new(raw_space_id)?;
+        let audit_target = request.target_path.clone().unwrap_or_default();
         let authenticated = self
-            .policy
-            .authenticate(
-                raw_token,
-                Operation::WriteInbox,
-                Some(&space_id),
-                request.target_path.as_deref(),
-            )
+            .authorize(raw_token, &space_id, Operation::WriteInbox, &audit_target)
             .await?;
-        self.policy
-            .authorize_space(
-                &authenticated,
-                &space_id,
-                Operation::WriteInbox,
-                request.target_path.as_deref(),
-            )
-            .await?;
-
-        let entry_type = request.entry_type.trim();
-        if entry_type.is_empty() {
-            return Err(ServerError::BadRequest(
-                "`entry_type` cannot be empty".to_owned(),
-            ));
-        }
-        let title = request.title.trim();
-        if title.is_empty() {
-            return Err(ServerError::BadRequest(
-                "`title` cannot be empty".to_owned(),
-            ));
-        }
-
         let repository = self.require_space(&space_id)?;
-        let target_path = resolve_target_path(entry_type, title, request.target_path.as_deref())?;
-        let inbox_path = allocate_inbox_path(repository, &target_path)?;
+        let principal_id = authenticated.principal.principal_id.clone();
 
         let attribution = request
             .attribution
@@ -280,80 +279,110 @@ impl MemoryService {
                 PrincipalKind::Agent => ClaimAttribution::AiInferred,
                 PrincipalKind::User => ClaimAttribution::StatedByOwner,
             });
-        let sources: Vec<String> = request
-            .sources
-            .into_iter()
-            .map(|source| source.trim().to_owned())
-            .filter(|source| !source.is_empty())
-            .collect();
-        let sources = if sources.is_empty() {
-            vec![format!("api:{}", authenticated.principal.principal_id)]
-        } else {
-            sources
-        };
-
-        let mut extra = BTreeMap::new();
+        let mut proposal =
+            Proposal::new(request.entry_type, request.title, request.body, attribution);
+        proposal.sources = request.sources;
+        proposal.normalize_and_check()?;
+        if proposal.sources.is_empty() {
+            proposal.sources = vec![format!("api:{principal_id}")];
+        }
+        proposal.stale_after = request.stale_after;
+        proposal.due = request.due;
+        proposal.target_path = request.target_path;
         for (key, json_value) in request.extra {
-            if matches!(
-                key.as_str(),
-                "type" | "title" | "status" | "stale_after" | "sources" | "author"
-            ) {
+            if RESERVED_KEYS.contains(&key.as_str()) {
                 continue;
             }
             let yaml_value = serde_yaml_ng::to_value(&json_value).map_err(|error| {
                 ServerError::BadRequest(format!("invalid frontmatter field `{key}`: {error}"))
             })?;
-            extra.insert(key, yaml_value);
+            proposal.extra.insert(key, yaml_value);
         }
-        extra.insert(
-            ATTRIBUTION_EXTRA_KEY.to_owned(),
-            serde_yaml_ng::Value::String(attribution.as_str().to_owned()),
-        );
-        extra.insert(
-            TARGET_PATH_EXTRA_KEY.to_owned(),
-            serde_yaml_ng::Value::String(target_path.to_string()),
-        );
-        if let Some(due_date) = request.due {
-            extra.insert(
-                DUE_EXTRA_KEY.to_owned(),
-                serde_yaml_ng::Value::String(due_date.to_string()),
-            );
-        }
-
-        let frontmatter = Frontmatter {
-            entry_type: entry_type.to_owned(),
-            title: Some(title.to_owned()),
-            status: Some(LifecycleStatus::Inbox.as_str().to_owned()),
-            stale_after: request.stale_after,
-            sources: sources.clone(),
-            author: Some(authenticated.principal.principal_id.clone()),
-            extra,
-        };
-        let mut body = request.body;
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
-        }
-        let document = Document::new(frontmatter, body);
 
         let commit_message = format!(
-            "Inbox proposal ({}) by {}: {}",
-            entry_type, authenticated.principal.principal_id, title
+            "Inbox proposal ({}) by {principal_id}: {}",
+            proposal.entry_type, proposal.title
         );
-        repository.write(&inbox_path, &document, &commit_message)?;
-
-        let embedding = self.embed_document(&document)?;
-        self.index
-            .index_entry(&space_id, &inbox_path, &document, embedding.as_deref())
+        let sources = proposal.sources.clone();
+        let target = self.space_target(&space_id, repository);
+        let report = self
+            .pipeline
+            .propose_batch(&target, &principal_id, vec![proposal], &commit_message)
             .await?;
 
-        Ok(WriteInboxResponse {
+        let mut response = WriteInboxResponse {
             space_id,
-            inbox_path: inbox_path.to_string(),
-            target_path: target_path.to_string(),
-            status: LifecycleStatus::Inbox.as_str().to_owned(),
+            outcome: ProposalOutcome::Proposed,
+            inbox_path: None,
+            target_path: None,
             attribution,
             sources,
-        })
+            duplicate_of: None,
+            duplicate_reason: None,
+            conflicts_with: Vec::new(),
+            refines: None,
+            warnings: report.warnings,
+        };
+        if let Some(proposed) = report.proposed.into_iter().next() {
+            response.inbox_path = Some(proposed.inbox_path);
+            response.target_path = Some(proposed.target_path);
+            response.conflicts_with = proposed.conflicts_with;
+            response.refines = proposed.refines;
+        } else if let Some(duplicate) = report.duplicates.into_iter().next() {
+            response.outcome = ProposalOutcome::Duplicate;
+            response.duplicate_of = Some(duplicate.existing_path);
+            response.duplicate_reason = Some(duplicate.reason);
+        }
+        Ok(response)
+    }
+
+    /// Archives a raw source and extracts proposals from it into the inbox.
+    pub async fn ingest(
+        &self,
+        raw_token: Option<&str>,
+        raw_space_id: &str,
+        request: IngestRequest,
+    ) -> Result<IngestResponse, ServerError> {
+        let space_id = SpaceId::new(raw_space_id)?;
+        let source_kind = request.source_kind.trim().to_owned();
+        let source_reference = request.source_reference.trim().to_owned();
+        let audit_target = format!("ingest:{source_kind}:{source_reference}");
+        let authenticated = self
+            .authorize(raw_token, &space_id, Operation::WriteInbox, &audit_target)
+            .await?;
+        if source_kind.is_empty() || source_reference.is_empty() {
+            return Err(ServerError::BadRequest(
+                "`source_kind` and `source_reference` cannot be empty".to_owned(),
+            ));
+        }
+        let repository = self.require_space(&space_id)?;
+        let profile = self.profiles.get(&space_id).cloned().unwrap_or_default();
+        let owner_names = if request.owner_names.is_empty() {
+            profile.owner_names
+        } else {
+            request.owner_names
+        };
+
+        let source = SourceInput {
+            source_kind,
+            source_reference,
+            format: request.format,
+            payload: request.content.into_bytes(),
+            captured_at: request.captured_at.unwrap_or_else(Utc::now),
+        };
+        let report = self
+            .pipeline
+            .ingest_source(
+                &self.space_target(&space_id, repository),
+                &authenticated.principal.principal_id,
+                source,
+                &IngestOptions {
+                    owner_names,
+                    force: request.force,
+                },
+            )
+            .await?;
+        Ok(IngestResponse { space_id, report })
     }
 
     pub async fn list_inbox(
@@ -362,48 +391,34 @@ impl MemoryService {
         raw_space_id: &str,
     ) -> Result<ListInboxResponse, ServerError> {
         let space_id = SpaceId::new(raw_space_id)?;
-        let authenticated = self
-            .policy
-            .authenticate(
-                raw_token,
-                Operation::ReviewInbox,
-                Some(&space_id),
-                Some("inbox/"),
-            )
-            .await?;
-        self.policy
-            .authorize_space(
-                &authenticated,
-                &space_id,
-                Operation::ReviewInbox,
-                Some("inbox/"),
-            )
+        self.authorize(raw_token, &space_id, Operation::ReviewInbox, INBOX_FOLDER)
             .await?;
 
         let repository = self.require_space(&space_id)?;
-        let all_entries = repository.read_all_entries()?;
         let mut items = Vec::new();
-        for (path, document) in all_entries {
-            if document.frontmatter.status.as_deref() == Some(LifecycleStatus::Inbox.as_str()) {
-                let target_path = document
-                    .frontmatter
-                    .extra
-                    .get(TARGET_PATH_EXTRA_KEY)
-                    .and_then(serde_yaml_ng::Value::as_str)
-                    .map(ToOwned::to_owned);
-                let attribution = extract_attribution(&document.frontmatter);
-                items.push(InboxItemView {
-                    path: path.to_string(),
-                    target_path,
-                    entry_type: document.frontmatter.entry_type,
-                    title: document.frontmatter.title,
-                    attribution,
-                    author: document.frontmatter.author,
-                    sources: document.frontmatter.sources,
-                    stale_after: document.frontmatter.stale_after,
-                    body: document.body,
-                });
+        for (path, document) in repository.read_all_entries()? {
+            if document.frontmatter.status.as_deref() != Some(LifecycleStatus::Inbox.as_str()) {
+                continue;
             }
+            let extra = &document.frontmatter.extra;
+            items.push(InboxItemView {
+                path: path.to_string(),
+                target_path: extra_text(extra, keys::TARGET_PATH),
+                entry_type: document.frontmatter.entry_type.clone(),
+                title: document.frontmatter.title.clone(),
+                attribution: extract_attribution(&document.frontmatter),
+                author: document.frontmatter.author.clone(),
+                sources: document.frontmatter.sources.clone(),
+                stale_after: document.frontmatter.stale_after,
+                due: extract_due_date(&document.frontmatter),
+                quotes: extra_text_list(extra, keys::QUOTES),
+                speaker: extra_text(extra, keys::SPEAKER),
+                confidence: extra.get(keys::CONFIDENCE).and_then(YamlValue::as_f64),
+                extracted_by: extra_text(extra, keys::EXTRACTED_BY),
+                conflicts_with: extra_text_list(extra, keys::CONFLICTS_WITH),
+                refines: extra_text(extra, keys::REFINES),
+                body: document.body,
+            });
         }
 
         Ok(ListInboxResponse { space_id, items })
@@ -417,200 +432,358 @@ impl MemoryService {
     ) -> Result<ReviewInboxResponse, ServerError> {
         let space_id = SpaceId::new(raw_space_id)?;
         let authenticated = self
-            .policy
-            .authenticate(
+            .authorize(
                 raw_token,
-                Operation::ReviewInbox,
-                Some(&space_id),
-                Some(&request.inbox_path),
-            )
-            .await?;
-        self.policy
-            .authorize_space(
-                &authenticated,
                 &space_id,
                 Operation::ReviewInbox,
-                Some(&request.inbox_path),
+                &request.inbox_path,
             )
             .await?;
 
         let inbox_path = EntryPath::new(&request.inbox_path)?;
         let repository = self.require_space(&space_id)?;
-        let mut document = repository.read(&inbox_path)?;
+        // Reviews and proposals in one space never interleave.
+        let space_lock = self.pipeline.space_lock(&space_id);
+        let _guard = space_lock.lock().await;
+        let document = repository.read(&inbox_path)?;
 
-        let current_status_raw = document
+        let current_status: LifecycleStatus = document
             .frontmatter
             .status
             .as_deref()
-            .unwrap_or(LifecycleStatus::Active.as_str());
-        let current_status: LifecycleStatus = current_status_raw.parse()?;
+            .unwrap_or(LifecycleStatus::Active.as_str())
+            .parse()?;
         if current_status != LifecycleStatus::Inbox {
             return Err(ServerError::Conflict(format!(
                 "entry `{inbox_path}` has status `{current_status}`, expected `inbox`"
             )));
         }
 
-        let reviewer = authenticated.principal.principal_id.clone();
-
+        let review = InboxReview {
+            space_id,
+            repository,
+            inbox_path,
+            document,
+            reviewer: authenticated.principal.principal_id,
+        };
         match request.decision {
-            ReviewDecision::Accept => {
-                let next_status = current_status.transition(LifecycleStatus::Active)?;
-                if let Some(edited_type) = request.entry_type {
-                    let trimmed = edited_type.trim();
-                    if trimmed.is_empty() {
-                        return Err(ServerError::BadRequest(
-                            "edited `entry_type` cannot be empty".to_owned(),
-                        ));
-                    }
-                    document.frontmatter.entry_type = trimmed.to_owned();
+            ReviewDecision::Accept => self.accept_inbox(review, request).await,
+            ReviewDecision::Reject => self.reject_inbox(review).await,
+            ReviewDecision::Edit => self.edit_inbox(review, request).await,
+            ReviewDecision::Merge => self.merge_inbox(review, request).await,
+        }
+    }
+
+    /// Promotes the entry to its target path. If it contradicts live entries,
+    /// those become `contested` and so does the accepted entry: both are kept
+    /// and point at each other until someone resolves the conflict.
+    async fn accept_inbox(
+        &self,
+        review: InboxReview<'_>,
+        request: ReviewInboxRequest,
+    ) -> Result<ReviewInboxResponse, ServerError> {
+        let InboxReview {
+            space_id,
+            repository,
+            inbox_path,
+            mut document,
+            reviewer,
+        } = review;
+        apply_review_edits(&mut document, &request)?;
+
+        let recorded_target = document
+            .frontmatter
+            .extra
+            .remove(keys::TARGET_PATH)
+            .and_then(|value| value.as_str().map(ToOwned::to_owned));
+        let destination_path = if let Some(explicit) = &request.destination_path {
+            validate_promoted_path(explicit)?
+        } else if let Some(recorded) = recorded_target {
+            validate_promoted_path(&recorded)?
+        } else if let Some(stripped) = inbox_path.as_str().strip_prefix(INBOX_FOLDER) {
+            let folder = default_folder_for_type(&document.frontmatter.entry_type);
+            EntryPath::new(&format!("{folder}/{stripped}"))?
+        } else {
+            inbox_path.clone()
+        };
+        if destination_path != inbox_path && path_exists(repository, &destination_path) {
+            return Err(ServerError::Conflict(format!(
+                "destination path `{destination_path}` already exists in space `{space_id}`"
+            )));
+        }
+
+        let mut contested = Vec::new();
+        for raw_path in extra_text_list(&document.frontmatter.extra, keys::CONFLICTS_WITH) {
+            let Ok(conflicting_path) = EntryPath::new(&raw_path) else {
+                continue;
+            };
+            let Ok(mut conflicting) = repository.read(&conflicting_path) else {
+                continue;
+            };
+            let status: LifecycleStatus = conflicting
+                .frontmatter
+                .status
+                .as_deref()
+                .unwrap_or(LifecycleStatus::Active.as_str())
+                .parse()?;
+            let next_status = match status {
+                LifecycleStatus::Active => status.transition(LifecycleStatus::Contested)?,
+                LifecycleStatus::Contested => status,
+                _ => continue,
+            };
+            conflicting.frontmatter.status = Some(next_status.as_str().to_owned());
+            push_unique_text(
+                &mut conflicting.frontmatter.extra,
+                keys::CONTESTED_BY,
+                destination_path.as_str(),
+            );
+            contested.push((conflicting_path, conflicting));
+        }
+
+        let next_status = if contested.is_empty() {
+            LifecycleStatus::Inbox.transition(LifecycleStatus::Active)?
+        } else {
+            LifecycleStatus::Inbox
+                .transition(LifecycleStatus::Active)?
+                .transition(LifecycleStatus::Contested)?
+        };
+        document.frontmatter.status = Some(next_status.as_str().to_owned());
+        set_text(
+            &mut document.frontmatter.extra,
+            keys::REVIEWED_BY,
+            &reviewer,
+        );
+
+        let mut operations = vec![BatchOperation::Write {
+            path: destination_path.clone(),
+            document: document.clone(),
+        }];
+        if destination_path != inbox_path {
+            operations.push(BatchOperation::Remove {
+                path: inbox_path.clone(),
+            });
+        }
+        for (path, conflicting) in &contested {
+            operations.push(BatchOperation::Write {
+                path: path.clone(),
+                document: conflicting.clone(),
+            });
+        }
+        let mut commit_message =
+            format!("Accept inbox entry `{inbox_path}` -> `{destination_path}` (by {reviewer})");
+        if !contested.is_empty() {
+            let contested_list: Vec<&str> =
+                contested.iter().map(|(path, _)| path.as_str()).collect();
+            commit_message.push_str(&format!("; contests {}", contested_list.join(", ")));
+        }
+
+        let mut reindex = vec![(destination_path.clone(), document)];
+        reindex.extend(contested.iter().cloned());
+        let embeddings = self.embed_documents(&reindex).await;
+        repository.apply_batch(&operations, &commit_message)?;
+        if destination_path != inbox_path {
+            self.index.remove_entry(&space_id, &inbox_path).await?;
+        }
+        self.reindex(&space_id, &reindex, &embeddings).await?;
+
+        Ok(ReviewInboxResponse {
+            space_id,
+            previous_path: inbox_path.to_string(),
+            final_path: destination_path.to_string(),
+            status: next_status.as_str().to_owned(),
+            reviewed_by: reviewer,
+            updated_paths: contested
+                .into_iter()
+                .map(|(path, _)| path.to_string())
+                .collect(),
+        })
+    }
+
+    async fn reject_inbox(
+        &self,
+        review: InboxReview<'_>,
+    ) -> Result<ReviewInboxResponse, ServerError> {
+        let InboxReview {
+            space_id,
+            repository,
+            inbox_path,
+            mut document,
+            reviewer,
+        } = review;
+        let next_status = LifecycleStatus::Inbox.transition(LifecycleStatus::Archived)?;
+        let archived_path = archived_path_for(repository, &inbox_path)?;
+
+        document.frontmatter.extra.remove(keys::TARGET_PATH);
+        document.frontmatter.status = Some(next_status.as_str().to_owned());
+        set_text(
+            &mut document.frontmatter.extra,
+            keys::REVIEWED_BY,
+            &reviewer,
+        );
+
+        let reindex = vec![(archived_path.clone(), document.clone())];
+        let embeddings = self.embed_documents(&reindex).await;
+        repository.apply_batch(
+            &[
+                BatchOperation::Write {
+                    path: archived_path.clone(),
+                    document,
+                },
+                BatchOperation::Remove {
+                    path: inbox_path.clone(),
+                },
+            ],
+            &format!("Reject inbox entry `{inbox_path}` -> `{archived_path}` (by {reviewer})"),
+        )?;
+        self.index.remove_entry(&space_id, &inbox_path).await?;
+        self.reindex(&space_id, &reindex, &embeddings).await?;
+
+        Ok(ReviewInboxResponse {
+            space_id,
+            previous_path: inbox_path.to_string(),
+            final_path: archived_path.to_string(),
+            status: next_status.as_str().to_owned(),
+            reviewed_by: reviewer,
+            updated_paths: Vec::new(),
+        })
+    }
+
+    /// Changes a proposal in place; it stays in the inbox.
+    async fn edit_inbox(
+        &self,
+        review: InboxReview<'_>,
+        request: ReviewInboxRequest,
+    ) -> Result<ReviewInboxResponse, ServerError> {
+        let InboxReview {
+            space_id,
+            repository,
+            inbox_path,
+            mut document,
+            reviewer,
+        } = review;
+        apply_review_edits(&mut document, &request)?;
+        if let Some(destination) = &request.destination_path {
+            let destination = validate_promoted_path(destination)?;
+            set_text(
+                &mut document.frontmatter.extra,
+                keys::TARGET_PATH,
+                destination.as_str(),
+            );
+        }
+
+        let reindex = vec![(inbox_path.clone(), document.clone())];
+        let embeddings = self.embed_documents(&reindex).await;
+        repository.write(
+            &inbox_path,
+            &document,
+            &format!("Edit inbox entry `{inbox_path}` (by {reviewer})"),
+        )?;
+        self.reindex(&space_id, &reindex, &embeddings).await?;
+
+        Ok(ReviewInboxResponse {
+            space_id,
+            previous_path: inbox_path.to_string(),
+            final_path: inbox_path.to_string(),
+            status: LifecycleStatus::Inbox.as_str().to_owned(),
+            reviewed_by: reviewer,
+            updated_paths: Vec::new(),
+        })
+    }
+
+    /// Folds a proposal into an existing entry: its body is appended (or the
+    /// reviewer's merged `body` replaces both), sources and quotes are
+    /// combined, and the proposal is archived with a `merged_into` pointer.
+    async fn merge_inbox(
+        &self,
+        review: InboxReview<'_>,
+        request: ReviewInboxRequest,
+    ) -> Result<ReviewInboxResponse, ServerError> {
+        let InboxReview {
+            space_id,
+            repository,
+            inbox_path,
+            mut document,
+            reviewer,
+        } = review;
+        let raw_target = request.merge_into.as_deref().ok_or_else(|| {
+            ServerError::BadRequest("`merge_into` is required to merge".to_owned())
+        })?;
+        let target_path = validate_promoted_path(raw_target)?;
+        let mut target = repository.read(&target_path)?;
+        if target.frontmatter.status.as_deref() == Some(LifecycleStatus::Archived.as_str()) {
+            return Err(ServerError::Conflict(format!(
+                "cannot merge into archived entry `{target_path}`"
+            )));
+        }
+
+        target.body = match request.body {
+            Some(mut merged_body) => {
+                if !merged_body.is_empty() && !merged_body.ends_with('\n') {
+                    merged_body.push('\n');
                 }
-                if let Some(edited_title) = request.title {
-                    let trimmed = edited_title.trim();
-                    if trimmed.is_empty() {
-                        return Err(ServerError::BadRequest(
-                            "edited `title` cannot be empty".to_owned(),
-                        ));
-                    }
-                    document.frontmatter.title = Some(trimmed.to_owned());
-                }
-                if let Some(mut edited_body) = request.body {
-                    if !edited_body.is_empty() && !edited_body.ends_with('\n') {
-                        edited_body.push('\n');
-                    }
-                    document.body = edited_body;
-                }
-                if let Some(edited_stale_after) = request.stale_after {
-                    document.frontmatter.stale_after = Some(edited_stale_after);
-                }
-
-                let recorded_target = document
-                    .frontmatter
-                    .extra
-                    .remove(TARGET_PATH_EXTRA_KEY)
-                    .and_then(|value| value.as_str().map(ToOwned::to_owned));
-
-                let destination_path = if let Some(explicit_dest) = request.destination_path {
-                    validate_promoted_path(&explicit_dest)?
-                } else if let Some(stored_dest) = recorded_target {
-                    validate_promoted_path(&stored_dest)?
-                } else if let Some(stripped) = inbox_path.as_str().strip_prefix("inbox/") {
-                    let folder = default_folder_for_type(&document.frontmatter.entry_type);
-                    EntryPath::new(&format!("{folder}/{stripped}"))?
-                } else {
-                    inbox_path.clone()
-                };
-
-                if destination_path != inbox_path
-                    && repository
-                        .root()
-                        .join(destination_path.to_path_buf())
-                        .exists()
-                {
-                    return Err(ServerError::Conflict(format!(
-                        "destination path `{destination_path}` already exists in space `{space_id}`"
-                    )));
-                }
-
-                document.frontmatter.status = Some(next_status.as_str().to_owned());
-                document.frontmatter.extra.insert(
-                    REVIEWED_BY_EXTRA_KEY.to_owned(),
-                    serde_yaml_ng::Value::String(reviewer.clone()),
-                );
-
-                let commit_message = format!(
-                    "Accept inbox entry `{inbox_path}` -> `{destination_path}` (by {reviewer})"
-                );
-                let operations = if destination_path == inbox_path {
-                    vec![BatchOperation::Write {
-                        path: destination_path.clone(),
-                        document: document.clone(),
-                    }]
-                } else {
-                    vec![
-                        BatchOperation::Write {
-                            path: destination_path.clone(),
-                            document: document.clone(),
-                        },
-                        BatchOperation::Remove {
-                            path: inbox_path.clone(),
-                        },
-                    ]
-                };
-                repository.apply_batch(&operations, &commit_message)?;
-
-                if destination_path != inbox_path {
-                    self.index.remove_entry(&space_id, &inbox_path).await?;
-                }
-                let embedding = self.embed_document(&document)?;
-                self.index
-                    .index_entry(
-                        &space_id,
-                        &destination_path,
-                        &document,
-                        embedding.as_deref(),
-                    )
-                    .await?;
-
-                Ok(ReviewInboxResponse {
-                    space_id,
-                    previous_path: inbox_path.to_string(),
-                    final_path: destination_path.to_string(),
-                    status: next_status.as_str().to_owned(),
-                    reviewed_by: reviewer,
-                })
+                merged_body
             }
-            ReviewDecision::Reject => {
-                let next_status = current_status.transition(LifecycleStatus::Archived)?;
-                let archived_path = inbox_path.archived()?;
-                if archived_path == inbox_path {
-                    return Err(ServerError::Conflict(format!(
-                        "entry `{inbox_path}` is already under archive/"
-                    )));
-                }
-                if repository.root().join(archived_path.to_path_buf()).exists() {
-                    return Err(ServerError::Conflict(format!(
-                        "archived path `{archived_path}` already exists"
-                    )));
-                }
-
-                document.frontmatter.extra.remove(TARGET_PATH_EXTRA_KEY);
-                document.frontmatter.status = Some(next_status.as_str().to_owned());
-                document.frontmatter.extra.insert(
-                    REVIEWED_BY_EXTRA_KEY.to_owned(),
-                    serde_yaml_ng::Value::String(reviewer.clone()),
-                );
-
-                let commit_message = format!(
-                    "Reject inbox entry `{inbox_path}` -> `{archived_path}` (by {reviewer})"
-                );
-                repository.apply_batch(
-                    &[
-                        BatchOperation::Write {
-                            path: archived_path.clone(),
-                            document: document.clone(),
-                        },
-                        BatchOperation::Remove {
-                            path: inbox_path.clone(),
-                        },
-                    ],
-                    &commit_message,
-                )?;
-
-                self.index.remove_entry(&space_id, &inbox_path).await?;
-                let embedding = self.embed_document(&document)?;
-                self.index
-                    .index_entry(&space_id, &archived_path, &document, embedding.as_deref())
-                    .await?;
-
-                Ok(ReviewInboxResponse {
-                    space_id,
-                    previous_path: inbox_path.to_string(),
-                    final_path: archived_path.to_string(),
-                    status: next_status.as_str().to_owned(),
-                    reviewed_by: reviewer,
-                })
+            None => format!("{}\n\n{}", target.body.trim_end(), document.body),
+        };
+        for source in &document.frontmatter.sources {
+            if !target.frontmatter.sources.contains(source) {
+                target.frontmatter.sources.push(source.clone());
             }
         }
+        for quote in extra_text_list(&document.frontmatter.extra, keys::QUOTES) {
+            push_unique_text(&mut target.frontmatter.extra, keys::QUOTES, &quote);
+        }
+        set_text(&mut target.frontmatter.extra, keys::REVIEWED_BY, &reviewer);
+
+        let archived_path = archived_path_for(repository, &inbox_path)?;
+        document.frontmatter.extra.remove(keys::TARGET_PATH);
+        document.frontmatter.status = Some(LifecycleStatus::Archived.as_str().to_owned());
+        set_text(
+            &mut document.frontmatter.extra,
+            keys::MERGED_INTO,
+            target_path.as_str(),
+        );
+        set_text(
+            &mut document.frontmatter.extra,
+            keys::REVIEWED_BY,
+            &reviewer,
+        );
+
+        let reindex = vec![
+            (target_path.clone(), target.clone()),
+            (archived_path.clone(), document.clone()),
+        ];
+        let embeddings = self.embed_documents(&reindex).await;
+        repository.apply_batch(
+            &[
+                BatchOperation::Write {
+                    path: target_path.clone(),
+                    document: target.clone(),
+                },
+                BatchOperation::Write {
+                    path: archived_path.clone(),
+                    document,
+                },
+                BatchOperation::Remove {
+                    path: inbox_path.clone(),
+                },
+            ],
+            &format!("Merge inbox entry `{inbox_path}` into `{target_path}` (by {reviewer})"),
+        )?;
+        self.index.remove_entry(&space_id, &inbox_path).await?;
+        self.reindex(&space_id, &reindex, &embeddings).await?;
+
+        Ok(ReviewInboxResponse {
+            space_id,
+            previous_path: inbox_path.to_string(),
+            final_path: target_path.to_string(),
+            status: target
+                .frontmatter
+                .status
+                .unwrap_or_else(|| LifecycleStatus::Active.as_str().to_owned()),
+            reviewed_by: reviewer,
+            updated_paths: vec![archived_path.to_string()],
+        })
     }
 
     pub async fn list_commitments(
@@ -696,21 +869,183 @@ impl MemoryService {
         })
     }
 
+    /// Authenticates the token and checks one space; both steps are audited.
+    async fn authorize(
+        &self,
+        raw_token: Option<&str>,
+        space_id: &SpaceId,
+        operation: Operation,
+        target: &str,
+    ) -> Result<AuthenticatedToken, ServerError> {
+        let target = (!target.is_empty()).then_some(target);
+        let authenticated = self
+            .policy
+            .authenticate(raw_token, operation, Some(space_id), target)
+            .await?;
+        self.policy
+            .authorize_space(&authenticated, space_id, operation, target)
+            .await?;
+        Ok(authenticated)
+    }
+
     fn require_space(&self, space_id: &SpaceId) -> Result<&Arc<SpaceRepository>, ServerError> {
         self.spaces
             .get(space_id)
             .ok_or_else(|| ServerError::NotFound(format!("space `{space_id}` is not configured")))
     }
 
-    fn embed_document(&self, document: &Document) -> Result<Option<Vec<f32>>, ServerError> {
-        let Some(provider) = &self.embedder else {
-            return Ok(None);
-        };
-        let input = match document.frontmatter.title.as_deref() {
-            Some(title) => format!("{title}\n\n{}", document.body),
-            None => document.body.clone(),
-        };
-        Ok(Some(provider.embed(&input)?))
+    fn space_target<'a>(
+        &self,
+        space_id: &'a SpaceId,
+        repository: &'a SpaceRepository,
+    ) -> SpaceTarget<'a> {
+        SpaceTarget {
+            space_id,
+            repository,
+            sensitive: self
+                .profiles
+                .get(space_id)
+                .is_some_and(|profile| profile.sensitive),
+        }
+    }
+
+    /// Embeds documents before a commit; a failing embedder only costs the
+    /// vectors (the entries stay lexically searchable until the next rebuild).
+    async fn embed_documents(&self, documents: &[(EntryPath, Document)]) -> Vec<Option<Vec<f32>>> {
+        let mut embeddings = Vec::with_capacity(documents.len());
+        for (_, document) in documents {
+            let vector = match &self.embedder {
+                Some(provider) => {
+                    let input = format!(
+                        "{}\n\n{}",
+                        document.frontmatter.title.as_deref().unwrap_or_default(),
+                        document.body
+                    );
+                    provider.embed(&input).await.ok()
+                }
+                None => None,
+            };
+            embeddings.push(vector);
+        }
+        embeddings
+    }
+
+    async fn reindex(
+        &self,
+        space_id: &SpaceId,
+        documents: &[(EntryPath, Document)],
+        embeddings: &[Option<Vec<f32>>],
+    ) -> Result<(), ServerError> {
+        for ((path, document), embedding) in documents.iter().zip(embeddings) {
+            self.index
+                .index_entry(space_id, path, document, embedding.as_deref())
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// An inbox entry under review, already loaded and checked to be `inbox`.
+struct InboxReview<'a> {
+    space_id: SpaceId,
+    repository: &'a SpaceRepository,
+    inbox_path: EntryPath,
+    document: Document,
+    reviewer: String,
+}
+
+fn apply_review_edits(
+    document: &mut Document,
+    request: &ReviewInboxRequest,
+) -> Result<(), ServerError> {
+    if let Some(edited_type) = &request.entry_type {
+        let trimmed = edited_type.trim();
+        if trimmed.is_empty() {
+            return Err(ServerError::BadRequest(
+                "edited `entry_type` cannot be empty".to_owned(),
+            ));
+        }
+        document.frontmatter.entry_type = trimmed.to_owned();
+    }
+    if let Some(edited_title) = &request.title {
+        let trimmed = edited_title.trim();
+        if trimmed.is_empty() {
+            return Err(ServerError::BadRequest(
+                "edited `title` cannot be empty".to_owned(),
+            ));
+        }
+        document.frontmatter.title = Some(trimmed.to_owned());
+    }
+    if let Some(edited_body) = &request.body {
+        let mut edited_body = edited_body.clone();
+        if !edited_body.is_empty() && !edited_body.ends_with('\n') {
+            edited_body.push('\n');
+        }
+        document.body = edited_body;
+    }
+    if let Some(edited_stale_after) = request.stale_after {
+        document.frontmatter.stale_after = Some(edited_stale_after);
+    }
+    Ok(())
+}
+
+fn path_exists(repository: &SpaceRepository, path: &EntryPath) -> bool {
+    repository.root().join(path.to_path_buf()).exists()
+}
+
+fn archived_path_for(
+    repository: &SpaceRepository,
+    inbox_path: &EntryPath,
+) -> Result<EntryPath, ServerError> {
+    let archived_path = inbox_path.archived()?;
+    if archived_path.as_str() == inbox_path.as_str()
+        || inbox_path.as_str().starts_with(ARCHIVE_FOLDER)
+    {
+        return Err(ServerError::Conflict(format!(
+            "entry `{inbox_path}` is already under archive/"
+        )));
+    }
+    if path_exists(repository, &archived_path) {
+        return Err(ServerError::Conflict(format!(
+            "archived path `{archived_path}` already exists"
+        )));
+    }
+    Ok(archived_path)
+}
+
+fn set_text(extra: &mut BTreeMap<String, YamlValue>, key: &str, value: &str) {
+    extra.insert(key.to_owned(), YamlValue::String(value.to_owned()));
+}
+
+/// Appends `value` to the string list at `key`, creating it if needed.
+fn push_unique_text(extra: &mut BTreeMap<String, YamlValue>, key: &str, value: &str) {
+    let mut values = extra_text_list(extra, key);
+    if !values.iter().any(|existing| existing == value) {
+        values.push(value.to_owned());
+    }
+    extra.insert(
+        key.to_owned(),
+        YamlValue::Sequence(values.into_iter().map(YamlValue::String).collect()),
+    );
+}
+
+fn extra_text(extra: &BTreeMap<String, YamlValue>, key: &str) -> Option<String> {
+    extra
+        .get(key)
+        .and_then(YamlValue::as_str)
+        .map(ToOwned::to_owned)
+}
+
+/// A string list from frontmatter; a single string counts as a list of one.
+fn extra_text_list(extra: &BTreeMap<String, YamlValue>, key: &str) -> Vec<String> {
+    match extra.get(key) {
+        Some(YamlValue::Sequence(items)) => items
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .map(ToOwned::to_owned)
+            .collect(),
+        Some(YamlValue::String(single)) => vec![single.clone()],
+        _ => Vec::new(),
     }
 }
 
@@ -745,11 +1080,11 @@ fn strip_untyped_frontmatter(raw_text: &str, frontmatter: &mut Frontmatter) -> S
     for line in after_open.split_inclusive('\n') {
         if line.trim_end_matches(['\r', '\n']) == "---" {
             let yaml_block = &after_open[..offset];
-            if let Ok(serde_yaml_ng::Value::Mapping(mapping)) =
-                serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml_block)
+            if let Ok(YamlValue::Mapping(mapping)) =
+                serde_yaml_ng::from_str::<YamlValue>(yaml_block)
                 && let Some(title) = mapping
-                    .get(serde_yaml_ng::Value::String("title".to_owned()))
-                    .and_then(serde_yaml_ng::Value::as_str)
+                    .get(YamlValue::String("title".to_owned()))
+                    .and_then(YamlValue::as_str)
             {
                 frontmatter.title = Some(title.to_owned());
             }
@@ -800,114 +1135,16 @@ fn document_to_entry_view(
 fn extract_attribution(frontmatter: &Frontmatter) -> Option<ClaimAttribution> {
     frontmatter
         .extra
-        .get(ATTRIBUTION_EXTRA_KEY)
-        .and_then(serde_yaml_ng::Value::as_str)
+        .get(keys::ATTRIBUTION)
+        .and_then(YamlValue::as_str)
         .and_then(|raw| raw.parse().ok())
 }
 
 fn extract_due_date(frontmatter: &Frontmatter) -> Option<NaiveDate> {
     frontmatter
         .extra
-        .get(DUE_EXTRA_KEY)
+        .get(keys::DUE)
         .or_else(|| frontmatter.extra.get("x-due"))
-        .and_then(serde_yaml_ng::Value::as_str)
+        .and_then(YamlValue::as_str)
         .and_then(|raw| NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok())
-}
-
-fn default_folder_for_type(entry_type: &str) -> &'static str {
-    match EntryKind::from_type_str(entry_type) {
-        EntryKind::Commitment => "commitments",
-        EntryKind::Decision => "decisions",
-        EntryKind::Person => "people",
-        EntryKind::Preference => "preferences",
-        EntryKind::Project => "projects",
-        EntryKind::Event => "events",
-        EntryKind::Reference => "references",
-        EntryKind::Concept => "concepts",
-        EntryKind::Sensitive => "sensitive",
-        EntryKind::Custom(_) => "notes",
-    }
-}
-
-fn slugify(title: &str) -> String {
-    let mut slug = String::new();
-    let mut previous_was_dash = false;
-    for character in title.chars() {
-        if character.is_ascii_alphanumeric() {
-            slug.push(character.to_ascii_lowercase());
-            previous_was_dash = false;
-        } else if !slug.is_empty() && !previous_was_dash {
-            slug.push('-');
-            previous_was_dash = true;
-        }
-        if slug.len() >= 48 {
-            break;
-        }
-    }
-    let trimmed = slug.trim_matches('-');
-    if trimmed.is_empty() {
-        "entry".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn validate_promoted_path(raw_path: &str) -> Result<EntryPath, ServerError> {
-    let entry_path = EntryPath::new(raw_path)?;
-    if entry_path.as_str() == "index.md"
-        || entry_path.as_str().starts_with("inbox/")
-        || entry_path.as_str().starts_with("archive/")
-    {
-        return Err(ServerError::BadRequest(format!(
-            "target path `{entry_path}` cannot be `index.md` or inside `inbox/` or `archive/`"
-        )));
-    }
-    Ok(entry_path)
-}
-
-fn resolve_target_path(
-    entry_type: &str,
-    title: &str,
-    explicit_target: Option<&str>,
-) -> Result<EntryPath, ServerError> {
-    if let Some(raw_target) = explicit_target
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        return validate_promoted_path(raw_target);
-    }
-    let folder = default_folder_for_type(entry_type);
-    let slug = slugify(title);
-    Ok(EntryPath::new(&format!("{folder}/{slug}.md"))?)
-}
-
-fn allocate_inbox_path(
-    repository: &SpaceRepository,
-    target_path: &EntryPath,
-) -> Result<EntryPath, ServerError> {
-    let file_name = target_path
-        .as_str()
-        .rsplit('/')
-        .next()
-        .unwrap_or("entry.md");
-    let stem = file_name.strip_suffix(".md").unwrap_or(file_name);
-
-    let first_candidate = EntryPath::new(&format!("inbox/{stem}.md"))?;
-    if !repository
-        .root()
-        .join(first_candidate.to_path_buf())
-        .exists()
-    {
-        return Ok(first_candidate);
-    }
-
-    for suffix in 2..10_000usize {
-        let candidate = EntryPath::new(&format!("inbox/{stem}-{suffix}.md"))?;
-        if !repository.root().join(candidate.to_path_buf()).exists() {
-            return Ok(candidate);
-        }
-    }
-    Err(ServerError::Conflict(
-        "unable to allocate unique inbox filename".to_owned(),
-    ))
 }

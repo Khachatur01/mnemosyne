@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use memory_cli::{
-    CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliWriteInboxRequest,
-    MemoryRestClient,
+    CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest,
+    CliWriteInboxRequest, MemoryRestClient,
 };
 use memory_core::{ClaimAttribution, SpaceId};
 use memory_okf::{Document, Frontmatter};
@@ -120,16 +120,21 @@ async fn start_test_server() -> RunningTestServer {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         index_db_path: root.join("state/index.turso"),
         policy_db_path: root.join("state/policy.turso"),
+        raw_archive_path: Some(root.join("state/raw")),
         committer_name: "memory-test".to_owned(),
         committer_email: "memory-test@localhost".to_owned(),
         spaces: vec![
             SpaceConfig {
                 id: space_a_id.clone(),
                 path: space_a_path,
+                sensitive: false,
+                owner_names: Vec::new(),
             },
             SpaceConfig {
                 id: space_b_id.clone(),
                 path: space_b_path,
+                sensitive: false,
+                owner_names: Vec::new(),
             },
         ],
         principals: vec![
@@ -220,6 +225,8 @@ async fn start_test_server() -> RunningTestServer {
                 operations: Operation::read_only(),
             },
         ],
+        llm: Default::default(),
+        ingest: Default::default(),
     };
 
     let service = Arc::new(MemoryService::from_config(&config).await.unwrap());
@@ -353,6 +360,7 @@ async fn space_a_token_cannot_access_space_b_on_any_rest_endpoint() {
                 body: None,
                 entry_type: None,
                 stale_after: None,
+                merge_into: None,
             },
         )
         .await
@@ -474,12 +482,15 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
         )
         .await
         .unwrap();
-    assert_eq!(proposed_commitment.status, "inbox");
+    assert_eq!(proposed_commitment.outcome, CliProposalOutcome::Proposed);
     assert_eq!(
         proposed_commitment.attribution,
         ClaimAttribution::AiInferred
     );
-    assert_eq!(proposed_commitment.inbox_path, "inbox/m2-benchmark.md");
+    assert_eq!(
+        proposed_commitment.inbox_path.as_deref(),
+        Some("inbox/m2-benchmark.md")
+    );
 
     let proposed_noise = agent_client
         .write_inbox(
@@ -528,13 +539,14 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
             .review_inbox(
                 &space_a,
                 &CliReviewInboxRequest {
-                    inbox_path: proposed_commitment.inbox_path.clone(),
+                    inbox_path: proposed_commitment.inbox_path.clone().unwrap(),
                     decision: CliReviewDecision::Accept,
                     destination_path: None,
                     title: None,
                     body: None,
                     entry_type: None,
                     stale_after: None,
+                    merge_into: None,
                 },
             )
             .await
@@ -551,13 +563,14 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
         .review_inbox(
             &space_a,
             &CliReviewInboxRequest {
-                inbox_path: proposed_commitment.inbox_path,
+                inbox_path: proposed_commitment.inbox_path.unwrap(),
                 decision: CliReviewDecision::Accept,
                 destination_path: None,
                 title: Some("Deliver verified M2 benchmark summary".to_owned()),
                 body: None,
                 entry_type: None,
                 stale_after: None,
+                merge_into: None,
             },
         )
         .await
@@ -570,13 +583,14 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
         .review_inbox(
             &space_a,
             &CliReviewInboxRequest {
-                inbox_path: proposed_noise.inbox_path,
+                inbox_path: proposed_noise.inbox_path.unwrap(),
                 decision: CliReviewDecision::Reject,
                 destination_path: None,
                 title: None,
                 body: None,
                 entry_type: None,
                 stale_after: None,
+                merge_into: None,
             },
         )
         .await
@@ -774,6 +788,7 @@ async fn mcp_over_http_exposes_all_tools_and_enforces_cross_space_isolation() {
             "search".to_owned(),
             "read".to_owned(),
             "remember".to_owned(),
+            "ingest".to_owned(),
             "list_commitments".to_owned(),
             "review_inbox".to_owned(),
         ])
@@ -941,10 +956,22 @@ async fn mcp_over_http_exposes_all_tools_and_enforces_cross_space_isolation() {
                 "body": "Must be blocked"
             }),
         ),
+        (
+            "ingest",
+            json!({
+                "space": "space-b",
+                "content": "Must be blocked before anything is archived",
+                "source_reference": "intrusion"
+            }),
+        ),
         ("list_commitments", json!({ "space": "space-b" })),
         (
             "review_inbox",
             json!({ "space": "space-b", "action": "list" }),
+        ),
+        (
+            "review_inbox",
+            json!({ "space": "space-b", "action": "merge", "inbox_path": "inbox/x.md", "merge_into": "notes/y.md" }),
         ),
     ];
 

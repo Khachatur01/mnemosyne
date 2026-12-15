@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 use memory_cli::{
-    CliError, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliWriteInboxRequest,
-    MemoryRestClient,
+    CliError, CliIngestRequest, CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest,
+    CliSearchRequest, CliSourceFormat, CliWriteInboxRequest, MemoryRestClient,
 };
 use memory_core::{ClaimAttribution, SpaceId};
 
@@ -88,6 +89,28 @@ enum Command {
         due: Option<NaiveDate>,
     },
 
+    /// Archive a file (or stdin) and extract proposed entries into the inbox.
+    Ingest {
+        #[arg(long)]
+        space: SpaceId,
+        /// File to ingest; omit or pass `-` to read stdin.
+        path: Option<PathBuf>,
+        /// Kind of source recorded as provenance.
+        #[arg(long, default_value = "cli")]
+        source_kind: String,
+        /// Locator recorded as provenance (default: the file name).
+        #[arg(long)]
+        source_reference: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliSourceFormat::Text)]
+        format: CliSourceFormat,
+        /// A name the owner goes by in the source (repeatable).
+        #[arg(long = "owner")]
+        owner_names: Vec<String>,
+        /// Extract again even if this exact content was ingested before.
+        #[arg(long)]
+        force: bool,
+    },
+
     /// List or review pending inbox proposals in a space.
     Inbox {
         #[command(subcommand)]
@@ -125,6 +148,32 @@ enum InboxCommand {
         entry_type: Option<String>,
         #[arg(long)]
         stale_after: Option<NaiveDate>,
+    },
+    /// Change an inbox item and keep it in the inbox.
+    Edit {
+        space: SpaceId,
+        inbox_path: String,
+        #[arg(long)]
+        destination: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long = "type")]
+        entry_type: Option<String>,
+        #[arg(long)]
+        stale_after: Option<NaiveDate>,
+    },
+    /// Fold an inbox item into an existing entry and archive it.
+    Merge {
+        space: SpaceId,
+        inbox_path: String,
+        /// Existing entry to merge into.
+        #[arg(long = "into")]
+        merge_into: String,
+        /// Full merged body (default: append the item's body).
+        #[arg(long)]
+        body: Option<String>,
     },
     /// Reject an inbox item, moving it to `archive/`.
     Reject { space: SpaceId, inbox_path: String },
@@ -263,15 +312,114 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 .await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&response)?);
+            } else if response.outcome == CliProposalOutcome::Duplicate {
+                println!(
+                    "Not saved: `{}` already holds this ({})",
+                    response.duplicate_of.as_deref().unwrap_or("?"),
+                    response.duplicate_reason.as_deref().unwrap_or("duplicate")
+                );
             } else {
                 println!(
-                    "Queued in `{}` at `{}` (status={}, attribution={}, target=`{}`)",
+                    "Queued in `{}` at `{}` (attribution={}, target=`{}`)",
                     response.space_id,
-                    response.inbox_path,
-                    response.status,
+                    response.inbox_path.as_deref().unwrap_or("?"),
                     response.attribution,
-                    response.target_path
+                    response.target_path.as_deref().unwrap_or("?")
                 );
+                for path in &response.conflicts_with {
+                    println!("  contradicts `{path}`");
+                }
+                if let Some(path) = &response.refines {
+                    println!("  adds to `{path}` (consider `inbox merge`)");
+                }
+            }
+        }
+        Command::Ingest {
+            space,
+            path,
+            source_kind,
+            source_reference,
+            format,
+            owner_names,
+            force,
+        } => {
+            let from_stdin = path.as_deref().is_none_or(|path| path.as_os_str() == "-");
+            let content = if from_stdin {
+                let mut buffer = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buffer)
+                    .map_err(|error| CliError::Config(format!("unable to read stdin: {error}")))?;
+                buffer
+            } else {
+                let file = path.as_ref().expect("checked above");
+                fs::read_to_string(file).map_err(|error| {
+                    CliError::Config(format!("unable to read `{}`: {error}", file.display()))
+                })?
+            };
+            let source_reference = source_reference.unwrap_or_else(|| match &path {
+                Some(file) if !from_stdin => file
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file.display().to_string()),
+                _ => "stdin".to_owned(),
+            });
+            let response = client
+                .ingest(
+                    &space,
+                    &CliIngestRequest {
+                        source_kind,
+                        source_reference,
+                        format,
+                        content,
+                        captured_at: None,
+                        owner_names,
+                        force,
+                    },
+                )
+                .await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&response)?);
+            } else if response.already_ingested {
+                println!(
+                    "Already ingested (raw {}); pass --force to extract again.",
+                    response.raw_content_id
+                );
+            } else {
+                println!(
+                    "Ingested into `{}` from {} part(s) with {}: {} proposed, {} duplicate(s), {} rejected",
+                    response.space_id,
+                    response.parts,
+                    response.extracted_by.as_deref().unwrap_or("no model"),
+                    response.proposed.len(),
+                    response.duplicates.len(),
+                    response.rejected.len()
+                );
+                for entry in &response.proposed {
+                    println!(
+                        "- `{}` ({}): {}",
+                        entry.inbox_path, entry.entry_type, entry.title
+                    );
+                    for path in &entry.conflicts_with {
+                        println!("    contradicts `{path}`");
+                    }
+                }
+                for duplicate in &response.duplicates {
+                    println!(
+                        "= {} (already in `{}`, {})",
+                        duplicate.title, duplicate.existing_path, duplicate.reason
+                    );
+                }
+                for rejected in &response.rejected {
+                    println!(
+                        "x part {}: {} ({})",
+                        rejected.part,
+                        rejected.title.as_deref().unwrap_or("whole answer"),
+                        rejected.reason
+                    );
+                }
+                for warning in &response.warnings {
+                    println!("! {warning}");
+                }
             }
         }
         Command::Inbox { action } => match action {
@@ -292,6 +440,15 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                             "- `{}` ({}, {}): {}",
                             item.path, item.entry_type, attribution, title
                         );
+                        for quote in &item.quotes {
+                            println!("    > {quote}");
+                        }
+                        for path in &item.conflicts_with {
+                            println!("    contradicts `{path}`");
+                        }
+                        if let Some(path) = &item.refines {
+                            println!("    adds to `{path}`");
+                        }
                     }
                 }
             }
@@ -315,6 +472,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                             body,
                             entry_type,
                             stale_after,
+                            merge_into: None,
                         },
                     )
                     .await?;
@@ -327,6 +485,69 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                         response.final_path,
                         response.status,
                         response.reviewed_by
+                    );
+                    for path in &response.updated_paths {
+                        println!("  now contested: `{path}`");
+                    }
+                }
+            }
+            InboxCommand::Edit {
+                space,
+                inbox_path,
+                destination,
+                title,
+                body,
+                entry_type,
+                stale_after,
+            } => {
+                let response = client
+                    .review_inbox(
+                        &space,
+                        &CliReviewInboxRequest {
+                            inbox_path,
+                            decision: CliReviewDecision::Edit,
+                            destination_path: destination,
+                            title,
+                            body,
+                            entry_type,
+                            stale_after,
+                            merge_into: None,
+                        },
+                    )
+                    .await?;
+                if output_json {
+                    println!("{}", serde_json::to_string_pretty(&response)?);
+                } else {
+                    println!("Edited `{}`", response.final_path);
+                }
+            }
+            InboxCommand::Merge {
+                space,
+                inbox_path,
+                merge_into,
+                body,
+            } => {
+                let response = client
+                    .review_inbox(
+                        &space,
+                        &CliReviewInboxRequest {
+                            inbox_path,
+                            decision: CliReviewDecision::Merge,
+                            destination_path: None,
+                            title: None,
+                            body,
+                            entry_type: None,
+                            stale_after: None,
+                            merge_into: Some(merge_into),
+                        },
+                    )
+                    .await?;
+                if output_json {
+                    println!("{}", serde_json::to_string_pretty(&response)?);
+                } else {
+                    println!(
+                        "Merged `{}` into `{}` (reviewed_by={})",
+                        response.previous_path, response.final_path, response.reviewed_by
                     );
                 }
             }
@@ -342,6 +563,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                             body: None,
                             entry_type: None,
                             stale_after: None,
+                            merge_into: None,
                         },
                     )
                     .await?;
@@ -455,6 +677,47 @@ mod tests {
             review.command,
             Command::Inbox {
                 action: InboxCommand::Accept { .. }
+            }
+        ));
+
+        let ingest = CliArgs::try_parse_from([
+            "memory-cli",
+            "--token",
+            "mem_test_token_12345",
+            "ingest",
+            "--space",
+            "private",
+            "--format",
+            "chat-json",
+            "--owner",
+            "Khachatur",
+            "export.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ingest.command,
+            Command::Ingest {
+                format: CliSourceFormat::ChatJson,
+                ..
+            }
+        ));
+
+        let merge = CliArgs::try_parse_from([
+            "memory-cli",
+            "--token",
+            "mem_test_token_12345",
+            "inbox",
+            "merge",
+            "private",
+            "inbox/standup.md",
+            "--into",
+            "decisions/standup.md",
+        ])
+        .unwrap();
+        assert!(matches!(
+            merge.command,
+            Command::Inbox {
+                action: InboxCommand::Merge { .. }
             }
         ));
     }

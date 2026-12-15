@@ -3,6 +3,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use memory_core::{LifecycleError, SpaceIdError};
 use memory_index::IndexError;
+use memory_ingest::IngestError;
+use memory_llm::LlmError;
 use memory_okf::OkfError;
 use memory_policy::PolicyError;
 use memory_store::StoreError;
@@ -40,6 +42,36 @@ pub enum ServerError {
 
     #[error("configuration error: {0}")]
     Config(String),
+
+    #[error("not configured: {0}")]
+    NotConfigured(String),
+
+    #[error("{0}")]
+    Llm(LlmError),
+}
+
+impl From<LlmError> for ServerError {
+    fn from(error: LlmError) -> Self {
+        match error {
+            LlmError::Unrouted(_) | LlmError::Config(_) => Self::NotConfigured(error.to_string()),
+            other => Self::Llm(other),
+        }
+    }
+}
+
+impl From<IngestError> for ServerError {
+    fn from(error: IngestError) -> Self {
+        match error {
+            IngestError::InvalidSource(reason) | IngestError::InvalidProposal(reason) => {
+                Self::BadRequest(reason)
+            }
+            IngestError::NotConfigured(reason) => Self::NotConfigured(reason),
+            IngestError::Llm(llm_error) => llm_error.into(),
+            IngestError::Store(store_error) => Self::Store(store_error),
+            IngestError::Index(index_error) => Self::Index(index_error),
+            IngestError::Okf(okf_error) => Self::Okf(okf_error),
+        }
+    }
 }
 
 impl ServerError {
@@ -63,6 +95,8 @@ impl ServerError {
             Self::Store(_) | Self::Index(_) | Self::Config(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
             }
+            Self::NotConfigured(_) => (StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
+            Self::Llm(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
         }
     }
 

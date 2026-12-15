@@ -1,0 +1,625 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use memory_core::{ClaimAttribution, SpaceId};
+use memory_index::{IndexStorage, SearchQuery};
+use memory_llm::prompts::{
+    ExtractionContext, OfferedEntry, ProposalRelation, conflict_request, extraction_request,
+    parse_conflict_verdict, parse_extraction,
+};
+use memory_llm::{ChatModel, LlmError, LlmTask, ModelRouter};
+use memory_okf::Document;
+use memory_store::{BatchOperation, EntryPath, RawArchive, SpaceRepository};
+use serde::{Deserialize, Serialize};
+use serde_yaml_ng::Value as YamlValue;
+
+use crate::error::IngestError;
+use crate::inbox::{allocate_inbox_path, keys, resolve_target_path};
+use crate::normalize::{normalize_payload, split_into_parts};
+use crate::proposal::{
+    ExtractionProvenance, Proposal, document_content_hash, proposal_from_extracted,
+};
+use crate::secrets::find_secret;
+use crate::source::SourceInput;
+
+/// Lexical score above which an entry is offered to the conflict judge when
+/// no embedder is configured (raw BM25 of about 4).
+const LEXICAL_NEIGHBOR_THRESHOLD: f64 = 0.5;
+
+fn default_max_part_chars() -> usize {
+    12_000
+}
+fn default_max_parts() -> usize {
+    40
+}
+fn default_max_source_bytes() -> usize {
+    2_000_000
+}
+fn default_duplicate_similarity() -> f64 {
+    0.95
+}
+fn default_related_similarity() -> f64 {
+    0.75
+}
+fn default_max_neighbors() -> usize {
+    4
+}
+fn default_min_confidence() -> f64 {
+    0.5
+}
+
+/// `[ingest]` section of the server configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestSettings {
+    /// Longest text sent to the model in one extraction call.
+    #[serde(default = "default_max_part_chars")]
+    pub max_part_chars: usize,
+    /// Sources needing more parts than this are refused.
+    #[serde(default = "default_max_parts")]
+    pub max_parts: usize,
+    #[serde(default = "default_max_source_bytes")]
+    pub max_source_bytes: usize,
+    /// Cosine similarity at or above which a same-type entry is a duplicate.
+    #[serde(default = "default_duplicate_similarity")]
+    pub duplicate_similarity: f64,
+    /// Cosine similarity at or above which an entry goes to the conflict judge.
+    #[serde(default = "default_related_similarity")]
+    pub related_similarity: f64,
+    /// Most existing entries offered to the conflict judge per proposal.
+    #[serde(default = "default_max_neighbors")]
+    pub max_neighbors: usize,
+    /// Extracted items the model is less sure of are dropped.
+    #[serde(default = "default_min_confidence")]
+    pub min_confidence: f64,
+}
+
+impl Default for IngestSettings {
+    fn default() -> Self {
+        Self {
+            max_part_chars: default_max_part_chars(),
+            max_parts: default_max_parts(),
+            max_source_bytes: default_max_source_bytes(),
+            duplicate_similarity: default_duplicate_similarity(),
+            related_similarity: default_related_similarity(),
+            max_neighbors: default_max_neighbors(),
+            min_confidence: default_min_confidence(),
+        }
+    }
+}
+
+/// The space a batch of proposals goes to.
+pub struct SpaceTarget<'a> {
+    pub space_id: &'a SpaceId,
+    pub repository: &'a SpaceRepository,
+    /// Sensitive spaces use only the `sensitive` model route, for extraction
+    /// and for conflict checks alike.
+    pub sensitive: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IngestOptions {
+    /// Names the owner goes by in the source, to attribute statements.
+    pub owner_names: Vec<String>,
+    /// Extract again even if entries already cite this raw payload.
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProposedEntry {
+    pub inbox_path: String,
+    pub target_path: String,
+    pub entry_type: String,
+    pub title: String,
+    pub attribution: ClaimAttribution,
+    pub conflicts_with: Vec<String>,
+    pub refines: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateReason {
+    /// Same type, title and body (ignoring case and spacing).
+    ExactMatch,
+    /// Embedding similarity above `duplicate_similarity`.
+    SimilarEntry,
+    /// The conflict judge found it says nothing new.
+    JudgedDuplicate,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateEntry {
+    pub entry_type: String,
+    pub title: String,
+    pub existing_path: String,
+    pub reason: DuplicateReason,
+    pub similarity: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RejectedItem {
+    /// 1-based part of the source the item came from.
+    pub part: usize,
+    pub title: Option<String>,
+    pub reason: String,
+    /// The model's answer, when the whole answer was unusable.
+    pub raw_output: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProposalBatchReport {
+    pub proposed: Vec<ProposedEntry>,
+    pub duplicates: Vec<DuplicateEntry>,
+    /// Problems that did not stop the batch, such as a failed conflict check.
+    pub warnings: Vec<String>,
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestReport {
+    pub raw_content_id: String,
+    /// The identical payload was archived before.
+    pub raw_already_archived: bool,
+    /// Entries already cite this payload, so extraction was skipped.
+    pub already_ingested: bool,
+    pub parts: usize,
+    pub extracted_by: Option<String>,
+    pub proposed: Vec<ProposedEntry>,
+    pub duplicates: Vec<DuplicateEntry>,
+    pub rejected: Vec<RejectedItem>,
+    pub warnings: Vec<String>,
+    pub commit: Option<String>,
+}
+
+/// normalize → archive raw → extract with source quotes → dedupe (hash, then
+/// embeddings) → conflict check → one inbox commit per source.
+pub struct IngestPipeline {
+    raw_archive: Option<Arc<RawArchive>>,
+    router: ModelRouter,
+    index: Arc<dyn IndexStorage>,
+    settings: IngestSettings,
+    space_locks: Mutex<BTreeMap<SpaceId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+struct Neighbor {
+    path: EntryPath,
+    similarity: Option<f64>,
+}
+
+impl IngestPipeline {
+    pub fn new(
+        raw_archive: Option<Arc<RawArchive>>,
+        router: ModelRouter,
+        index: Arc<dyn IndexStorage>,
+        settings: IngestSettings,
+    ) -> Self {
+        Self {
+            raw_archive,
+            router,
+            index,
+            settings,
+            space_locks: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn router(&self) -> &ModelRouter {
+        &self.router
+    }
+
+    pub fn settings(&self) -> &IngestSettings {
+        &self.settings
+    }
+
+    /// Embeds one text with the configured embedder, if any.
+    pub async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>, IngestError> {
+        let Some(embedder) = self.router.embedder() else {
+            return Ok(None);
+        };
+        let mut vectors = embedder.embed_batch(&[text.to_owned()]).await?;
+        Ok(vectors.pop())
+    }
+
+    /// Serializes writers per space, so concurrent batches never pick the same
+    /// inbox path or miss each other's duplicates.
+    pub fn space_lock(&self, space_id: &SpaceId) -> Arc<tokio::sync::Mutex<()>> {
+        self.space_locks
+            .lock()
+            .expect("space lock map poisoned")
+            .entry(space_id.clone())
+            .or_default()
+            .clone()
+    }
+
+    pub async fn ingest_source(
+        &self,
+        target: &SpaceTarget<'_>,
+        author: &str,
+        source: SourceInput,
+        options: &IngestOptions,
+    ) -> Result<IngestReport, IngestError> {
+        if source.payload.len() > self.settings.max_source_bytes {
+            return Err(IngestError::InvalidSource(format!(
+                "source is {} bytes; the limit is {}",
+                source.payload.len(),
+                self.settings.max_source_bytes
+            )));
+        }
+        let text = normalize_payload(source.format, &source.payload)?;
+        if text.trim().is_empty() {
+            return Err(IngestError::InvalidSource("source has no text".to_owned()));
+        }
+        if let Some(kind) = find_secret(&text) {
+            return Err(IngestError::InvalidSource(format!(
+                "source contains what looks like a {kind}; remove it before ingesting"
+            )));
+        }
+        let parts = split_into_parts(&text, self.settings.max_part_chars);
+        if parts.len() > self.settings.max_parts {
+            return Err(IngestError::InvalidSource(format!(
+                "source needs {} parts; the limit is {}",
+                parts.len(),
+                self.settings.max_parts
+            )));
+        }
+        let archive = self.raw_archive.as_ref().ok_or_else(|| {
+            IngestError::NotConfigured("`raw_archive_path` is not set".to_owned())
+        })?;
+        let model = self.router.chat_model(if target.sensitive {
+            LlmTask::Sensitive
+        } else {
+            LlmTask::Extract
+        })?;
+
+        let stored = archive.store_at(
+            &source.source_kind,
+            &source.source_reference,
+            &source.payload,
+            source.captured_at,
+        )?;
+        let raw_source = format!("raw:{}", stored.metadata.content_id);
+        let mut report = IngestReport {
+            raw_content_id: stored.metadata.content_id.to_string(),
+            raw_already_archived: stored.deduplicated,
+            already_ingested: false,
+            parts: parts.len(),
+            extracted_by: None,
+            proposed: Vec::new(),
+            duplicates: Vec::new(),
+            rejected: Vec::new(),
+            warnings: Vec::new(),
+            commit: None,
+        };
+        if !options.force && space_cites_source(target.repository, &raw_source)? {
+            report.already_ingested = true;
+            return Ok(report);
+        }
+
+        let source_label = source.source_label();
+        let sources = vec![raw_source, source_label.clone()];
+        let provider_name = model
+            .describe()
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let mut proposals = Vec::new();
+        for (part_index, part_text) in parts.iter().enumerate() {
+            let request = extraction_request(&ExtractionContext {
+                owner_names: &options.owner_names,
+                source_label: &source_label,
+                captured_on: source.captured_at.date_naive(),
+                part_number: part_index + 1,
+                part_count: parts.len(),
+                text: part_text,
+            });
+            let response = model.complete(&request).await?;
+            let extracted_by = format!("{provider_name}/{}", response.model);
+            report.extracted_by = Some(extracted_by.clone());
+            let items = match parse_extraction(&response.text) {
+                Ok(items) => items,
+                Err(LlmError::InvalidOutput { reason, raw_output }) => {
+                    report.rejected.push(RejectedItem {
+                        part: part_index + 1,
+                        title: None,
+                        reason,
+                        raw_output: Some(raw_output.chars().take(2_000).collect()),
+                    });
+                    continue;
+                }
+                Err(other) => return Err(other.into()),
+            };
+            let provenance = ExtractionProvenance {
+                part_text,
+                owner_names: &options.owner_names,
+                sources: &sources,
+                extracted_by: &extracted_by,
+                min_confidence: self.settings.min_confidence,
+            };
+            for item in items {
+                let title = item.title.clone();
+                match proposal_from_extracted(item, &provenance) {
+                    Ok(proposal) => proposals.push(proposal),
+                    Err(reason) => report.rejected.push(RejectedItem {
+                        part: part_index + 1,
+                        title: Some(title),
+                        reason,
+                        raw_output: None,
+                    }),
+                }
+            }
+        }
+
+        let commit_message = format!(
+            "Ingest {source_label}: {} proposal(s) by {author}",
+            proposals.len()
+        );
+        let batch = self
+            .propose_batch(target, author, proposals, &commit_message)
+            .await?;
+        report.proposed = batch.proposed;
+        report.duplicates = batch.duplicates;
+        report.warnings = batch.warnings;
+        report.commit = batch.commit;
+        Ok(report)
+    }
+
+    /// Dedupes and conflict-checks proposals, then writes the survivors to
+    /// the inbox in a single commit and indexes them.
+    pub async fn propose_batch(
+        &self,
+        target: &SpaceTarget<'_>,
+        author: &str,
+        proposals: Vec<Proposal>,
+        commit_message: &str,
+    ) -> Result<ProposalBatchReport, IngestError> {
+        let mut report = ProposalBatchReport::default();
+        if proposals.is_empty() {
+            return Ok(report);
+        }
+        let space_lock = self.space_lock(target.space_id);
+        let _guard = space_lock.lock().await;
+
+        let existing: BTreeMap<EntryPath, Document> =
+            target.repository.read_all_entries()?.into_iter().collect();
+        let mut known_hashes: BTreeMap<String, EntryPath> = existing
+            .iter()
+            .map(|(path, document)| (document_content_hash(document), path.clone()))
+            .collect();
+        let judge = self
+            .router
+            .chat_model(if target.sensitive {
+                LlmTask::Sensitive
+            } else {
+                LlmTask::ConflictCheck
+            })
+            .ok();
+
+        let mut reserved_paths = BTreeSet::new();
+        let mut operations = Vec::new();
+        let mut written = Vec::new();
+        for mut proposal in proposals {
+            proposal.normalize_and_check()?;
+            let content_hash = proposal.content_hash();
+            if let Some(existing_path) = known_hashes.get(&content_hash) {
+                report.duplicates.push(DuplicateEntry {
+                    entry_type: proposal.entry_type,
+                    title: proposal.title,
+                    existing_path: existing_path.to_string(),
+                    reason: DuplicateReason::ExactMatch,
+                    similarity: None,
+                });
+                continue;
+            }
+
+            // Without a vector the proposal still gets exact and lexical checks.
+            let embedding = match self.embed(&proposal.embedding_input()).await {
+                Ok(embedding) => embedding,
+                Err(error) => {
+                    report.warnings.push(format!(
+                        "embedding skipped for `{}`: {error}",
+                        proposal.title
+                    ));
+                    None
+                }
+            };
+            let neighbors = self
+                .neighbors(target.space_id, &proposal, embedding.as_deref())
+                .await?;
+            let same_type_match = neighbors.iter().find(|neighbor| {
+                neighbor
+                    .similarity
+                    .is_some_and(|similarity| similarity >= self.settings.duplicate_similarity)
+                    && existing.get(&neighbor.path).is_some_and(|document| {
+                        document.frontmatter.entry_type == proposal.entry_type
+                    })
+            });
+            if let Some(neighbor) = same_type_match {
+                report.duplicates.push(DuplicateEntry {
+                    entry_type: proposal.entry_type,
+                    title: proposal.title,
+                    existing_path: neighbor.path.to_string(),
+                    reason: DuplicateReason::SimilarEntry,
+                    similarity: neighbor.similarity,
+                });
+                continue;
+            }
+
+            let mut conflicts_with = Vec::new();
+            let mut refines = None;
+            let offered: Vec<(&EntryPath, &Document)> = neighbors
+                .iter()
+                .filter_map(|neighbor| {
+                    existing.get_key_value(&neighbor.path).filter(|_| {
+                        neighbor
+                            .similarity
+                            .is_none_or(|similarity| similarity >= self.settings.related_similarity)
+                    })
+                })
+                .take(self.settings.max_neighbors)
+                .collect();
+            if let (Some(judge), false) = (&judge, offered.is_empty()) {
+                match judge_proposal(judge.as_ref(), &proposal, &offered).await {
+                    Ok((ProposalRelation::Duplicate, Some(path))) => {
+                        report.duplicates.push(DuplicateEntry {
+                            entry_type: proposal.entry_type,
+                            title: proposal.title,
+                            existing_path: path.to_string(),
+                            reason: DuplicateReason::JudgedDuplicate,
+                            similarity: None,
+                        });
+                        continue;
+                    }
+                    Ok((ProposalRelation::Contradicts, Some(path))) => {
+                        conflicts_with.push(path.to_string());
+                    }
+                    Ok((ProposalRelation::Refines, Some(path))) => {
+                        refines = Some(path.to_string());
+                    }
+                    Ok(_) => {}
+                    Err(error) => report.warnings.push(format!(
+                        "conflict check skipped for `{}`: {error}",
+                        proposal.title
+                    )),
+                }
+            }
+
+            let target_path = resolve_target_path(
+                &proposal.entry_type,
+                &proposal.title,
+                proposal.target_path.as_deref(),
+            )?;
+            let inbox_path = allocate_inbox_path(target.repository, &target_path, &reserved_paths)?;
+            reserved_paths.insert(inbox_path.clone());
+
+            let mut document = proposal.to_inbox_document(author, target_path.as_str());
+            if !conflicts_with.is_empty() {
+                document.frontmatter.extra.insert(
+                    keys::CONFLICTS_WITH.to_owned(),
+                    YamlValue::Sequence(
+                        conflicts_with
+                            .iter()
+                            .map(|path| YamlValue::String(path.clone()))
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(refined_path) = &refines {
+                document.frontmatter.extra.insert(
+                    keys::REFINES.to_owned(),
+                    YamlValue::String(refined_path.clone()),
+                );
+            }
+
+            known_hashes.insert(content_hash, inbox_path.clone());
+            report.proposed.push(ProposedEntry {
+                inbox_path: inbox_path.to_string(),
+                target_path: target_path.to_string(),
+                entry_type: proposal.entry_type.clone(),
+                title: proposal.title.clone(),
+                attribution: proposal.attribution,
+                conflicts_with,
+                refines,
+            });
+            operations.push(BatchOperation::Write {
+                path: inbox_path.clone(),
+                document: document.clone(),
+            });
+            written.push((inbox_path, document, embedding));
+        }
+
+        if let Some(commit_id) = target.repository.apply_batch(&operations, commit_message)? {
+            report.commit = Some(commit_id.to_string());
+        }
+        for (path, document, embedding) in &written {
+            self.index
+                .index_entry(target.space_id, path, document, embedding.as_deref())
+                .await?;
+        }
+        Ok(report)
+    }
+
+    /// Existing entries closest to the proposal: by embedding when available,
+    /// otherwise by strong lexical overlap with the title.
+    async fn neighbors(
+        &self,
+        space_id: &SpaceId,
+        proposal: &Proposal,
+        embedding: Option<&[f32]>,
+    ) -> Result<Vec<Neighbor>, IngestError> {
+        let mut query = SearchQuery::new(vec![space_id.clone()], "", Utc::now().date_naive());
+        query.include_inbox = true;
+        query.limit = self.settings.max_neighbors.max(1) * 3;
+        match embedding {
+            Some(vector) => query.query_embedding = Some(vector.to_vec()),
+            None => query.text = proposal.title.clone(),
+        }
+        let hits = self.index.search(&query).await?;
+        let mut neighbors: Vec<Neighbor> = match embedding {
+            Some(_) => hits
+                .into_iter()
+                .filter_map(|hit| {
+                    hit.breakdown.vector_similarity.map(|similarity| Neighbor {
+                        path: hit.path,
+                        similarity: Some(similarity),
+                    })
+                })
+                .collect(),
+            None => hits
+                .into_iter()
+                .filter(|hit| hit.breakdown.normalized_lexical >= LEXICAL_NEIGHBOR_THRESHOLD)
+                .map(|hit| Neighbor {
+                    path: hit.path,
+                    similarity: None,
+                })
+                .collect(),
+        };
+        neighbors.sort_by(|left, right| {
+            right
+                .similarity
+                .unwrap_or(0.0)
+                .total_cmp(&left.similarity.unwrap_or(0.0))
+        });
+        Ok(neighbors)
+    }
+}
+
+async fn judge_proposal<'a>(
+    judge: &dyn ChatModel,
+    proposal: &Proposal,
+    offered: &[(&'a EntryPath, &'a Document)],
+) -> Result<(ProposalRelation, Option<&'a EntryPath>), LlmError> {
+    let offered_entries: Vec<OfferedEntry<'_>> = offered
+        .iter()
+        .map(|(path, document)| OfferedEntry {
+            entry_type: &document.frontmatter.entry_type,
+            title: document
+                .frontmatter
+                .title
+                .as_deref()
+                .unwrap_or(path.as_str()),
+            body: &document.body,
+        })
+        .collect();
+    let request = conflict_request(
+        &OfferedEntry {
+            entry_type: &proposal.entry_type,
+            title: &proposal.title,
+            body: &proposal.body,
+        },
+        &offered_entries,
+    );
+    let response = judge.complete(&request).await?;
+    let verdict = parse_conflict_verdict(&response.text, offered.len())?;
+    let path = verdict.entry_index.map(|index| offered[index].0);
+    Ok((verdict.relation, path))
+}
+
+fn space_cites_source(repository: &SpaceRepository, source: &str) -> Result<bool, IngestError> {
+    Ok(repository.read_all_entries()?.iter().any(|(_, document)| {
+        document
+            .frontmatter
+            .sources
+            .iter()
+            .any(|cited| cited == source)
+    }))
+}

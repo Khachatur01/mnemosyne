@@ -577,7 +577,8 @@ impl IndexStorage for TursoIndex {
             for (entry_path, document) in entries {
                 let vector = match embedder {
                     Some(provider) => {
-                        Some(provider.embed(&embedding_input_for_document(&document))?)
+                        let input = embedding_input_for_document(&document);
+                        Some(provider.embed(&input).await?)
                     }
                     None => None,
                 };

@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use memory_core::{ClaimAttribution, SpaceId};
+use memory_ingest::{DuplicateReason, IngestReport, SourceFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -82,17 +83,34 @@ pub struct WriteInboxRequest {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WriteInboxResponse {
-    pub space_id: SpaceId,
-    pub inbox_path: String,
-    pub target_path: String,
-    pub status: String,
-    pub attribution: ClaimAttribution,
-    pub sources: Vec<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalOutcome {
+    /// Written to the inbox for review.
+    Proposed,
+    /// Not written: the space already holds this knowledge.
+    Duplicate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteInboxResponse {
+    pub space_id: SpaceId,
+    pub outcome: ProposalOutcome,
+    pub inbox_path: Option<String>,
+    pub target_path: Option<String>,
+    pub attribution: ClaimAttribution,
+    pub sources: Vec<String>,
+    /// For a duplicate: the existing entry that already says this.
+    pub duplicate_of: Option<String>,
+    pub duplicate_reason: Option<DuplicateReason>,
+    /// Existing entries the proposal contradicts.
+    pub conflicts_with: Vec<String>,
+    /// Existing entry the proposal adds to; a candidate for `merge`.
+    pub refines: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboxItemView {
     pub path: String,
     pub target_path: Option<String>,
@@ -102,10 +120,18 @@ pub struct InboxItemView {
     pub author: Option<String>,
     pub sources: Vec<String>,
     pub stale_after: Option<NaiveDate>,
+    pub due: Option<NaiveDate>,
+    /// Verbatim source passages supporting an extracted proposal.
+    pub quotes: Vec<String>,
+    pub speaker: Option<String>,
+    pub confidence: Option<f64>,
+    pub extracted_by: Option<String>,
+    pub conflicts_with: Vec<String>,
+    pub refines: Option<String>,
     pub body: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListInboxResponse {
     pub space_id: SpaceId,
     pub items: Vec<InboxItemView>,
@@ -114,8 +140,14 @@ pub struct ListInboxResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewDecision {
+    /// Promote to the target path, applying any edits.
     Accept,
+    /// Archive without promoting.
     Reject,
+    /// Change the proposal and keep it in the inbox.
+    Edit,
+    /// Fold the proposal into the existing entry at `merge_into`.
+    Merge,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +164,9 @@ pub struct ReviewInboxRequest {
     pub entry_type: Option<String>,
     #[serde(default)]
     pub stale_after: Option<NaiveDate>,
+    /// Existing entry to merge into (`merge` only).
+    #[serde(default)]
+    pub merge_into: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +176,35 @@ pub struct ReviewInboxResponse {
     pub final_path: String,
     pub status: String,
     pub reviewed_by: String,
+    /// Other entries the review changed (contested entries, the archived proposal).
+    pub updated_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestRequest {
+    /// Where the material came from, such as `telegram` or `chat-export`.
+    pub source_kind: String,
+    /// Locator inside that source, such as `chat-42/messages-100-180`.
+    pub source_reference: String,
+    #[serde(default)]
+    pub format: SourceFormat,
+    /// The raw text (or JSON transcript for `chat-json`).
+    pub content: String,
+    #[serde(default)]
+    pub captured_at: Option<DateTime<Utc>>,
+    /// Overrides the space's configured `owner_names` for this source.
+    #[serde(default)]
+    pub owner_names: Vec<String>,
+    /// Extract again even if entries already cite this exact payload.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestResponse {
+    pub space_id: SpaceId,
+    #[serde(flatten)]
+    pub report: IngestReport,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

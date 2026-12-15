@@ -12,12 +12,15 @@ Entry point for agents working in this repository.
 - `memory-core` and `memory-okf` do no I/O beyond what their names say; keep framework code out of them.
 - Reading OKF is permissive: unknown frontmatter keys must survive a round trip.
 - Never write outside a space root: entry paths go through `EntryPath`.
+- Model output is untrusted: source text is fenced with a nonce, extracted items need a verbatim quote, and the conflict judge may only name entries it was offered.
+- Tests never call real model providers: use `ScriptedChatModel`, `HashingEmbedder`, or a loopback fake server.
 
 ## Status
 - M0 complete: `memory-core` (lifecycle, spaces, claim attribution, entry kinds), `memory-okf` (permissive parse/render, property tests, wikilinks), `memory-store` (git-backed space, batch commits, archive, `hard_forget` history + ODB rewrite, external `RawArchive`), and hermetic `nix flake check` (`deploy/workspace-check.nix`).
 - M1 complete: `memory-index` backed by embedded `turso` (`TursoIndex` behind `IndexStorage`), explicit SQL migrations (`migrations/0001_initial_index.sql`), space rebuilds with git revision watermarks, BM25 + dense vector hybrid search with lifecycle & `stale_after` freshness weighting, and wikilink/backlink graph queries.
 - M2 complete: `memory-policy` (hashed/scoped/revocable tokens, space roles `owner`/`editor`/`reader`/`agent-only`, Turso audit log in `migrations/0002_policy_and_audit.sql`), `memory-server` (REST API + MCP Streamable HTTP over `/mcp`), `memory-cli` (REST client & CLI), and `deploy/package.nix`.
-- Next: M3 (`memory-llm`, `memory-ingest`: raw archive -> normalize -> LLM extraction with source quotes -> hash & semantic dedupe -> conflict marking -> inbox merge/review).
+- M3 complete: `memory-llm` (task -> provider router: Anthropic, OpenAI-compatible/Ollama, offline hashing embedder; extraction and conflict-check prompts), `memory-ingest` (secret scan, normalize, raw archive, extraction with verified source quotes, hash + embedding dedupe, conflict judge, one inbox commit per source), review `accept`/`edit`/`merge`/`reject` with `contested` marking, REST/MCP `ingest`, CLI `ingest`.
+- Next: M4 (commitment due dates, scheduler emitting reminder events, `memory-notify` delivery trait).
 
 ## Validation
 ```bash

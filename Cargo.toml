@@ -4,6 +4,8 @@ members = [
   "crates/memory-okf",
   "crates/memory-store",
   "crates/memory-index",
+  "crates/memory-llm",
+  "crates/memory-ingest",
   "crates/memory-policy",
   "crates/memory-server",
   "crates/memory-cli",
@@ -29,7 +31,7 @@ sha2 = "0.10"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
 turso = { version = "0.8.4", default-features = false }
 
@@ -37,6 +39,8 @@ memory-core = { path = "crates/memory-core" }
 memory-okf = { path = "crates/memory-okf" }
 memory-store = { path = "crates/memory-store" }
 memory-index = { path = "crates/memory-index" }
+memory-llm = { path = "crates/memory-llm" }
+memory-ingest = { path = "crates/memory-ingest" }
 memory-policy = { path = "crates/memory-policy" }
 memory-server = { path = "crates/memory-server" }
 memory-cli = { path = "crates/memory-cli" }

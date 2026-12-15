@@ -8,9 +8,9 @@ use memory_core::SpaceId;
 use serde_json::json;
 
 use crate::api_types::{
-    CommitmentsQueryParams, EntryView, ListCommitmentsResponse, ListInboxResponse,
-    ReviewInboxRequest, ReviewInboxResponse, SearchRequest, SearchResponse, WriteInboxRequest,
-    WriteInboxResponse,
+    CommitmentsQueryParams, EntryView, IngestRequest, IngestResponse, ListCommitmentsResponse,
+    ListInboxResponse, ProposalOutcome, ReviewInboxRequest, ReviewInboxResponse, SearchRequest,
+    SearchResponse, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::error::ServerError;
 use crate::service::MemoryService;
@@ -42,6 +42,7 @@ pub fn rest_routes() -> Router<Arc<MemoryService>> {
             "/v1/spaces/{space_id}/inbox/review",
             post(handle_review_inbox),
         )
+        .route("/v1/spaces/{space_id}/ingest", post(handle_ingest))
         .route("/v1/commitments", get(handle_list_commitments))
         .route(
             "/v1/spaces/{space_id}/commitments",
@@ -82,7 +83,22 @@ async fn handle_write_inbox(
 ) -> Result<(StatusCode, Json<WriteInboxResponse>), ServerError> {
     let token = extract_bearer_token(&headers);
     let response = service.write_inbox(token, &space_id, request).await?;
-    Ok((StatusCode::CREATED, Json(response)))
+    let status = match response.outcome {
+        ProposalOutcome::Proposed => StatusCode::CREATED,
+        ProposalOutcome::Duplicate => StatusCode::OK,
+    };
+    Ok((status, Json(response)))
+}
+
+async fn handle_ingest(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Path(space_id): Path<String>,
+    Json(request): Json<IngestRequest>,
+) -> Result<Json<IngestResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let response = service.ingest(token, &space_id, request).await?;
+    Ok(Json(response))
 }
 
 async fn handle_list_inbox(

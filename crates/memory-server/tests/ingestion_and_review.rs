@@ -1,0 +1,505 @@
+//! M3 over HTTP: ingest → inbox with quotes → dedupe → conflict marking →
+//! review (accept into `contested`, merge, edit), with scripted models.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use memory_cli::{
+    CliIngestRequest, CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest,
+    CliSourceFormat, CliWriteInboxRequest, MemoryRestClient,
+};
+use memory_core::SpaceId;
+use memory_ingest::IngestSettings;
+use memory_llm::{HashingEmbedder, LlmTask, ModelRouter, ScriptedChatModel};
+use memory_okf::{Document, Frontmatter};
+use memory_policy::{Operation, PrincipalKind, SpaceRole};
+use memory_server::{
+    MembershipConfig, MemoryService, PrincipalConfig, ServerConfig, SpaceConfig, TokenConfig,
+    build_router,
+};
+use memory_store::{Committer, EntryPath, SpaceRepository};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+const OWNER_TOKEN: &str = "mem_owner_private_secret_0001";
+const AGENT_TOKEN: &str = "mem_agent_private_secret_0002";
+
+struct TestServer {
+    base_url: String,
+    service: Arc<MemoryService>,
+    extractor: Arc<ScriptedChatModel>,
+    judge: Arc<ScriptedChatModel>,
+    _directory: tempfile::TempDir,
+}
+
+fn active(entry_type: &str, title: &str, body: &str) -> Document {
+    let mut frontmatter = Frontmatter::new(entry_type);
+    frontmatter.title = Some(title.to_owned());
+    frontmatter.status = Some("active".to_owned());
+    frontmatter.sources = vec!["seed:fixture".to_owned()];
+    Document::new(frontmatter, body)
+}
+
+async fn start() -> TestServer {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let private = SpaceId::new("private").unwrap();
+    let health = SpaceId::new("health").unwrap();
+    let private_path = root.join("spaces/private");
+    {
+        let repository =
+            SpaceRepository::init_or_open(&private_path, Committer::default()).unwrap();
+        for (path, document) in [
+            (
+                "decisions/standup-day.md",
+                active(
+                    "decision",
+                    "Team standup day",
+                    "The team standup happens every Monday at 10:00.\n",
+                ),
+            ),
+            (
+                "projects/atlas.md",
+                active(
+                    "project",
+                    "Atlas launch",
+                    "Atlas launches in March with the billing module.\n",
+                ),
+            ),
+        ] {
+            repository
+                .write(&EntryPath::new(path).unwrap(), &document, "seed")
+                .unwrap();
+        }
+    }
+
+    let token = |id: &str, principal: &str, raw: &str, operations| TokenConfig {
+        id: id.to_owned(),
+        principal: principal.to_owned(),
+        description: None,
+        token_hash: None,
+        token_file: None,
+        raw_token: Some(raw.to_owned()),
+        spaces: BTreeSet::from([private.clone(), health.clone()]),
+        operations,
+    };
+    let config = ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        index_db_path: root.join("state/index.turso"),
+        policy_db_path: root.join("state/policy.turso"),
+        raw_archive_path: Some(root.join("state/raw")),
+        committer_name: "memory-test".to_owned(),
+        committer_email: "memory-test@localhost".to_owned(),
+        spaces: vec![
+            SpaceConfig {
+                id: private.clone(),
+                path: private_path,
+                sensitive: false,
+                owner_names: vec!["Khachatur".to_owned()],
+            },
+            SpaceConfig {
+                id: health.clone(),
+                path: root.join("spaces/health"),
+                sensitive: true,
+                owner_names: Vec::new(),
+            },
+        ],
+        principals: vec![
+            PrincipalConfig {
+                id: "khachatur".to_owned(),
+                display_name: "Khachatur".to_owned(),
+                kind: PrincipalKind::User,
+            },
+            PrincipalConfig {
+                id: "assistant".to_owned(),
+                display_name: "Assistant".to_owned(),
+                kind: PrincipalKind::Agent,
+            },
+        ],
+        memberships: [&private, &health]
+            .into_iter()
+            .flat_map(|space| {
+                [
+                    MembershipConfig {
+                        space: space.clone(),
+                        principal: "khachatur".to_owned(),
+                        role: SpaceRole::Owner,
+                    },
+                    MembershipConfig {
+                        space: space.clone(),
+                        principal: "assistant".to_owned(),
+                        role: SpaceRole::AgentOnly,
+                    },
+                ]
+            })
+            .collect(),
+        tokens: vec![
+            token("tok-owner", "khachatur", OWNER_TOKEN, Operation::all()),
+            token(
+                "tok-agent",
+                "assistant",
+                AGENT_TOKEN,
+                Operation::editor_default(),
+            ),
+        ],
+        llm: Default::default(),
+        ingest: IngestSettings {
+            duplicate_similarity: 0.97,
+            related_similarity: 0.3,
+            ..IngestSettings::default()
+        },
+    };
+
+    let extractor = Arc::new(ScriptedChatModel::new("scripted", []));
+    let judge = Arc::new(ScriptedChatModel::new("judge", []));
+    let router = ModelRouter::default()
+        .with_chat_model(LlmTask::Extract, extractor.clone())
+        .with_chat_model(LlmTask::ConflictCheck, judge.clone())
+        .with_embedder(Arc::new(HashingEmbedder::new(512)));
+    let service = Arc::new(
+        MemoryService::from_config_with_models(&config, router)
+            .await
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = build_router(service.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    TestServer {
+        base_url: format!("http://{address}"),
+        service,
+        extractor,
+        judge,
+        _directory: directory,
+    }
+}
+
+fn review(inbox_path: &str, decision: CliReviewDecision) -> CliReviewInboxRequest {
+    CliReviewInboxRequest {
+        inbox_path: inbox_path.to_owned(),
+        decision,
+        destination_path: None,
+        title: None,
+        body: None,
+        entry_type: None,
+        stale_after: None,
+        merge_into: None,
+    }
+}
+
+fn remember(entry_type: &str, title: &str, body: &str) -> CliWriteInboxRequest {
+    CliWriteInboxRequest {
+        entry_type: entry_type.to_owned(),
+        title: title.to_owned(),
+        body: body.to_owned(),
+        attribution: None,
+        sources: vec!["chat:session-9".to_owned()],
+        target_path: None,
+        stale_after: None,
+        due: None,
+        extra: Default::default(),
+    }
+}
+
+const NOTES: &str = "Call with Aram, 14 Dec.\n\nAram: I'll send the pitch deck by Friday.\nKhachatur: I prefer the demo on the ephen VPS.\n";
+
+#[tokio::test]
+async fn ingest_extracts_quoted_proposals_once() {
+    let server = start().await;
+    let private = SpaceId::new("private").unwrap();
+    let agent = MemoryRestClient::new(&server.base_url, AGENT_TOKEN).unwrap();
+    server.extractor.push_answer(
+        json!({ "items": [
+            {
+                "entry_type": "commitment",
+                "title": "Aram sends the pitch deck",
+                "body": "Aram will send the pitch deck by Friday.",
+                "attribution": "stated-by-other",
+                "speaker": "Aram",
+                "quotes": ["I'll send the pitch deck by Friday."],
+                "due": "2026-12-18",
+                "stale_after": null,
+                "confidence": 0.9
+            },
+            {
+                "entry_type": "preference",
+                "title": "Demo on the ephen VPS",
+                "body": "Khachatur prefers hosting the demo on the ephen VPS.",
+                "attribution": "stated-by-other",
+                "speaker": "Khachatur",
+                "quotes": ["I prefer the demo on the ephen VPS."],
+                "due": null,
+                "stale_after": null,
+                "confidence": 0.85
+            }
+        ]})
+        .to_string(),
+    );
+
+    let request = CliIngestRequest {
+        source_kind: "notes".to_owned(),
+        source_reference: "call-aram-2026-12-14.md".to_owned(),
+        format: CliSourceFormat::Markdown,
+        content: NOTES.to_owned(),
+        captured_at: None,
+        owner_names: Vec::new(),
+        force: false,
+    };
+    // An agent-only principal may ingest: it only writes to the inbox.
+    let report = agent.ingest(&private, &request).await.unwrap();
+    assert_eq!(report.proposed.len(), 2, "{report:#?}");
+    assert!(report.rejected.is_empty());
+    assert!(report.commit.is_some());
+    // The space's configured owner name corrects the model's attribution.
+    assert_eq!(report.proposed[1].attribution.as_str(), "stated-by-owner");
+    assert!(
+        server.extractor.requests()[0]
+            .user
+            .contains("Owner: Khachatur")
+    );
+
+    let owner = MemoryRestClient::new(&server.base_url, OWNER_TOKEN).unwrap();
+    let inbox = owner.list_inbox(&private).await.unwrap();
+    let deck = inbox
+        .items
+        .iter()
+        .find(|item| item.path == "inbox/aram-sends-the-pitch-deck.md")
+        .unwrap();
+    assert_eq!(deck.quotes, ["I'll send the pitch deck by Friday."]);
+    assert_eq!(deck.extracted_by.as_deref(), Some("scripted/scripted"));
+    assert_eq!(
+        deck.due.map(|date| date.to_string()).as_deref(),
+        Some("2026-12-18")
+    );
+    assert!(
+        deck.sources
+            .contains(&"notes:call-aram-2026-12-14.md".to_owned())
+    );
+    assert!(
+        deck.sources
+            .iter()
+            .any(|source| source == &format!("raw:{}", report.raw_content_id))
+    );
+
+    let again = agent.ingest(&private, &request).await.unwrap();
+    assert!(again.already_ingested);
+    assert_eq!(server.extractor.requests().len(), 1);
+
+    // A sensitive space has no `sensitive` route here: refused, not sent to
+    // the general extraction model.
+    let health = SpaceId::new("health").unwrap();
+    let refused = owner.ingest(&health, &request).await.unwrap_err();
+    assert_eq!(refused.http_status(), Some(503));
+    assert_eq!(server.extractor.requests().len(), 1);
+
+    // Secrets never reach the archive or the repository.
+    let mut leaky = request.clone();
+    leaky.content = "token ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_owned();
+    assert_eq!(
+        owner
+            .ingest(&private, &leaky)
+            .await
+            .unwrap_err()
+            .http_status(),
+        Some(400)
+    );
+}
+
+#[tokio::test]
+async fn duplicates_contradictions_merges_and_edits() {
+    let server = start().await;
+    let private = SpaceId::new("private").unwrap();
+    let agent = MemoryRestClient::new(&server.base_url, AGENT_TOKEN).unwrap();
+    let owner = MemoryRestClient::new(&server.base_url, OWNER_TOKEN).unwrap();
+
+    // Re-remembering an existing fact is reported, not queued.
+    let duplicate = agent
+        .write_inbox(
+            &private,
+            &remember(
+                "decision",
+                "Team standup day",
+                "The team  standup happens every monday at 10:00.",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate.outcome, CliProposalOutcome::Duplicate);
+    assert_eq!(
+        duplicate.duplicate_of.as_deref(),
+        Some("decisions/standup-day.md")
+    );
+    assert_eq!(duplicate.duplicate_reason.as_deref(), Some("exact_match"));
+    assert!(duplicate.inbox_path.is_none());
+
+    // A contradiction is marked on the proposal…
+    server.judge.push_answer(
+        r#"{"relation": "contradicts", "entry_id": "E1", "reason": "different weekday"}"#,
+    );
+    let contradiction = agent
+        .write_inbox(
+            &private,
+            &remember(
+                "decision",
+                "Team standup moved",
+                "The team standup happens every Tuesday at 10:00.",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(contradiction.outcome, CliProposalOutcome::Proposed);
+    assert_eq!(contradiction.conflicts_with, ["decisions/standup-day.md"]);
+
+    // …and accepting it keeps both, contested and pointing at each other.
+    let accepted = owner
+        .review_inbox(
+            &private,
+            &review(
+                contradiction.inbox_path.as_deref().unwrap(),
+                CliReviewDecision::Accept,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted.status, "contested");
+    assert_eq!(accepted.final_path, "decisions/team-standup-moved.md");
+    assert_eq!(accepted.updated_paths, ["decisions/standup-day.md"]);
+    let original = owner
+        .read_entry(&private, "decisions/standup-day.md")
+        .await
+        .unwrap();
+    assert_eq!(original.status, "contested");
+    assert_eq!(
+        original.extra.get("contested_by"),
+        Some(&json!(["decisions/team-standup-moved.md"]))
+    );
+
+    // A refinement is flagged and can be merged into the existing entry.
+    server.judge.push_answer(
+        r#"{"relation": "refines", "entry_id": "E1", "reason": "adds the launch date"}"#,
+    );
+    let refinement = agent
+        .write_inbox(
+            &private,
+            &remember(
+                "project",
+                "Atlas launch date",
+                "Atlas launches on 2027-03-15; billing ships with it.",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refinement.refines.as_deref(), Some("projects/atlas.md"));
+    let refinement_path = refinement.inbox_path.unwrap();
+
+    // Edit keeps it in the inbox.
+    let mut edit = review(&refinement_path, CliReviewDecision::Edit);
+    edit.title = Some("Atlas launch date confirmed".to_owned());
+    let edited = owner.review_inbox(&private, &edit).await.unwrap();
+    assert_eq!(edited.status, "inbox");
+    assert_eq!(edited.final_path, refinement_path);
+
+    // Merge without `merge_into` is a client error.
+    assert_eq!(
+        owner
+            .review_inbox(
+                &private,
+                &review(&refinement_path, CliReviewDecision::Merge)
+            )
+            .await
+            .unwrap_err()
+            .http_status(),
+        Some(400)
+    );
+    let mut merge = review(&refinement_path, CliReviewDecision::Merge);
+    merge.merge_into = Some("projects/atlas.md".to_owned());
+    let merged = owner.review_inbox(&private, &merge).await.unwrap();
+    assert_eq!(merged.final_path, "projects/atlas.md");
+    assert_eq!(merged.status, "active");
+    let archived_path = &merged.updated_paths[0];
+    assert!(archived_path.starts_with("archive/inbox/"));
+
+    let atlas = owner
+        .read_entry(&private, "projects/atlas.md")
+        .await
+        .unwrap();
+    assert!(atlas.body.contains("with the billing module."));
+    assert!(atlas.body.contains("2027-03-15"));
+    assert_eq!(atlas.sources, ["seed:fixture", "chat:session-9"]);
+    let archived = owner.read_entry(&private, archived_path).await.unwrap();
+    assert_eq!(archived.status, "archived");
+    assert_eq!(
+        archived.extra.get("merged_into"),
+        Some(&json!("projects/atlas.md"))
+    );
+    assert!(owner.list_inbox(&private).await.unwrap().items.is_empty());
+
+    // Each review is one commit, with the conflict named in the message.
+    let history = server
+        .service
+        .space_repository(&private)
+        .unwrap()
+        .history()
+        .unwrap();
+    assert!(history[0].starts_with("Merge inbox entry"));
+    assert!(
+        history
+            .iter()
+            .any(|message| message.contains("contests decisions/standup-day.md"))
+    );
+}
+
+#[tokio::test]
+async fn mcp_ingest_and_merge_tools() {
+    let server = start().await;
+    server.extractor.push_answer(r#"{"items": []}"#.to_owned());
+    let http = reqwest::Client::new();
+    let call = |name: &str, arguments: Value| {
+        http.post(format!("{}/mcp", server.base_url))
+            .bearer_auth(AGENT_TOKEN)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .send()
+    };
+
+    let reply: Value = call(
+        "ingest",
+        json!({
+            "space": "private",
+            "content": "Small talk about the weather.",
+            "source_reference": "conversation-123"
+        }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let report = &reply["result"]["structuredContent"];
+    assert_eq!(report["space_id"], "private", "{reply}");
+    assert_eq!(report["parts"], 1);
+    assert_eq!(report["proposed"], json!([]));
+    assert!(report["commit"].is_null());
+
+    // The agent-only role may propose but not review, merge included.
+    let denied: Value = call(
+        "review_inbox",
+        json!({
+            "space": "private",
+            "action": "merge",
+            "inbox_path": "inbox/anything.md",
+            "merge_into": "projects/atlas.md"
+        }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(denied["error"]["code"], -32003, "{denied}");
+}

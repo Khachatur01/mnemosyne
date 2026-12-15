@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
 use memory_core::SpaceId;
-use memory_index::{IndexError, IndexStorage, SearchQuery, TextEmbedder, TursoIndex};
+use memory_index::{BoxFuture, IndexStorage, SearchQuery, TextEmbedder, TursoIndex};
 use memory_okf::{Document, Frontmatter};
 use memory_store::{Committer, EntryPath, SpaceRepository};
 
@@ -13,26 +13,30 @@ use memory_store::{Committer, EntryPath, SpaceRepository};
 struct TopicEmbedder;
 
 impl TextEmbedder for TopicEmbedder {
-    fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError> {
-        let lower = text.to_lowercase();
-        let score_axis = |keywords: &[&str]| -> f32 {
-            keywords
-                .iter()
-                .filter(|&&word| lower.contains(word))
-                .count() as f32
-        };
-        let mut vector = vec![
-            score_axis(&["dental", "dentist", "tooth", "teeth", "patel", "clinic"]),
-            score_axis(&["coffee", "espresso", "roast", "caffeine", "brew"]),
-            score_axis(&["rust", "nixos", "caddy", "turso", "server", "deploy"]),
-            score_axis(&["report", "quarterly", "deliverable", "promise", "sam"]),
-        ];
-        // Ensure every document gets a small baseline component so vectors are non-zero.
-        if vector.iter().all(|&component| component == 0.0) {
-            vector[2] = 0.05;
-        }
-        Ok(vector)
+    fn embed<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Vec<f32>> {
+        Box::pin(async move { Ok(topic_vector(text)) })
     }
+}
+
+fn topic_vector(text: &str) -> Vec<f32> {
+    let lower = text.to_lowercase();
+    let score_axis = |keywords: &[&str]| -> f32 {
+        keywords
+            .iter()
+            .filter(|&&word| lower.contains(word))
+            .count() as f32
+    };
+    let mut vector = vec![
+        score_axis(&["dental", "dentist", "tooth", "teeth", "patel", "clinic"]),
+        score_axis(&["coffee", "espresso", "roast", "caffeine", "brew"]),
+        score_axis(&["rust", "nixos", "caddy", "turso", "server", "deploy"]),
+        score_axis(&["report", "quarterly", "deliverable", "promise", "sam"]),
+    ];
+    // Ensure every document gets a small baseline component so vectors are non-zero.
+    if vector.iter().all(|&component| component == 0.0) {
+        vector[2] = 0.05;
+    }
+    vector
 }
 
 fn make_entry(
@@ -240,7 +244,7 @@ async fn run_benchmark_suite(
         "dental appointment",
         reference_date,
     );
-    dental_query.query_embedding = Some(embedder.embed("dental appointment").unwrap());
+    dental_query.query_embedding = Some(embedder.embed("dental appointment").await.unwrap());
     let dental_hits = index.search(&dental_query).await.unwrap();
 
     // 3. Structured type filter for commitments.

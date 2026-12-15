@@ -1523,6 +1523,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "memory-ingest"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "memory-core",
+ "memory-index",
+ "memory-llm",
+ "memory-okf",
+ "memory-store",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "memory-llm"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "memory-okf"
 version = "0.1.0"
 dependencies = [
@@ -1559,6 +1592,8 @@ dependencies = [
  "memory-cli",
  "memory-core",
  "memory-index",
+ "memory-ingest",
+ "memory-llm",
  "memory-okf",
  "memory-policy",
  "memory-store",

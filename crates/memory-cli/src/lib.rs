@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use memory_core::{ClaimAttribution, SpaceId};
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -113,17 +113,34 @@ pub struct CliWriteInboxRequest {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliWriteInboxResponse {
-    pub space_id: SpaceId,
-    pub inbox_path: String,
-    pub target_path: String,
-    pub status: String,
-    pub attribution: ClaimAttribution,
-    pub sources: Vec<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliProposalOutcome {
+    Proposed,
+    Duplicate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliWriteInboxResponse {
+    pub space_id: SpaceId,
+    pub outcome: CliProposalOutcome,
+    pub inbox_path: Option<String>,
+    pub target_path: Option<String>,
+    pub attribution: ClaimAttribution,
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub duplicate_of: Option<String>,
+    #[serde(default)]
+    pub duplicate_reason: Option<String>,
+    #[serde(default)]
+    pub conflicts_with: Vec<String>,
+    #[serde(default)]
+    pub refines: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliInboxItem {
     pub path: String,
     pub target_path: Option<String>,
@@ -133,10 +150,24 @@ pub struct CliInboxItem {
     pub author: Option<String>,
     pub sources: Vec<String>,
     pub stale_after: Option<NaiveDate>,
+    #[serde(default)]
+    pub due: Option<NaiveDate>,
+    #[serde(default)]
+    pub quotes: Vec<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub extracted_by: Option<String>,
+    #[serde(default)]
+    pub conflicts_with: Vec<String>,
+    #[serde(default)]
+    pub refines: Option<String>,
     pub body: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliListInboxResponse {
     pub space_id: SpaceId,
     pub items: Vec<CliInboxItem>,
@@ -147,6 +178,8 @@ pub struct CliListInboxResponse {
 pub enum CliReviewDecision {
     Accept,
     Reject,
+    Edit,
+    Merge,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +196,8 @@ pub struct CliReviewInboxRequest {
     pub entry_type: Option<String>,
     #[serde(default)]
     pub stale_after: Option<NaiveDate>,
+    #[serde(default)]
+    pub merge_into: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +207,79 @@ pub struct CliReviewInboxResponse {
     pub final_path: String,
     pub status: String,
     pub reviewed_by: String,
+    #[serde(default)]
+    pub updated_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum CliSourceFormat {
+    #[default]
+    Text,
+    Markdown,
+    ChatJson,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliIngestRequest {
+    pub source_kind: String,
+    pub source_reference: String,
+    pub format: CliSourceFormat,
+    pub content: String,
+    #[serde(default)]
+    pub captured_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub owner_names: Vec<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliProposedEntry {
+    pub inbox_path: String,
+    pub target_path: String,
+    pub entry_type: String,
+    pub title: String,
+    pub attribution: ClaimAttribution,
+    #[serde(default)]
+    pub conflicts_with: Vec<String>,
+    #[serde(default)]
+    pub refines: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliDuplicateEntry {
+    pub entry_type: String,
+    pub title: String,
+    pub existing_path: String,
+    pub reason: String,
+    #[serde(default)]
+    pub similarity: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliRejectedItem {
+    pub part: usize,
+    pub title: Option<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub raw_output: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliIngestResponse {
+    pub space_id: SpaceId,
+    pub raw_content_id: String,
+    pub raw_already_archived: bool,
+    pub already_ingested: bool,
+    pub parts: usize,
+    pub extracted_by: Option<String>,
+    pub proposed: Vec<CliProposedEntry>,
+    pub duplicates: Vec<CliDuplicateEntry>,
+    pub rejected: Vec<CliRejectedItem>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub commit: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +360,22 @@ impl MemoryRestClient {
         request: &CliWriteInboxRequest,
     ) -> Result<CliWriteInboxResponse, CliError> {
         let endpoint = format!("{}/v1/spaces/{space}/inbox", self.base_url);
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn ingest(
+        &self,
+        space: &SpaceId,
+        request: &CliIngestRequest,
+    ) -> Result<CliIngestResponse, CliError> {
+        let endpoint = format!("{}/v1/spaces/{space}/ingest", self.base_url);
         let response = self
             .http
             .post(endpoint)

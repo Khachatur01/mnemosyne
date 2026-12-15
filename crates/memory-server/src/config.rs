@@ -4,6 +4,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use memory_core::SpaceId;
+use memory_ingest::IngestSettings;
+use memory_llm::LlmConfig;
 use memory_policy::{NewToken, Operation, Principal, PrincipalKind, SpaceRole};
 use memory_store::Committer;
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,10 @@ pub struct ServerConfig {
     pub listen_addr: SocketAddr,
     pub index_db_path: PathBuf,
     pub policy_db_path: PathBuf,
+    /// Content-addressed archive of raw sources, outside every space repository.
+    /// Required for `ingest`.
+    #[serde(default)]
+    pub raw_archive_path: Option<PathBuf>,
     #[serde(default = "default_committer_name")]
     pub committer_name: String,
     #[serde(default = "default_committer_email")]
@@ -42,12 +48,23 @@ pub struct ServerConfig {
     pub memberships: Vec<MembershipConfig>,
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
+    #[serde(default)]
+    pub llm: LlmConfig,
+    #[serde(default)]
+    pub ingest: IngestSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpaceConfig {
     pub id: SpaceId,
     pub path: PathBuf,
+    /// Extraction and conflict checks for this space use only the `sensitive`
+    /// model route (typically a local model).
+    #[serde(default)]
+    pub sensitive: bool,
+    /// Names the owner goes by in sources, used to attribute statements.
+    #[serde(default)]
+    pub owner_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +192,14 @@ impl ServerConfig {
                     space.id
                 )));
             }
+            if let Some(raw_archive_path) = &self.raw_archive_path
+                && raw_archive_path.starts_with(&space.path)
+            {
+                return Err(ServerError::Config(format!(
+                    "`raw_archive_path` must be outside space `{}`, or raw sources would be committed",
+                    space.id
+                )));
+            }
         }
         Ok(())
     }
@@ -236,5 +261,61 @@ operations = ["search", "read", "list_commitments", "write_inbox", "review_inbox
         let mut bad_token = ServerConfig::parse_toml(SAMPLE_TOML).unwrap();
         bad_token.tokens[0].raw_token = Some("mem_extra_secret_123456".to_owned());
         assert!(bad_token.tokens[0].resolve_new_token().is_err());
+    }
+
+    const INGESTION_TOML: &str = r#"
+index_db_path = "/var/lib/memory/index.turso"
+policy_db_path = "/var/lib/memory/policy.turso"
+raw_archive_path = "/var/lib/memory/raw"
+
+[[spaces]]
+id = "health"
+path = "/var/lib/memory/spaces/health"
+sensitive = true
+owner_names = ["Khachatur", "Khach"]
+
+[llm.providers.anthropic]
+kind = "anthropic"
+api_key_file = "/run/secrets/anthropic"
+
+[llm.providers.ollama]
+kind = "openai-compatible"
+base_url = "http://127.0.0.1:11434/v1"
+
+[llm.tasks.extract]
+provider = "anthropic"
+model = "claude-opus-5-5"
+effort = "medium"
+
+[llm.tasks.sensitive]
+provider = "ollama"
+model = "qwen3"
+
+[llm.tasks.embed]
+provider = "ollama"
+model = "nomic-embed-text"
+
+[ingest]
+duplicate_similarity = 0.93
+"#;
+
+    #[test]
+    fn parses_ingestion_settings_and_keeps_raw_archive_out_of_spaces() {
+        let parsed = ServerConfig::parse_toml(INGESTION_TOML).unwrap();
+        assert!(parsed.spaces[0].sensitive);
+        assert_eq!(parsed.spaces[0].owner_names, ["Khachatur", "Khach"]);
+        let extract = parsed.llm.tasks.extract.as_ref().unwrap();
+        assert_eq!(extract.model, "claude-opus-5-5");
+        assert_eq!(extract.effort.as_deref(), Some("medium"));
+        assert_eq!(parsed.llm.providers.len(), 2);
+        assert!(parsed.llm.providers["anthropic"].server_fallbacks);
+        assert_eq!(parsed.ingest.duplicate_similarity, 0.93);
+        assert_eq!(parsed.ingest.max_part_chars, 12_000);
+
+        let inside_space = INGESTION_TOML.replace(
+            "raw_archive_path = \"/var/lib/memory/raw\"",
+            "raw_archive_path = \"/var/lib/memory/spaces/health/raw\"",
+        );
+        assert!(ServerConfig::parse_toml(&inside_space).is_err());
     }
 }

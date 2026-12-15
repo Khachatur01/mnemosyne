@@ -7,13 +7,16 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use memory_core::{ClaimAttribution, SpaceId};
+use memory_ingest::SourceFormat;
 use memory_policy::Operation;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api_types::{ReviewDecision, ReviewInboxRequest, SearchRequest, WriteInboxRequest};
+use crate::api_types::{
+    IngestRequest, ReviewDecision, ReviewInboxRequest, SearchRequest, WriteInboxRequest,
+};
 use crate::error::ServerError;
 use crate::rest::extract_bearer_token;
 use crate::service::MemoryService;
@@ -317,6 +320,27 @@ struct McpRememberArgs {
 }
 
 #[derive(Debug, Deserialize)]
+struct McpIngestArgs {
+    space: String,
+    content: String,
+    #[serde(default = "default_ingest_source_kind")]
+    source_kind: String,
+    source_reference: String,
+    #[serde(default)]
+    format: SourceFormat,
+    #[serde(default)]
+    captured_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    owner_names: Vec<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+fn default_ingest_source_kind() -> String {
+    "mcp".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
 struct McpListCommitmentsArgs {
     #[serde(default)]
     space: Option<SpaceId>,
@@ -336,6 +360,8 @@ enum McpReviewAction {
     List,
     Accept,
     Reject,
+    Edit,
+    Merge,
 }
 
 #[derive(Debug, Deserialize)]
@@ -355,6 +381,8 @@ struct McpReviewInboxArgs {
     entry_type: Option<String>,
     #[serde(default)]
     stale_after: Option<NaiveDate>,
+    #[serde(default)]
+    merge_into: Option<String>,
 }
 
 fn default_review_action() -> McpReviewAction {
@@ -430,6 +458,28 @@ async fn handle_tool_call(
                 .await?;
             Ok(serde_json::to_value(response).expect("serializable WriteInboxResponse"))
         }
+        "ingest" => {
+            let args: McpIngestArgs =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
+                    McpCallFailure::InvalidParams(format!("invalid `ingest` arguments: {error}"))
+                })?;
+            let response = service
+                .ingest(
+                    raw_token,
+                    &args.space,
+                    IngestRequest {
+                        source_kind: args.source_kind,
+                        source_reference: args.source_reference,
+                        format: args.format,
+                        content: args.content,
+                        captured_at: args.captured_at,
+                        owner_names: args.owner_names,
+                        force: args.force,
+                    },
+                )
+                .await?;
+            Ok(serde_json::to_value(response).expect("serializable IngestResponse"))
+        }
         "list_commitments" => {
             let mut args: McpListCommitmentsArgs = serde_json::from_value(parsed.arguments)
                 .map_err(|error| {
@@ -466,16 +516,20 @@ async fn handle_tool_call(
                     let response = service.list_inbox(raw_token, &args.space).await?;
                     Ok(serde_json::to_value(response).expect("serializable ListInboxResponse"))
                 }
-                McpReviewAction::Accept | McpReviewAction::Reject => {
+                McpReviewAction::Accept
+                | McpReviewAction::Reject
+                | McpReviewAction::Edit
+                | McpReviewAction::Merge => {
                     let inbox_path = args.inbox_path.ok_or_else(|| {
                         McpCallFailure::InvalidParams(
-                            "`inbox_path` is required when `action` is `accept` or `reject`"
-                                .to_owned(),
+                            "`inbox_path` is required for every action except `list`".to_owned(),
                         )
                     })?;
                     let decision = match args.action {
                         McpReviewAction::Accept => ReviewDecision::Accept,
                         McpReviewAction::Reject => ReviewDecision::Reject,
+                        McpReviewAction::Edit => ReviewDecision::Edit,
+                        McpReviewAction::Merge => ReviewDecision::Merge,
                         McpReviewAction::List => unreachable!("handled above"),
                     };
                     let response = service
@@ -490,6 +544,7 @@ async fn handle_tool_call(
                                 body: args.body,
                                 entry_type: args.entry_type,
                                 stale_after: args.stale_after,
+                                merge_into: args.merge_into,
                             },
                         )
                         .await?;
@@ -534,7 +589,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "remember",
-            "description": "Propose a new memory entry into a space's review inbox with provenance and claim attribution.",
+            "description": "Propose a new memory entry into a space's review inbox with provenance and claim attribution. Exact and near-duplicates of existing entries are reported instead of saved (`outcome: duplicate`); contradictions with existing entries are marked for the reviewer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -556,6 +611,24 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "ingest",
+            "description": "Archive raw material (notes, a document, a chat transcript) and extract proposed entries from it into the space's review inbox. Each proposal carries verbatim source quotes; duplicates and contradictions are detected. Nothing is accepted automatically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space": { "type": "string", "description": "Target space slug." },
+                    "content": { "type": "string", "description": "The raw text, or a JSON transcript `{\"messages\": [{\"speaker\", \"text\", \"sent_at\"}]}` when `format` is `chat-json`." },
+                    "source_reference": { "type": "string", "description": "Stable locator for the material, such as a conversation id or file name; recorded as provenance." },
+                    "source_kind": { "type": "string", "description": "Kind of source (default `mcp`)." },
+                    "format": { "type": "string", "enum": ["text", "markdown", "chat-json"], "default": "text" },
+                    "captured_at": { "type": "string", "format": "date-time", "description": "When the material was written; relative dates are resolved against it." },
+                    "owner_names": { "type": "array", "items": { "type": "string" }, "description": "Names the space owner goes by in the material." },
+                    "force": { "type": "boolean", "default": false, "description": "Extract again even if this exact material was ingested before." }
+                },
+                "required": ["space", "content", "source_reference"]
+            }
+        },
+        {
             "name": "list_commitments",
             "description": "List active (or filtered) commitment entries across authorized spaces.",
             "inputSchema": {
@@ -571,16 +644,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "review_inbox",
-            "description": "List pending inbox items in a space (`action: \"list\"`) or accept/edit/reject an inbox entry (`action: \"accept\" | \"reject\"`).",
+            "description": "List pending inbox items in a space (`action: \"list\"`), or review one: `accept` (promote, with optional edits), `edit` (change it and keep it in the inbox), `merge` (fold it into the existing entry `merge_into`), or `reject` (archive it).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "space": { "type": "string", "description": "Space slug." },
-                    "action": { "type": "string", "enum": ["list", "accept", "reject"] },
-                    "inbox_path": { "type": "string", "description": "Path under `inbox/` (required for `accept` and `reject`)." },
+                    "action": { "type": "string", "enum": ["list", "accept", "edit", "merge", "reject"] },
+                    "inbox_path": { "type": "string", "description": "Path under `inbox/` (required for every action except `list`)." },
+                    "merge_into": { "type": "string", "description": "Existing entry path to merge into (`merge` only)." },
                     "destination_path": { "type": "string", "description": "Optional destination path when accepting." },
                     "title": { "type": "string", "description": "Optional edited title when accepting." },
-                    "body": { "type": "string", "description": "Optional edited Markdown body when accepting." },
+                    "body": { "type": "string", "description": "Optional edited Markdown body; for `merge`, the full merged body (default: appended)." },
                     "entry_type": { "type": "string", "description": "Optional edited OKF entry type when accepting." },
                     "stale_after": { "type": "string", "format": "date", "description": "Optional edited `YYYY-MM-DD` staleness date." }
                 },

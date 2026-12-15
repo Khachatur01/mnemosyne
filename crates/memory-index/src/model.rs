@@ -11,10 +11,10 @@ use crate::ranking::ScoreBreakdown;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, IndexError>> + Send + 'a>>;
 
-/// Synchronous or local/cached embedding provider used during indexing or
-/// query construction. Keeps LLM provider specifics out of `memory-index`.
+/// Embedding provider used during indexing or query construction. Keeps LLM
+/// provider specifics out of `memory-index`; implementations may call the network.
 pub trait TextEmbedder: Send + Sync {
-    fn embed(&self, text: &str) -> Result<Vec<f32>, IndexError>;
+    fn embed<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Vec<f32>>;
 }
 
 /// Recorded state of an indexed space after a full rebuild.
