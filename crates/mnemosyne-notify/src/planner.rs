@@ -1,8 +1,12 @@
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono::{DateTime, Days, Duration, NaiveDate, SecondsFormat, Utc};
+use chrono_tz::Tz;
 use mnemosyne_core::SpaceId;
 use sha2::{Digest, Sha256};
 
-use crate::model::{CommitmentDue, NotificationPreference, ReminderEvent, ReminderKind};
+use crate::model::{
+    CommitmentDue, ManualReminder, NotificationPreference, ReminderEvent, ReminderKind,
+    ScheduledEntry,
+};
 
 /// Plans the reminder one recipient is owed about one commitment at `now`.
 ///
@@ -37,15 +41,93 @@ pub fn plan_reminder(
     Some(ReminderEvent {
         event_id: reminder_event_id(commitment, &preference.principal_id, &slot),
         principal_id: preference.principal_id.clone(),
-        space_id: commitment.space_id.clone(),
-        entry_path: commitment.entry_path.clone(),
+        space_id: Some(commitment.space_id.clone()),
+        entry_path: Some(commitment.entry_path.clone()),
         title: commitment.title.clone(),
-        due,
+        due: Some(due),
         kind: ReminderKind::for_dates(due, today),
         slot,
         scheduled_for: slot_date,
+        fires_at: None,
         created_at: now,
+        done_at: None,
     })
+}
+
+/// The reminder an entry's schedule owes `preference`'s owner now: its
+/// latest firing in their time zone within the last `max_age`, if any.
+/// The same firing always plans to the same event, so it is sent once.
+pub fn plan_scheduled(
+    entry: &ScheduledEntry,
+    preference: &NotificationPreference,
+    now: DateTime<Utc>,
+    max_age: Duration,
+) -> Option<ReminderEvent> {
+    if !preference.enabled || !preference.covers_space(&entry.space_id) {
+        return None;
+    }
+    let fired = entry
+        .schedule
+        .last_between(now - max_age, now, preference.timezone)?;
+    let local_date = fired.with_timezone(&preference.timezone).date_naive();
+    if entry.until.is_some_and(|until| local_date > until) {
+        return None;
+    }
+    let mut event = ReminderEvent {
+        event_id: String::new(),
+        principal_id: preference.principal_id.clone(),
+        space_id: Some(entry.space_id.clone()),
+        entry_path: Some(entry.entry_path.clone()),
+        title: entry.title.clone(),
+        due: None,
+        kind: ReminderKind::Scheduled,
+        slot: fired.to_rfc3339_opts(SecondsFormat::Secs, true),
+        scheduled_for: local_date,
+        fires_at: Some(fired),
+        created_at: now,
+        done_at: None,
+    };
+    event.event_id = event_id(&event);
+    Some(event)
+}
+
+/// The next time an entry's schedule fires for someone in `timezone`, to
+/// know when the scheduler must wake.
+pub fn next_scheduled(
+    entry: &ScheduledEntry,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let next = entry.schedule.next_after(now, timezone)?;
+    let local_date = next.with_timezone(&timezone).date_naive();
+    (!entry.until.is_some_and(|until| local_date > until)).then_some(next)
+}
+
+/// The event a set reminder makes when it fires at `fired`.
+pub fn manual_event(
+    reminder: &ManualReminder,
+    fired: DateTime<Utc>,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> ReminderEvent {
+    let mut event = ReminderEvent {
+        event_id: String::new(),
+        principal_id: reminder.principal_id.clone(),
+        space_id: reminder.space_id.clone(),
+        entry_path: reminder.entry_path.clone(),
+        title: reminder.message.clone(),
+        due: None,
+        kind: ReminderKind::Manual {
+            reminder_id: reminder.reminder_id.clone(),
+        },
+        slot: fired.to_rfc3339_opts(SecondsFormat::Secs, true),
+        scheduled_for: fired.with_timezone(&timezone).date_naive(),
+        fires_at: Some(fired),
+        created_at: now,
+        done_at: None,
+    };
+    event.event_id = event_id(&event);
+    event
 }
 
 /// True when a commitment's `assignee` names this principal (by id or display
@@ -110,6 +192,29 @@ fn reminder_event_id(commitment: &CommitmentDue, principal_id: &str, slot: &str)
     )
 }
 
+/// The id an event has for what it is about: the same planned reminder
+/// always gets the same id, so it is recorded once.
+pub fn event_id(event: &ReminderEvent) -> String {
+    let space = event.space_id.as_ref().map_or("", SpaceId::as_str);
+    let path = event.entry_path.as_deref().unwrap_or_default();
+    match (&event.kind, event.due) {
+        (ReminderKind::Manual { reminder_id }, _) => {
+            hash_parts(&[&event.principal_id, "manual", reminder_id, &event.slot])
+        }
+        (ReminderKind::Scheduled, _) => {
+            hash_parts(&[&event.principal_id, space, path, "schedule", &event.slot])
+        }
+        (_, Some(due)) => hash_parts(&[
+            &event.principal_id,
+            space,
+            path,
+            &due.to_string(),
+            &event.slot,
+        ]),
+        (_, None) => hash_parts(&[&event.principal_id, space, path, &event.slot]),
+    }
+}
+
 /// The id of the reminder for one recipient, entry, due date and slot. An
 /// entry that moves keeps its reminders by having them re-keyed with this.
 pub fn reminder_event_id_for(
@@ -119,14 +224,18 @@ pub fn reminder_event_id_for(
     due: NaiveDate,
     slot: &str,
 ) -> String {
-    let mut hasher = Sha256::new();
-    for part in [
+    hash_parts(&[
         principal_id,
         space_id.as_str(),
         entry_path,
         &due.to_string(),
         slot,
-    ] {
+    ])
+}
+
+fn hash_parts(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
         hasher.update(part.as_bytes());
         hasher.update([0u8]);
     }

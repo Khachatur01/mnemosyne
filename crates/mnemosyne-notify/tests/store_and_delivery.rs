@@ -289,7 +289,7 @@ async fn webhook_channel_posts_the_event_with_a_bearer_token() {
     assert_eq!(requests[0].1["event"]["principal_id"], "alice");
     assert_eq!(
         requests[0].1["message"],
-        "Due today (2027-03-10): Title of commitments/taxes.md [private:commitments/taxes.md]"
+        "Due today (2027-03-10): Title of commitments/taxes.md [private/commitments/taxes.md]"
     );
 
     assert!(WebhookChannel::new("bad", "ftp://x", None, Duration::from_secs(1)).is_err());
@@ -422,7 +422,7 @@ async fn moved_and_renamed_entries_keep_their_reminders() {
     );
     let records = store.list_reminders("alice", 10).await.unwrap();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].event.space_id, family);
+    assert_eq!(records[0].event.space_id.as_ref(), Some(&family));
     assert_eq!(records[0].deliveries.len(), 1, "the delivery moved along");
 
     // A renamed space keeps its reminders and the settings that name it.
@@ -432,4 +432,79 @@ async fn moved_and_renamed_entries_keep_their_reminders() {
     let stored = store.get_preference("alice").await.unwrap().unwrap();
     assert!(stored.preference.spaces.contains(&household));
     assert!(!stored.preference.spaces.contains(&private));
+}
+
+#[tokio::test]
+async fn set_reminders_fire_once_and_events_can_be_done_and_pruned() {
+    use mnemosyne_notify::{ManualReminder, ManualReminderState, ReminderSchedule, manual_event};
+    let store = open_store().await;
+    let at = Utc.with_ymd_and_hms(2027, 3, 9, 10, 0, 0).unwrap();
+    let reminder = ManualReminder {
+        reminder_id: "oven".to_owned(),
+        principal_id: "alice".to_owned(),
+        created_by: "alice".to_owned(),
+        message: "Check the oven".to_owned(),
+        space_id: None,
+        entry_path: None,
+        schedule: ReminderSchedule::Once { at },
+        channels: Default::default(),
+        state: ManualReminderState::Active,
+        next_fire_at: Some(at),
+        created_at: at - chrono::Duration::minutes(10),
+    };
+    store.put_set_reminder(&reminder).await.unwrap();
+    assert_eq!(store.next_set_reminder_at().await.unwrap(), Some(at));
+    assert!(
+        store
+            .due_set_reminders(at - chrono::Duration::seconds(1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let due = store.due_set_reminders(at).await.unwrap();
+    assert_eq!(due.len(), 1);
+
+    let event = manual_event(&due[0], at, chrono_tz::Tz::UTC, at);
+    assert!(
+        store
+            .record_event(&event, &["log".to_owned()])
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .record_event(&event, &["log".to_owned()])
+            .await
+            .unwrap(),
+        "once"
+    );
+    let mut finished = due[0].clone();
+    finished.state = ManualReminderState::Finished;
+    finished.next_fire_at = None;
+    store.put_set_reminder(&finished).await.unwrap();
+    assert!(store.due_set_reminders(at).await.unwrap().is_empty());
+    assert_eq!(
+        store
+            .list_set_reminders("alice", false)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        store.list_set_reminders("alice", true).await.unwrap().len(),
+        1
+    );
+
+    // Done: no more deliveries are owed.
+    assert!(store.mark_event_done(&event.event_id, at).await.unwrap());
+    let record = store.get_event(&event.event_id).await.unwrap().unwrap();
+    assert_eq!(record.event.done_at, Some(at));
+    assert!(record.deliveries.is_empty());
+    assert!(!store.mark_event_done("nope", at).await.unwrap());
+
+    // Pruning forgets old events and finished reminders.
+    assert!(store.prune(at + chrono::Duration::days(91)).await.unwrap() >= 2);
+    assert!(store.get_event(&event.event_id).await.unwrap().is_none());
+    assert!(store.get_set_reminder("oven").await.unwrap().is_none());
 }

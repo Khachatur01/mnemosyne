@@ -24,20 +24,25 @@ pub struct EntryType {
     /// Extraction from sources may propose it.
     #[serde(default = "extractable_by_default")]
     pub extractable: bool,
+    /// Entries can carry a `remind` schedule (cron) that reminds their
+    /// assignee, or the space's readers, each time it fires.
+    #[serde(default)]
+    pub schedules: bool,
 }
 
 fn extractable_by_default() -> bool {
     true
 }
 
-/// (name, folder, description, due dates, extractable)
-const SEED_TYPES: [(&str, &str, &str, bool, bool); 9] = [
+/// (name, folder, description, due dates, extractable, schedules)
+const SEED_TYPES: [(&str, &str, &str, bool, bool, bool); 10] = [
     (
         "commitment",
         "commitments",
         "Someone will do something: who, what and by when.",
         true,
         true,
+        false,
     ),
     (
         "decision",
@@ -45,6 +50,7 @@ const SEED_TYPES: [(&str, &str, &str, bool, bool); 9] = [
         "What was decided, and why.",
         false,
         true,
+        false,
     ),
     (
         "person",
@@ -52,6 +58,7 @@ const SEED_TYPES: [(&str, &str, &str, bool, bool); 9] = [
         "Lasting facts about a person, such as role, relationship or how the owner knows them.",
         false,
         true,
+        false,
     ),
     (
         "preference",
@@ -59,6 +66,7 @@ const SEED_TYPES: [(&str, &str, &str, bool, bool); 9] = [
         "What someone likes, dislikes, or wants done a certain way.",
         false,
         true,
+        false,
     ),
     (
         "project",
@@ -66,6 +74,7 @@ const SEED_TYPES: [(&str, &str, &str, bool, bool); 9] = [
         "The goal, scope or status of an ongoing effort.",
         false,
         true,
+        false,
     ),
     (
         "event",
@@ -73,6 +82,7 @@ const SEED_TYPES: [(&str, &str, &str, bool, bool); 9] = [
         "Something that happened or is scheduled, with its date.",
         false,
         true,
+        false,
     ),
     (
         "reference",
@@ -80,6 +90,7 @@ const SEED_TYPES: [(&str, &str, &str, bool, bool); 9] = [
         "Something worth finding again, such as a document, link, account or place.",
         false,
         true,
+        false,
     ),
     (
         "concept",
@@ -87,6 +98,7 @@ const SEED_TYPES: [(&str, &str, &str, bool, bool); 9] = [
         "An idea or explanation worth keeping on its own.",
         false,
         true,
+        false,
     ),
     (
         "sensitive",
@@ -94,6 +106,15 @@ const SEED_TYPES: [(&str, &str, &str, bool, bool); 9] = [
         "Private material written by hand; never proposed by extraction.",
         false,
         false,
+        false,
+    ),
+    (
+        "routine",
+        "routines",
+        "Something done again and again on a schedule, such as watering plants or a weekly review.",
+        false,
+        true,
+        true,
     ),
 ];
 
@@ -102,12 +123,13 @@ pub fn seed_types() -> Vec<EntryType> {
     SEED_TYPES
         .iter()
         .map(
-            |(name, folder, description, due_dates, extractable)| EntryType {
+            |(name, folder, description, due_dates, extractable, schedules)| EntryType {
                 name: EntryTypeName::new(name).expect("seed type name"),
                 folder: FolderName::new(folder).expect("seed folder"),
                 description: Line::new(description).expect("seed description"),
                 due_dates: *due_dates,
                 extractable: *extractable,
+                schedules: *schedules,
             },
         )
         .collect()
@@ -152,6 +174,12 @@ impl EntryTypeCatalog {
             .is_some_and(|entry_type| entry_type.due_dates)
     }
 
+    /// Whether entries of `name` may carry a `remind` schedule.
+    pub fn has_schedules(&self, name: &str) -> bool {
+        self.get(name)
+            .is_some_and(|entry_type| entry_type.schedules)
+    }
+
     /// Types extraction may propose, in catalog order.
     pub fn extractable(&self) -> impl Iterator<Item = &EntryType> {
         self.types
@@ -174,6 +202,7 @@ mod tests {
             description: Line::new("Housework with a date").unwrap(),
             due_dates: true,
             extractable: true,
+            schedules: false,
         });
         let catalog = EntryTypeCatalog::new(types);
         assert!(catalog.has_due_dates("chore"));

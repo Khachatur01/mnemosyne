@@ -442,7 +442,7 @@ async fn a_linked_chat_captures_reviews_and_completes() {
 }
 
 #[tokio::test]
-async fn the_service_pushes_reminders_with_a_done_button() {
+async fn the_service_pushes_reminders_with_complete_and_snooze_buttons() {
     let harness = Harness::start().await;
     harness.link_alice().await;
 
@@ -471,7 +471,12 @@ async fn the_service_pushes_reminders_with_a_done_button() {
         .unwrap_or_else(|| panic!("no reminder in {sent:?}"));
     assert_eq!(reminder.chat_id, ALICE_CHAT);
     assert!(reminder.text.starts_with("Due today"), "{}", reminder.text);
-    assert_eq!(reminder.buttons[0].label, "Done");
+    assert_eq!(reminder.buttons[0].label, "Complete");
+    assert_eq!(reminder.buttons[1].label, "Snooze 10 min");
+    assert_eq!(
+        harness.press(ALICE_CHAT, &reminder.buttons[1]).await,
+        "Snoozed for 10 minutes."
+    );
     assert_eq!(
         harness.press(ALICE_CHAT, &reminder.buttons[0]).await,
         "Marked done."

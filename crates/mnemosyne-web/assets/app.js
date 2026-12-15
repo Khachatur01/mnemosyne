@@ -200,6 +200,22 @@ function navigate(href) {
   }
 }
 
+/** A card with a heading, an optional lede, and content. */
+function sectionCard(title, lede, ...children) {
+  return element(
+    "section",
+    { class: "card stack" },
+    element("h3", null, title),
+    lede ? element("p", { class: "hint" }, lede) : null,
+    ...children,
+  );
+}
+
+/** A collapsible section, open or closed to start. */
+function details(summary, open, ...children) {
+  return element("details", { class: "editor", open }, element("summary", null, summary), element("div", { class: "stack" }, ...children));
+}
+
 // ---------------------------------------------------------------------------
 // Paging
 
@@ -680,6 +696,11 @@ function entryTypes() {
 /** Whether entries of type `name` have due dates, assignees and reminders. */
 function hasDueDates(name) {
   return entryTypes().some((definition) => definition.name === name && definition.due_dates);
+}
+
+/** Whether entries of type `name` may carry a repeating reminder. */
+function hasSchedules(name) {
+  return entryTypes().some((definition) => definition.name === name && definition.schedules);
 }
 
 /** A picker of offered entry types; `anyText` adds an "any" choice. */
@@ -1463,6 +1484,17 @@ function rememberView() {
   const bodyInput = element("textarea", { required: true });
   const dueInput = element("input", { type: "date" });
   const assigneeSelect = element("select");
+  // Types with schedules: a repeating reminder, read in each reader's time zone.
+  const repeats = checkbox("Remind on a schedule", false);
+  const repeatBuilder = scheduleBuilder();
+  const repeatUntil = element("input", { type: "date", "aria-label": "Until" });
+  const repeatDetails = element("div", { class: "stack" }, repeatBuilder.element, labelled("Until", repeatUntil, "Optional; no reminders after this date."));
+  const scheduleFields = element("div", { class: "stack" }, repeats.label, repeatDetails);
+  const syncRepeat = () => {
+    repeatDetails.hidden = !repeats.input.checked;
+  };
+  repeats.input.addEventListener("change", syncRepeat);
+  syncRepeat();
   const commitmentFields = element(
     "div",
     { class: "row" },
@@ -1497,6 +1529,7 @@ function rememberView() {
     const definition = entryTypes().find((candidate) => candidate.name === typeSelect.value);
     typeHint.textContent = definition ? definition.description : "";
     commitmentFields.hidden = !hasDueDates(typeSelect.value);
+    scheduleFields.hidden = !hasSchedules(typeSelect.value);
   };
   spaceSelect.addEventListener("change", syncMembers);
   typeSelect.addEventListener("change", syncType);
@@ -1524,6 +1557,9 @@ function rememberView() {
             stale_after: staleInput.value || null,
             due: isCommitment && dueInput.value ? dueInput.value : null,
             assignee: isCommitment && assigneeSelect.value ? assigneeSelect.value : null,
+            ...(hasSchedules(typeSelect.value) && repeats.input.checked
+              ? { remind: repeatBuilder.value(), ...(repeatUntil.value ? { remind_until: repeatUntil.value } : {}) }
+              : {}),
           });
           result.replaceChildren(proposalResult(spaceId, response));
           if (response.outcome === "proposed") {
@@ -1541,6 +1577,7 @@ function rememberView() {
       labelled("Type", element("div", { class: "stack" }, typeSelect, typeHint)),
     ),
     commitmentFields,
+    scheduleFields,
     labelled("Title", titleInput),
     labelled("Text", bodyInput, "Markdown. Link other entries with [[space/path/to/entry]], such as [[family/people/sam]]."),
     element(
@@ -1783,32 +1820,254 @@ function reminderKindText(reminder) {
       return "Due today";
     case "overdue":
       return reminder.days_overdue === 1 ? "1 day overdue" : `${reminder.days_overdue} days overdue`;
+    case "scheduled":
+      return "Scheduled";
+    case "manual":
+      return "Reminder";
     default:
       return reminder.kind;
   }
 }
 
-async function remindersView(route) {
-  const response = await api("GET", `/v1/reminders?limit=${PAGE_SIZE}&offset=${offsetFrom(route)}`);
-  const list = element("div");
-  if (!response.reminders.length && !response.page.offset) {
-    list.append(
-      emptyState("No reminders yet. They appear here once a commitment you can read comes due under your reminder settings."),
-    );
+const WEEKDAY_CHOICES = [
+  ["MON", "Monday"],
+  ["TUE", "Tuesday"],
+  ["WED", "Wednesday"],
+  ["THU", "Thursday"],
+  ["FRI", "Friday"],
+  ["SAT", "Saturday"],
+  ["SUN", "Sunday"],
+];
+
+/** A repeating schedule built from choices, or a cron line typed by hand. `value()` is the cron line. */
+function scheduleBuilder(initialCron) {
+  const kind = select(
+    [
+      ["daily", "Every day"],
+      ["weekdays", "Every weekday (Mon–Fri)"],
+      ["weekly", "Every week on…"],
+      ["monthly", "Every month on day…"],
+      ["custom", "Custom (cron)"],
+    ],
+    initialCron ? "custom" : "daily",
+    { "aria-label": "Repeat" },
+  );
+  const time = element("input", { type: "time", value: "09:00", required: true, "aria-label": "Time" });
+  const weekday = select(WEEKDAY_CHOICES, "MON", { "aria-label": "Weekday" });
+  const monthDay = numberInput(1, { min: 1, max: 28, "aria-label": "Day of month" });
+  const custom = textInput(initialCron || "", { placeholder: "45 9 * * MON-FRI", "aria-label": "Cron schedule", maxlength: 100 });
+  const hint = element("span", { class: "hint" });
+  const weekdayLabel = labelled("On", weekday);
+  const monthDayLabel = labelled("Day", monthDay, "1 to 28, so every month has it.");
+  const timeLabel = labelled("Time", time);
+  const customLabel = labelled("Schedule", custom, "minute hour day-of-month month day-of-week, such as 45 9 * * MON-FRI.");
+  const sync = () => {
+    weekdayLabel.hidden = kind.value !== "weekly";
+    monthDayLabel.hidden = kind.value !== "monthly";
+    timeLabel.hidden = kind.value === "custom";
+    customLabel.hidden = kind.value !== "custom";
+    custom.required = kind.value === "custom";
+    time.required = kind.value !== "custom";
+  };
+  kind.addEventListener("change", sync);
+  sync();
+  const value = () => {
+    if (kind.value === "custom") {
+      return custom.value.trim();
+    }
+    const [hour, minute] = time.value.split(":").map(Number);
+    const at = `${minute} ${hour}`;
+    switch (kind.value) {
+      case "weekdays":
+        return `${at} * * MON-FRI`;
+      case "weekly":
+        return `${at} * * ${weekday.value}`;
+      case "monthly":
+        return `${at} ${monthDay.value} * *`;
+      default:
+        return `${at} * * *`;
+    }
+  };
+  return {
+    element: element("div", { class: "row" }, labelled("Repeat", kind), timeLabel, weekdayLabel, monthDayLabel, customLabel, hint),
+    value,
+  };
+}
+
+/** Set a reminder: after a wait, at a time, or on a schedule; optionally about an entry. */
+function setReminderCard() {
+  const message = textInput("", { required: true, maxlength: 300, placeholder: "Check the oven", "aria-label": "Message" });
+  const when = select(
+    [
+      ["in", "After a wait"],
+      ["at", "At a time"],
+      ["repeat", "Repeating"],
+    ],
+    "in",
+    { "aria-label": "When" },
+  );
+  const wait = textInput("10m", { required: true, pattern: "(\\d+[mhdw])+", placeholder: "10m, 1h30m, 2d", "aria-label": "Wait" });
+  const quick = element(
+    "div",
+    { class: "actions" },
+    [["10m", "10 min"], ["30m", "30 min"], ["1h", "1 hour"], ["3h", "3 hours"], ["1d", "1 day"]].map(([value, text]) =>
+      element("button", { type: "button", class: "small", onclick: () => (wait.value = value) }, text),
+    ),
+  );
+  const at = element("input", { type: "datetime-local", "aria-label": "At" });
+  const repeat = scheduleBuilder();
+  const spaces = spacesAllowing("read");
+  const linkSpace = select(spaceOptions(spaces, false), spaces[0], { "aria-label": "Space of the entry" });
+  let picker = entryPicker(linkSpace.value, "", { "aria-label": "Entry", required: false });
+  const pickerSlot = element("div", null, picker.element);
+  linkSpace.addEventListener("change", () => {
+    picker = entryPicker(linkSpace.value, "", { "aria-label": "Entry", required: false });
+    pickerSlot.replaceChildren(picker.element);
+  });
+  const waitPart = element("div", { class: "stack" }, labelled("Wait", wait, "Minutes m, hours h, days d, weeks w."), quick);
+  const atPart = labelled("At", at, "Your browser's time zone.");
+  const sync = () => {
+    waitPart.hidden = when.value !== "in";
+    wait.required = when.value === "in";
+    atPart.hidden = when.value !== "at";
+    at.required = when.value === "at";
+    repeat.element.hidden = when.value !== "repeat";
+  };
+  when.addEventListener("change", sync);
+  sync();
+  const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const result = element("div");
+  const submit = element("button", { type: "submit", class: "primary" }, "Set reminder");
+  const form = element(
+    "form",
+    {
+      class: "stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        busy(submit, result, async () => {
+          const body = { message: message.value.trim() };
+          if (when.value === "in") {
+            body.in = wait.value.trim();
+          } else if (when.value === "at") {
+            body.at = at.value;
+            body.timezone = browserZone;
+          } else {
+            body.cron = repeat.value();
+            body.timezone = browserZone;
+          }
+          const path = picker.input.value.trim();
+          if (path) {
+            body.link = `${linkSpace.value}/${path}`;
+          }
+          const view = await api("POST", "/v1/reminders", body);
+          setFlash("success", `Reminder set for ${formatTimestamp(view.next_fire_at)}.`);
+          render();
+        });
+      },
+    },
+    labelled("Message", message),
+    labelled("When", when),
+    waitPart,
+    atPart,
+    repeat.element,
+    spaces.length ? details("About an entry", false, element("div", { class: "row" }, spaces.length > 1 ? labelled("Space", linkSpace) : null, labelled("Entry", pickerSlot))) : null,
+    element("div", { class: "actions" }, submit),
+    result,
+  );
+  return sectionCard("Set a reminder", "For you; delivered on your reminder channels.", form);
+}
+
+/** One reminder link, if it is about an entry. */
+function reminderEntryLink(link, text) {
+  if (!link) {
+    return text;
   }
-  const deliveryTone = { delivered: "success", pending: "", failed: "warning", abandoned: "danger" };
-  for (const reminder of response.reminders) {
-    list.append(
+  const destination = splitFullPath(link);
+  return entryLink(destination.space, destination.path, text);
+}
+
+async function remindersView(route) {
+  const [response, upcoming] = await Promise.all([
+    api("GET", `/v1/reminders?limit=${PAGE_SIZE}&offset=${offsetFrom(route)}`),
+    api("GET", `/v1/reminders/upcoming?limit=${PAGE_SIZE}&offset=${offsetFrom(route, "upcoming_offset")}`),
+  ]);
+
+  const coming = element("div");
+  if (!upcoming.reminders.length && !upcoming.page.offset) {
+    coming.append(emptyState("Nothing set. Reminders you set, and routines with a schedule, show here before they fire."));
+  }
+  for (const reminder of upcoming.reminders) {
+    const messageArea = element("div");
+    const cancel = reminder.reminder_id
+      ? element(
+          "button",
+          {
+            type: "button",
+            class: "small danger",
+            onclick: (event) =>
+              busy(event.target, messageArea, async () => {
+                await api("DELETE", `/v1/reminders/upcoming/${encodeURIComponent(reminder.reminder_id)}`);
+                setFlash("success", "Reminder cancelled.");
+                render();
+              }),
+          },
+          "Cancel",
+        )
+      : null;
+    coming.append(
       element(
         "article",
         { class: "card" },
-        element("h3", null, entryLink(reminder.space_id, reminder.entry_path, reminder.title)),
+        element("h3", null, reminderEntryLink(reminder.link, reminder.title)),
+        element(
+          "div",
+          { class: "meta" },
+          badge(reminder.source === "set" ? "set" : "routine", "accent"),
+          element("span", null, formatTimestamp(reminder.next_fire_at)),
+          reminder.repeat !== "once" ? element("span", { class: "path" }, reminder.repeat) : null,
+        ),
+        messageArea,
+        cancel ? element("div", { class: "actions" }, cancel) : null,
+      ),
+    );
+  }
+  coming.append(...[pager(upcoming.page, upcoming.reminders.length, "upcoming_offset")].filter(Boolean));
+
+  const list = element("div");
+  if (!response.reminders.length && !response.page.offset) {
+    list.append(emptyState("Nothing sent yet."));
+  }
+  const deliveryTone = { delivered: "success", pending: "", failed: "warning", abandoned: "danger" };
+  for (const reminder of response.reminders) {
+    const messageArea = element("div");
+    const link = reminder.space_id && reminder.entry_path ? `${reminder.space_id}/${reminder.entry_path}` : null;
+    const act = (path, body, text) =>
+      element(
+        "button",
+        {
+          type: "button",
+          class: "small",
+          onclick: (event) =>
+            busy(event.target, messageArea, async () => {
+              await api("POST", `/v1/reminders/${encodeURIComponent(reminder.event_id)}/${path}`, body);
+              setFlash("success", text);
+              render();
+            }),
+        },
+        path === "snooze" ? "Snooze 10 min" : "Done",
+      );
+    list.append(
+      element(
+        "article",
+        { class: reminder.done_at ? "card done" : "card" },
+        element("h3", null, reminderEntryLink(link, reminder.title)),
         element(
           "div",
           { class: "meta" },
           badge(reminderKindText(reminder), reminder.kind === "overdue" ? "danger" : reminder.kind === "due_today" ? "warning" : "accent"),
-          element("span", null, `due ${reminder.due}`),
+          reminder.due ? element("span", null, `due ${reminder.due}`) : null,
           element("span", null, `sent ${formatTimestamp(reminder.created_at)}`),
+          reminder.done_at ? badge("done", "success") : null,
         ),
         reminder.deliveries.length
           ? element(
@@ -1823,6 +2082,8 @@ async function remindersView(route) {
               ),
             )
           : element("div", { class: "meta" }, "Listed here only (no delivery channel)."),
+        messageArea,
+        reminder.done_at ? null : element("div", { class: "actions" }, act("snooze", { in: "10m" }, "Snoozed for 10 minutes."), act("done", {}, "Marked done.")),
       ),
     );
   }
@@ -1830,7 +2091,11 @@ async function remindersView(route) {
   return element(
     "div",
     null,
-    viewHeader("Reminders", "Reminders sent to you, newest first.", element("a", { href: "#/account" }, "Reminder settings")),
+    viewHeader("Reminders", "Set your own, see what is coming, and what was sent.", element("a", { href: "#/account" }, "Reminder settings")),
+    setReminderCard(),
+    element("h3", null, "Coming up"),
+    coming,
+    element("h3", null, "Sent"),
     list,
   );
 }

@@ -23,6 +23,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../../migrations/0004_admin_and_token_scope.sql"),
     ),
     (6, include_str!("../../../migrations/0006_roles.sql")),
+    (
+        9,
+        include_str!("../../../migrations/0009_agents_act_for.sql"),
+    ),
 ];
 
 /// Turso-backed store for principals, space ACLs, hashed tokens, and audit logs.
@@ -846,6 +850,12 @@ impl PolicyStorage for TursoPolicyStore {
                     .await?;
                 connection
                     .execute(
+                        "DELETE FROM agent_owners WHERE agent_id = ?1 OR user_id = ?1",
+                        [Value::Text(principal_id.to_owned())],
+                    )
+                    .await?;
+                connection
+                    .execute(
                         "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?2)
                          WHERE principal_id = ?1",
                         [Value::Text(principal_id.to_owned()), Value::Text(now)],
@@ -926,6 +936,67 @@ impl PolicyStorage for TursoPolicyStore {
                 )
                 .await?;
             Ok(removed as usize)
+        })
+    }
+
+    fn acts_for<'a>(&'a self, agent_id: &'a str) -> BoxPolicyFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            let mut rows = connection
+                .query(
+                    "SELECT user_id FROM agent_owners WHERE agent_id = ?1",
+                    [Value::Text(agent_id.to_owned())],
+                )
+                .await?;
+            Ok(match rows.next().await? {
+                Some(row) => Some(row.get(0)?),
+                None => None,
+            })
+        })
+    }
+
+    fn set_acts_for<'a>(
+        &'a self,
+        agent_id: &'a str,
+        user_id: Option<&'a str>,
+    ) -> BoxPolicyFuture<'a, ()> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            connection
+                .execute(
+                    "DELETE FROM agent_owners WHERE agent_id = ?1",
+                    [Value::Text(agent_id.to_owned())],
+                )
+                .await?;
+            if let Some(user_id) = user_id {
+                connection
+                    .execute(
+                        "INSERT INTO agent_owners (agent_id, user_id) VALUES (?1, ?2)",
+                        [
+                            Value::Text(agent_id.to_owned()),
+                            Value::Text(user_id.to_owned()),
+                        ],
+                    )
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn list_acts_for(&self) -> BoxPolicyFuture<'_, std::collections::BTreeMap<String, String>> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            let mut rows = connection
+                .query(
+                    "SELECT agent_id, user_id FROM agent_owners ORDER BY agent_id",
+                    (),
+                )
+                .await?;
+            let mut owners = std::collections::BTreeMap::new();
+            while let Some(row) = rows.next().await? {
+                owners.insert(row.get::<String>(0)?, row.get::<String>(1)?);
+            }
+            Ok(owners)
         })
     }
 

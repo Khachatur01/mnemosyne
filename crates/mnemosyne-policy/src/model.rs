@@ -676,6 +676,19 @@ pub trait PolicyStorage: Send + Sync {
     /// Removes every membership of a space; returns how many there were.
     fn remove_space_memberships<'a>(&'a self, space_id: &'a SpaceId) -> BoxPolicyFuture<'a, usize>;
 
+    /// The user an agent works for, if any.
+    fn acts_for<'a>(&'a self, agent_id: &'a str) -> BoxPolicyFuture<'a, Option<String>>;
+
+    /// Lets an agent work for a user (or for nobody, with `None`).
+    fn set_acts_for<'a>(
+        &'a self,
+        agent_id: &'a str,
+        user_id: Option<&'a str>,
+    ) -> BoxPolicyFuture<'a, ()>;
+
+    /// Every agent that works for someone, and for whom.
+    fn list_acts_for(&self) -> BoxPolicyFuture<'_, std::collections::BTreeMap<String, String>>;
+
     /// Renames a space in memberships and in the scopes of tokens that name
     /// it. The audit log keeps the old name, as history.
     fn rename_space<'a>(&'a self, old: &'a SpaceId, new: &'a SpaceId) -> BoxPolicyFuture<'a, ()>;

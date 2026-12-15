@@ -212,13 +212,13 @@ async fn refuses_other_paths_methods_and_large_bodies() {
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
     }
 
-    let delete = client
-        .delete(format!("{web_url}/api/v1/session"))
+    let patch = client
+        .patch(format!("{web_url}/api/v1/session"))
         .bearer_auth(ALICE_TOKEN)
         .send()
         .await
         .unwrap();
-    assert_eq!(delete.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(patch.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     let too_large = client
         .post(format!("{web_url}/api/v1/spaces/private/inbox"))

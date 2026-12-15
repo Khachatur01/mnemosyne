@@ -7,7 +7,7 @@ Knowledge lives as [OKF](docs/architecture.md) Markdown files (YAML frontmatter)
 - **Review first.** New knowledge — written by an agent, extracted from a chat log, or typed in the CLI — goes to a space's `inbox/` and becomes `active` only after review (`accept`, `edit`, `merge`, `reject`).
 - **Provenance on every claim.** Entries record their sources, who said it, and whether it was stated or inferred by a model. Extracted items must quote their source verbatim.
 - **Spaces are the security boundary.** Each space is its own repository; tokens are scoped to spaces and operations, and every decision is written to an audit log.
-- **Commitments and reminders.** Entries of type `commitment` carry a `due` date, an optional `assignee` and a `completed` date. A scheduler reminds each user in their own timezone, through the channels they choose.
+- **Commitments and reminders.** Entries of type `commitment` carry a `due` date, an optional `assignee` and a `completed` date; routines carry a repeating schedule (cron). You, or an agent working for you, can also set reminders: in 10 minutes, at a time, or on a schedule. One scheduler sends all of them in each user's own time zone, on time, through the channels they choose, with snooze and done (also as Telegram buttons).
 
 Clients reach it over a REST API, over MCP (Streamable HTTP at `/mcp`) for AI agents, through `mnemosyne-cli`, and through `mnemosyne-web`, an optional web UI that runs as its own program.
 
@@ -57,7 +57,7 @@ The state directory holds:
 | People | Users and agents (AI clients); which users are admins. Only users can be admins; the last admin cannot be removed |
 | Roles | What each role may do inside a space. `owner` is built in; `editor`, `reader` and `agent-only` are defaults you may change, and you add your own |
 | Memberships | Each person's role per space |
-| Entry types | The types entries may have, all editable and removable (nine to start with). Each has a folder, a description that guides extraction, and options: `due_dates` (assignee, completion, reminders) and `extractable` |
+| Entry types | The types entries may have, all editable and removable (ten to start with). Each has a folder, a description that guides extraction, and options: `due_dates` (assignee, completion, reminders), `schedules` (a repeating reminder) and `extractable` |
 | Tokens | Which operations a token allows, in which spaces (or all spaces the holder belongs to, including future ones). The secret is shown once; the server keeps only its hash |
 | Models | Providers, each reached through an adapter (this build: `openai-compatible` for hosted or local servers such as Ollama and `anthropic`), and which models serve each task, in order with fallbacks (one for embeddings): `extract`, `embed`, `summarize`, `sensitive`, `conflict_check`. The service uses only generic options (answer length, reasoning effort, vector size); each adapter maps them and declares what it takes, so a provider is one module to add or replace. Changing the embedder re-indexes every space |
 | Reminders | Delivery channels (`log` to the server journal, `webhook` with an optional bearer token) and the scheduler: tick interval, delivery attempts, give-up age |
@@ -89,6 +89,8 @@ mnemosyne-cli complete private commitments/renew-passport.md --reopen
 
 mnemosyne-cli notify show
 mnemosyne-cli notify set --lead-days 7,1 --at 08:30 --timezone Europe/Berlin
+mnemosyne-cli remind "Check the oven" --in 10m
+mnemosyne-cli upcoming
 mnemosyne-cli reminders
 mnemosyne-cli whoami                          # your spaces, roles and permitted operations
 

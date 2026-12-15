@@ -56,9 +56,23 @@ pub struct PushedReminder {
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct PushedEvent {
+    #[serde(default)]
+    pub event_id: String,
     pub principal_id: String,
-    pub space_id: String,
-    pub entry_path: String,
+    /// `upcoming`, `due_today`, `overdue` (a commitment), `scheduled` or `manual`.
+    #[serde(default)]
+    pub kind: String,
+    /// The entry it is about, when it is about one.
+    #[serde(default)]
+    pub space_id: Option<String>,
+    #[serde(default)]
+    pub entry_path: Option<String>,
+}
+
+impl PushedEvent {
+    fn is_commitment(&self) -> bool {
+        matches!(self.kind.as_str(), "upcoming" | "due_today" | "overdue")
+    }
 }
 
 pub struct Bot {
@@ -103,25 +117,52 @@ impl Bot {
         }
     }
 
-    /// Sends a reminder to every chat linked to its recipient, each with a
-    /// button that marks the commitment done.
+    /// Sends a reminder to every chat linked to its recipient, with buttons:
+    /// a commitment can be completed, any other reminder marked done, and
+    /// every reminder snoozed for ten minutes.
     pub async fn send_reminder(&self, reminder: &PushedReminder) -> Result<usize, PushError> {
-        let chats = self.state.chats_of(&reminder.event.principal_id);
+        let event = &reminder.event;
+        let chats = self.state.chats_of(&event.principal_id);
         if chats.is_empty() {
-            return Err(PushError::NotLinked(reminder.event.principal_id.clone()));
+            return Err(PushError::NotLinked(event.principal_id.clone()));
         }
         for (chat_id, _) in &chats {
-            let id = self.state.remember_action(
-                *chat_id,
-                PendingAction::Complete {
-                    space: reminder.event.space_id.clone(),
-                    path: reminder.event.entry_path.clone(),
-                },
-            )?;
-            let buttons = [Button {
-                label: "Done".to_owned(),
-                data: format!("{CALLBACK_PREFIX}{id}"),
-            }];
+            let mut buttons = Vec::new();
+            let finish = match (&event.space_id, &event.entry_path) {
+                (Some(space), Some(path)) if event.is_commitment() => Some((
+                    "Complete",
+                    PendingAction::Complete {
+                        space: space.clone(),
+                        path: path.clone(),
+                    },
+                )),
+                _ if !event.event_id.is_empty() => Some((
+                    "Done",
+                    PendingAction::Dismiss {
+                        event_id: event.event_id.clone(),
+                    },
+                )),
+                _ => None,
+            };
+            if let Some((label, action)) = finish {
+                let id = self.state.remember_action(*chat_id, action)?;
+                buttons.push(Button {
+                    label: label.to_owned(),
+                    data: format!("{CALLBACK_PREFIX}{id}"),
+                });
+            }
+            if !event.event_id.is_empty() {
+                let id = self.state.remember_action(
+                    *chat_id,
+                    PendingAction::Snooze {
+                        event_id: event.event_id.clone(),
+                    },
+                )?;
+                buttons.push(Button {
+                    label: "Snooze 10 min".to_owned(),
+                    data: format!("{CALLBACK_PREFIX}{id}"),
+                });
+            }
             self.telegram
                 .send_message(
                     *chat_id,
@@ -636,6 +677,14 @@ impl Bot {
             PendingAction::Complete { space, path } => complete(&client, space, path)
                 .await
                 .map(|()| "Marked done.".to_owned()),
+            PendingAction::Snooze { event_id } => client
+                .snooze_reminder(event_id, None)
+                .await
+                .map(|_| "Snoozed for 10 minutes.".to_owned()),
+            PendingAction::Dismiss { event_id } => client
+                .reminder_done(event_id)
+                .await
+                .map(|_| "Done.".to_owned()),
         };
         match outcome {
             Ok(text) => {

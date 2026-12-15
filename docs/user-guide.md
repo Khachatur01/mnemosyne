@@ -311,13 +311,49 @@ mnemosyne-cli notify set --disable
 
 ### How reminders are sent
 
-The scheduler wakes every few minutes (the admin sets the interval). For each open commitment with a due date that you may be reminded about, it works out the reminder that is due now: one of the lead days, the due date, or an overdue repeat, each opening at your delivery time in your time zone. Each reminder is recorded once and sent to each of your channels. If the server was down, you get one catch-up reminder for the latest slot, not a backlog. Changing a due date starts a new series.
+Every reminder, whatever it comes from, goes through the same log and the same channels, and can be snoozed or marked done. They come from three places:
 
-Reminders reach only people who can still read the space: removing someone from a space, or revoking their token's access, stops their reminders at the next tick.
+| Source | Example | Who is reminded |
+|---|---|---|
+| A commitment's due date | "Renew passport", due 2027-02-01 | The assignee, or every reader of the space with reminders on |
+| An entry's schedule | A routine "Water the plants" with `remind: 0 9 * * SAT` | The assignee, or every reader of the space with reminders on |
+| A reminder you set | "Check the oven" in 10 minutes; "Stand-up" every weekday at 9:45 | You (an agent working for you may set them for you) |
 
-A failed delivery is retried on later ticks up to the admin's attempt limit; a reminder older than the give-up age is abandoned. **Reminders** in the web UI (or `mnemosyne-cli reminders`) shows each reminder and, per channel, whether it was delivered, is pending, failed or was abandoned.
+The scheduler wakes at the next moment something is due, and at least every few minutes (the admin sets the interval), so a reminder set for 14:30 arrives at 14:30. For each open commitment it works out the reminder due now: one of the lead days, the due date, or an overdue repeat, each opening at your delivery time in your time zone. A schedule fires at its times in your time zone. Each reminder is recorded once and sent to each of your channels. If the server was down, you get one catch-up reminder for the latest slot or firing, not a backlog; a set reminder more than the give-up age late is listed but not pushed. Changing a due date starts a new series.
 
-**Message text** looks like `Due in 3 days (2027-02-01): Renew passport [private:commitments/renew-passport.md]`.
+Reminders about an entry reach only people who can still read its space: removing someone from a space, or revoking their token's access, stops them at the next tick.
+
+A failed delivery is retried on later ticks up to the admin's attempt limit; a reminder older than the give-up age is abandoned. Sent reminders are kept for 90 days.
+
+**Message text** looks like `Due in 3 days (2027-02-01): Renew passport [private/commitments/renew-passport.md]`, `Scheduled: Water the plants [home/routines/water-the-plants.md]` or `Reminder: Check the oven`.
+
+### Setting reminders
+
+In the web UI, **Reminders → Set a reminder**: a message, and when:
+
+- **After a wait:** `10m`, `1h30m`, `2d`, `1w`, or a quick button (10 min to 1 day).
+- **At a time:** a date and time in your browser's time zone.
+- **Repeating:** every day, every weekday, every week on a day, every month on a day, at a time; or a cron line (`minute hour day-of-month month day-of-week`, such as `45 9 * * MON-FRI`).
+
+Optionally it is about an entry (**About an entry**), which then appears as a link. **Coming up** lists what you set and the schedules of routines you read, soonest first, with **Cancel** for those you set. **Sent** lists what was sent, with **Snooze 10 min** (it comes back, as a new reminder) and **Done** (no more delivery attempts).
+
+```bash
+mnemosyne-cli remind "Check the oven" --in 10m
+mnemosyne-cli remind "Call Anna" --at 2026-12-16T18:30
+mnemosyne-cli remind "Stand-up" --cron "45 9 * * MON-FRI" --timezone Asia/Yerevan
+mnemosyne-cli remind "Read this again" --in 3d --link home/decisions/use-turso
+mnemosyne-cli upcoming
+mnemosyne-cli cancel-reminder 1f3a9c2e7b6d4a10
+mnemosyne-cli reminders                      # sent, with their ids
+mnemosyne-cli snooze 9a8b7c6d5e4f3a2b --in 30m
+mnemosyne-cli done 9a8b7c6d5e4f3a2b
+```
+
+Times without an offset are read in the time zone you give, or else your own (from your reminder settings). A reminder is at least a minute and at most a year away; at most 500 may wait at once. Set reminders go to the channels you name, or else your reminder channels, even when commitment reminders are switched off in your settings.
+
+**Routines.** An entry of a type with **Schedules** (`routine` on a new server) may carry a schedule: in **Remember**, tick **Remind on a schedule**, choose the repeat, and optionally an end date. Over the API this is `remind` (a cron line) and `remind_until` (a date). The schedule is read in each reader's time zone, so `0 9 * * SAT` means Saturday 9:00 wherever each of them is.
+
+**Agents.** An admin can set an agent to work for one user (**Admin → People**, *Works for*). Its token may then carry `manage_notifications`, and the agent may set, list, cancel, snooze and finish that user's reminders, over MCP `set_reminder` and the other reminder tools. It never sees or changes the user's reminder settings.
 
 ### Telegram bot
 
@@ -387,7 +423,8 @@ Other MCP clients take the same URL and header, often as JSON:
 | `review_inbox` | List or review the inbox | `review_inbox` (not in `agent-only`) |
 | `whoami` | Who the token belongs to, its spaces, roles and operations | any valid token |
 | `reminder_settings` | Show your reminder settings (no arguments) or change them (any field) | `manage_notifications`, users only |
-| `list_reminders` | Your reminders and their delivery | `manage_notifications`, users only |
+| `list_reminders` | Reminders sent to you, and their delivery | `manage_notifications` (users, or an agent working for one) |
+| `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done` | Set reminders, what is coming, snooze and done | `manage_notifications` (users, or an agent working for one) |
 | `admin_overview`, `administer`, `provider_models`, `admin_history`, `audit_log` | Administration | admin users only; never agents |
 
 With the `agent-only` role an agent can read and propose, but never accept its own proposals: a person reviews everything it writes.
@@ -510,8 +547,9 @@ Entry types are data. A new server starts with nine (below); change, remove or a
 - **Description:** shown to people, and given to the model when it extracts entries, so it decides what the model files under the type.
 - **Due dates:** its entries can have a due date and an assignee, be completed, and get reminders; they are the ones listed under **Commitments**. Without it, `due` and `assignee` are refused.
 - **Extractable** (default on): extraction from sources may propose it, and gives a due date only to types with due dates.
+- **Schedules:** its entries may carry a repeating reminder (`remind`, a cron line, and optionally `remind_until`), which reminds the assignee, or every reader of the space, each time it fires. See [Setting reminders](#setting-reminders).
 
-The starting types: `commitment` (due dates), `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, and `sensitive` (not extractable).
+The starting types: `commitment` (due dates), `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, `sensitive` (not extractable), and `routine` (schedules).
 
 Removing a type keeps existing entries as they are, but new entries cannot use it, and if it had due dates its entries are no longer listed or reminded. The last type cannot be removed. With no extractable type, ingest is unavailable.
 
@@ -750,7 +788,12 @@ All endpoints except `/healthz` need `Authorization: Bearer <token>`. Every list
 | `POST` | `/v1/spaces/{space}/commitments/complete` | `path`, and `completed_on` or `reopen: true` (not both) | Complete or reopen |
 | `GET` | `/v1/notifications/preferences` | | Your reminder settings and the available channels |
 | `PUT` | `/v1/notifications/preferences` | any of `enabled`, `channels`, `lead_days`, `remind_on_due_date`, `overdue_repeat_days`, `overdue_horizon_days`, `deliver_at`, `timezone`, `spaces` | Change them |
-| `GET` | `/v1/reminders` | `limit` | Your reminders with delivery states |
+| `GET` | `/v1/reminders` | `limit`, `offset` | Reminders sent to you, with delivery states and `event_id` |
+| `POST` | `/v1/reminders` | `message`, one of `in` / `at` / `cron`, `timezone?`, `link?`, `channels?` | Set a reminder (201) |
+| `GET` | `/v1/reminders/upcoming` | `limit`, `offset` | Set reminders and schedules to come |
+| `DELETE` | `/v1/reminders/upcoming/{reminder_id}` | | Cancel a set reminder |
+| `POST` | `/v1/reminders/{event_id}/snooze` | `in?` (default `10m`) | Bring a sent reminder back later |
+| `POST` | `/v1/reminders/{event_id}/done` | | Mark a sent reminder done |
 | `POST` | `/v1/notifications/link-codes` | | Make a one-time 15-minute chat link code (users only) |
 | `DELETE` | `/v1/notifications/link` | | Revoke the calling chat-link token |
 | `POST` | `/v1/link-codes/redeem` | `code`, `label?` | Exchange a link code for a scoped user token (no auth; rate-limited) |
@@ -768,7 +811,7 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 |---|---|
 | `put_space` | `space_id`, `path?` (only when adding), `sensitive?`, `owner_names?`, `owner?` (only when adding; default: you) |
 | `remove_space` | `space_id` |
-| `put_principal` | `principal_id`, `display_name`, `kind` (`user`, `agent`), `admin?` (users only) |
+| `put_principal` | `principal_id`, `display_name`, `kind` (`user`, `agent`), `admin?` (users only), `acts_for?` (agents only: the user it works for) |
 | `remove_principal` | `principal_id` |
 | `set_membership` | `space_id`, `principal_id`, `role` (an existing role; agents cannot be `owner`) |
 | `remove_membership` | `space_id`, `principal_id` |
@@ -782,7 +825,7 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 | `set_reminder_schedule` | at least one of `tick_seconds`, `max_attempts`, `max_delivery_age_hours` (each 1 or more) |
 | `set_ingest_settings` | `settings`: `{max_part_chars, max_parts, max_source_bytes, duplicate_similarity, related_similarity, max_neighbors, min_confidence}` |
 | `set_committer` | `name`, `email` |
-| `put_entry_type` | `name`, `folder`, `description`, `due_dates?` (default false), `extractable?` (default true) |
+| `put_entry_type` | `name`, `folder`, `description`, `due_dates?` (default false), `extractable?` (default true), `schedules?` (default false) |
 | `remove_entry_type` | `name` (not the last type) |
 | `put_role` | `name`, `description`, `operations` (space operations, at least one; not `owner`) |
 | `remove_role` | `name` (when nobody holds it) |
@@ -795,7 +838,7 @@ The answer is `{"summary": "...", "revision": 7}` (the new configuration revisio
 
 ### MCP tools
 
-`search`, `read`, `remember`, `ingest`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`, `link_chat`; for admins `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`, `audit_log`. The endpoint is `POST /mcp` with the bearer token; `tools/list` describes each tool's arguments.
+`search`, `read`, `remember`, `ingest`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `link_chat`; for admins `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`, `audit_log`. The endpoint is `POST /mcp` with the bearer token; `tools/list` describes each tool's arguments.
 
 ### CLI commands
 
@@ -816,7 +859,9 @@ List commands (`search`, `inbox list`, `commitments`, `reminders`, `admin histor
 | `mnemosyne-cli graph [--space S]… [--include-inbox] [--include-archived]` | The knowledge graph, as `source -> target` lines (`--json` for all of it) |
 | `mnemosyne-cli commitments [--space S]… [--include-completed] [--include-inbox] [--include-archived] [--limit N] [--offset N]` | List commitments |
 | `mnemosyne-cli complete <space> <path> [--on D \| --reopen]` | Complete or reopen |
-| `mnemosyne-cli reminders [--limit N]` | Your reminders |
+| `mnemosyne-cli reminders [--limit N] [--offset N]` | Reminders sent to you |
+| `mnemosyne-cli remind MESSAGE (--in W | --at T | --cron C) [--timezone Z] [--link space/path] [--channel C]…` | Set a reminder |
+| `mnemosyne-cli upcoming`, `cancel-reminder ID`, `snooze EVENT [--in W]`, `done EVENT` | What is coming; cancel, snooze, done |
 | `mnemosyne-cli notify show` | Your reminder settings |
 | `mnemosyne-cli notify set [--enable\|--disable] [--channel C]… [--no-channels] [--lead-days 7,1] [--remind-on-due-date true\|false] [--overdue-every N] [--overdue-horizon N] [--at HH:MM] [--timezone TZ] [--space S]… [--all-spaces]` | Change them |
 | `mnemosyne-cli link` | Make a one-time link code for a chat bot |

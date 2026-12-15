@@ -234,7 +234,7 @@ fn delivered_slots(channel: &RecordingChannel) -> Vec<(String, String)> {
     channel
         .delivered()
         .into_iter()
-        .map(|event| (event.entry_path, event.slot))
+        .map(|event| (event.entry_path.unwrap_or_default(), event.slot))
         .collect()
 }
 
@@ -439,7 +439,7 @@ async fn preferences_ticks_completion_and_revocation() {
         &("commitments/launch.md".to_owned(), "due".to_owned())
     );
     let bob_last = server.phone.delivered().pop().unwrap();
-    assert_eq!(bob_last.entry_path, "commitments/visa.md");
+    assert_eq!(bob_last.entry_path.as_deref(), Some("commitments/visa.md"));
     assert_eq!(bob_last.slot, "before-2");
 
     // The reminder feed, newest first, with delivery outcomes.

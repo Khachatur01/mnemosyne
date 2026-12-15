@@ -34,9 +34,26 @@ pub enum StateError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingAction {
-    Accept { space: String, inbox_path: String },
-    Reject { space: String, inbox_path: String },
-    Complete { space: String, path: String },
+    Accept {
+        space: String,
+        inbox_path: String,
+    },
+    Reject {
+        space: String,
+        inbox_path: String,
+    },
+    Complete {
+        space: String,
+        path: String,
+    },
+    /// Bring a sent reminder back in ten minutes.
+    Snooze {
+        event_id: String,
+    },
+    /// Mark a sent reminder done.
+    Dismiss {
+        event_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

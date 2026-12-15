@@ -17,7 +17,7 @@ use crate::admin::{AdminAction, AuditLogQueryParams, HistoryQueryParams};
 use crate::api_types::{
     CompleteCommitmentRequest, DEFAULT_PAGE_SIZE, IngestRequest, ListCommitmentsOptions,
     NotificationPreferenceUpdate, PageQuery, RemindersQueryParams, ReviewInboxRequest,
-    SearchRequest, WriteInboxRequest,
+    SearchRequest, SetReminderRequest, SnoozeRequest, WriteInboxRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
@@ -533,6 +533,76 @@ async fn handle_tool_call(
             let response = service.list_reminders(raw_token, args).await?;
             Ok(serde_json::to_value(response).expect("serializable ListRemindersResponse"))
         }
+        "set_reminder" => {
+            let request: SetReminderRequest =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
+                    McpCallFailure::InvalidParams(format!(
+                        "invalid `set_reminder` arguments: {error}"
+                    ))
+                })?;
+            let view = service.set_reminder(raw_token, request).await?;
+            Ok(serde_json::to_value(view).expect("serializable SetReminderView"))
+        }
+        "upcoming_reminders" => {
+            let page: PageQuery = serde_json::from_value(parsed.arguments).map_err(|error| {
+                McpCallFailure::InvalidParams(format!(
+                    "invalid `upcoming_reminders` arguments: {error}"
+                ))
+            })?;
+            let response = service.upcoming_reminders(raw_token, page).await?;
+            Ok(serde_json::to_value(response).expect("serializable UpcomingRemindersResponse"))
+        }
+        "cancel_reminder" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CancelArguments {
+                reminder_id: String,
+            }
+            let args: CancelArguments =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
+                    McpCallFailure::InvalidParams(format!(
+                        "invalid `cancel_reminder` arguments: {error}"
+                    ))
+                })?;
+            let view = service
+                .cancel_reminder(raw_token, &args.reminder_id)
+                .await?;
+            Ok(serde_json::to_value(view).expect("serializable SetReminderView"))
+        }
+        "snooze_reminder" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SnoozeArguments {
+                event_id: String,
+                #[serde(default, rename = "in")]
+                in_: Option<crate::api_types::WaitFor>,
+            }
+            let args: SnoozeArguments =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
+                    McpCallFailure::InvalidParams(format!(
+                        "invalid `snooze_reminder` arguments: {error}"
+                    ))
+                })?;
+            let view = service
+                .snooze_reminder(raw_token, &args.event_id, SnoozeRequest { in_: args.in_ })
+                .await?;
+            Ok(serde_json::to_value(view).expect("serializable SetReminderView"))
+        }
+        "reminder_done" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct DoneArguments {
+                event_id: String,
+            }
+            let args: DoneArguments =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
+                    McpCallFailure::InvalidParams(format!(
+                        "invalid `reminder_done` arguments: {error}"
+                    ))
+                })?;
+            let done_at = service.reminder_done(raw_token, &args.event_id).await?;
+            Ok(json!({ "event_id": args.event_id, "done_at": done_at }))
+        }
         "admin_overview" => {
             let overview = service.admin_overview(raw_token).await?;
             Ok(serde_json::to_value(overview).expect("serializable AdminOverview"))
@@ -761,6 +831,64 @@ pub(crate) fn tool_definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
                     "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." }
                 }
+            }
+        },
+        {
+            "name": "set_reminder",
+            "description": "Set a reminder for yourself (an agent: for the user it works for). Exactly one of `in` (`10m`, `2h30m`, `3d`), `at` (`2026-12-16T18:30`, read in `timezone` or the user's own; or with an offset) or `cron` (five fields, such as `45 9 * * MON-FRI`, read in `timezone` or the user's own). It is delivered on `channels` or the user's reminder channels. `link` names an entry as `space/path`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": "What to be reminded of; one line." },
+                    "in": { "type": "string", "description": "A wait: `10m`, `2h30m`, `3d`, `1w` (one minute to a year)." },
+                    "at": { "type": "string", "description": "A time to come: `2026-12-16T18:30`, or RFC 3339 with an offset." },
+                    "cron": { "type": "string", "description": "A repeating schedule: minute hour day-of-month month day-of-week." },
+                    "timezone": { "type": "string", "description": "IANA time zone for `at` or `cron`, such as `Asia/Yerevan`." },
+                    "link": { "type": "string", "description": "An entry it is about: `space/path`." },
+                    "channels": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["message"]
+            }
+        },
+        {
+            "name": "upcoming_reminders",
+            "description": "Reminders to come, soonest first: those set (with `reminder_id` to cancel) and entries' schedules.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
+                }
+            }
+        },
+        {
+            "name": "cancel_reminder",
+            "description": "Cancel a set reminder by its `reminder_id` (from `upcoming_reminders`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "reminder_id": { "type": "string" } },
+                "required": ["reminder_id"]
+            }
+        },
+        {
+            "name": "snooze_reminder",
+            "description": "Bring a sent reminder (by `event_id`, from `list_reminders`) back after a wait (`in`, default `10m`); it is marked done.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "event_id": { "type": "string" },
+                    "in": { "type": "string" }
+                },
+                "required": ["event_id"]
+            }
+        },
+        {
+            "name": "reminder_done",
+            "description": "Mark a sent reminder (by `event_id`) done; deliveries not yet made are dropped.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "event_id": { "type": "string" } },
+                "required": ["event_id"]
             }
         },
         {

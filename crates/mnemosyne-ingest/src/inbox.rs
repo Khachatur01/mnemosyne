@@ -13,6 +13,10 @@ pub const ARCHIVE_FOLDER: &str = "archive/";
 pub mod keys {
     pub const ATTRIBUTION: &str = "attribution";
     pub const DUE: &str = "due";
+    /// On a type with schedules: a cron line, read in each recipient's time zone.
+    pub const REMIND: &str = "remind";
+    /// No scheduled reminders after this date (`YYYY-MM-DD`).
+    pub const REMIND_UNTIL: &str = "remind_until";
     pub const TARGET_PATH: &str = "x-target-path";
     pub const REVIEWED_BY: &str = "reviewed_by";
     /// Verbatim passages from the source that support the entry.

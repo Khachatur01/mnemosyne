@@ -96,21 +96,27 @@ pub enum SecretUpdate {
 // Principals
 
 /// A user, who may be an admin, or an agent, who never is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrincipalRole {
-    User { admin: bool },
-    Agent,
+    User {
+        admin: bool,
+    },
+    /// An agent, optionally working for one user: it may then manage that
+    /// user's set reminders.
+    Agent {
+        acts_for: Option<PrincipalId>,
+    },
 }
 
 impl PrincipalRole {
-    fn kind(self) -> PrincipalKind {
+    fn kind(&self) -> PrincipalKind {
         match self {
             Self::User { .. } => PrincipalKind::User,
-            Self::Agent => PrincipalKind::Agent,
+            Self::Agent { .. } => PrincipalKind::Agent,
         }
     }
 
-    fn is_admin(self) -> bool {
+    fn is_admin(&self) -> bool {
         matches!(self, Self::User { admin: true })
     }
 }
@@ -132,17 +138,30 @@ pub struct PrincipalFields {
     pub kind: PrincipalKind,
     #[serde(default)]
     pub admin: bool,
+    /// Agents only: the user it works for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acts_for: Option<PrincipalId>,
 }
 
 impl TryFrom<PrincipalFields> for PrincipalSpec {
     type Error = &'static str;
 
     fn try_from(fields: PrincipalFields) -> Result<Self, Self::Error> {
-        let role = match (fields.kind, fields.admin) {
-            (PrincipalKind::User, admin) => PrincipalRole::User { admin },
-            (PrincipalKind::Agent, false) => PrincipalRole::Agent,
-            (PrincipalKind::Agent, true) => return Err("only users can be admins, not agents"),
+        let role = match (fields.kind, fields.admin, fields.acts_for) {
+            (PrincipalKind::User, _, Some(_)) => {
+                return Err("only agents work for someone, not users");
+            }
+            (PrincipalKind::User, admin, None) => PrincipalRole::User { admin },
+            (PrincipalKind::Agent, false, acts_for) => PrincipalRole::Agent { acts_for },
+            (PrincipalKind::Agent, true, _) => return Err("only users can be admins, not agents"),
         };
+        if let PrincipalRole::Agent {
+            acts_for: Some(owner),
+        } = &role
+            && owner == &fields.principal_id
+        {
+            return Err("an agent cannot work for itself");
+        }
         Ok(Self {
             principal_id: fields.principal_id,
             display_name: fields.display_name,
@@ -158,6 +177,10 @@ impl From<PrincipalSpec> for PrincipalFields {
             display_name: spec.display_name,
             kind: spec.role.kind(),
             admin: spec.role.is_admin(),
+            acts_for: match spec.role {
+                PrincipalRole::Agent { acts_for } => acts_for,
+                PrincipalRole::User { .. } => None,
+            },
         }
     }
 }
@@ -780,6 +803,8 @@ pub struct AdminOverview {
     pub settings: ServiceSettings,
     pub stored_secrets: Vec<String>,
     pub principals: Vec<Principal>,
+    /// Agents that work for a user, and for whom.
+    pub agent_owners: BTreeMap<String, String>,
     pub memberships: Vec<SpaceMembership>,
     pub tokens: Vec<TokenMetadata>,
     pub roles: Vec<RoleDefinition>,
@@ -859,6 +884,7 @@ impl MnemosyneService {
             settings: runtime.settings.clone(),
             stored_secrets,
             principals: self.policy().list_principals().await?,
+            agent_owners: self.policy().list_acts_for().await?,
             memberships: self.policy().list_memberships(None).await?,
             tokens: self.policy().list_tokens().await?,
             roles: self.policy().list_roles().await?,
@@ -1053,6 +1079,16 @@ impl MnemosyneService {
                 {
                     self.ensure_another_admin(&principal_id).await?;
                 }
+                let acts_for = match &spec.role {
+                    PrincipalRole::Agent { acts_for } => acts_for.as_ref().map(ToString::to_string),
+                    PrincipalRole::User { .. } => None,
+                };
+                if let Some(owner) = &acts_for {
+                    let owner_principal = self.require_principal(owner).await?;
+                    if owner_principal.kind != PrincipalKind::User {
+                        return Err(invalid(format!("`{owner}` is not a user")));
+                    }
+                }
                 self.policy()
                     .upsert_principal(
                         &Principal::new(
@@ -1063,11 +1099,19 @@ impl MnemosyneService {
                         .with_admin(spec.role.is_admin()),
                     )
                     .await?;
+                if spec.role.kind() == PrincipalKind::Agent {
+                    self.policy()
+                        .set_acts_for(&principal_id, acts_for.as_deref())
+                        .await?;
+                }
                 Ok(access_outcome(format!(
-                    "{} {} `{principal_id}`{}",
+                    "{} {} `{principal_id}`{}{}",
                     if existing.is_some() { "Update" } else { "Add" },
                     spec.role.kind(),
-                    if spec.role.is_admin() { " (admin)" } else { "" }
+                    if spec.role.is_admin() { " (admin)" } else { "" },
+                    acts_for
+                        .map(|owner| format!(", working for `{owner}`"))
+                        .unwrap_or_default()
                 )))
             }
 
@@ -1463,12 +1507,17 @@ impl MnemosyneService {
     async fn issue_token(&self, spec: TokenSpec) -> Result<AdminOutcome, ServerError> {
         let principal_id = spec.principal_id.to_string();
         let principal = self.require_principal(&principal_id).await?;
-        // Operations the holder could never use are refused, not issued.
+        // Operations the holder could never use are refused, not issued. An
+        // agent working for someone may manage that person's reminders.
+        let works_for_someone = principal.kind == PrincipalKind::Agent
+            && self.policy().acts_for(&principal_id).await?.is_some();
         let unusable: Vec<&str> = spec
             .operations
             .iter()
             .filter(|operation| match operation {
-                Operation::ManageNotifications => principal.kind == PrincipalKind::Agent,
+                Operation::ManageNotifications => {
+                    principal.kind == PrincipalKind::Agent && !works_for_someone
+                }
                 Operation::Administer => !principal.admin || principal.kind == PrincipalKind::Agent,
                 _ => false,
             })
@@ -1479,7 +1528,7 @@ impl MnemosyneService {
                 "`{principal_id}` could never use {}: {}",
                 unusable.join(", "),
                 if principal.kind == PrincipalKind::Agent {
-                    "agents have no personal settings and cannot administer"
+                    "agents cannot administer, and manage reminders only when they work for a user"
                 } else {
                     "only admins can administer; make them admin first"
                 }
@@ -1759,7 +1808,7 @@ mod tests {
         assert!(matches!(
             agent,
             AdminAction::PutPrincipal(PrincipalSpec {
-                role: PrincipalRole::Agent,
+                role: PrincipalRole::Agent { acts_for: None },
                 ..
             })
         ));

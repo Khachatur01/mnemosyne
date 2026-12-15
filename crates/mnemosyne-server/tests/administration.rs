@@ -727,7 +727,7 @@ async fn entry_types_are_data_and_behaviour_follows_their_options() {
     let (_, session) = server.get(&admin, "/v1/session").await;
     assert_eq!(
         session["entry_types"].as_array().unwrap().len(),
-        9,
+        10,
         "seeded"
     );
 
@@ -1376,4 +1376,239 @@ fn git_head(repository: &Path) -> String {
     .unwrap()
     .head_revision()
     .unwrap()
+}
+
+#[tokio::test]
+async fn reminders_set_fire_snooze_and_follow_schedules() {
+    use chrono::{DateTime, Duration, Utc};
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    server
+        .act_ok(&admin, json!({ "action": "put_space", "space_id": "home" }))
+        .await;
+    server
+        .act_ok(
+            &admin,
+            json!({ "action": "put_channel", "name": "journal", "kind": "log" }),
+        )
+        .await;
+    let response = server
+        .http
+        .put(format!("{}/v1/notifications/preferences", server.base_url))
+        .bearer_auth(&admin)
+        .json(&json!({ "channels": ["journal"], "deliver_at": "00:00", "timezone": "UTC" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let time = |value: &Value| {
+        DateTime::parse_from_rfc3339(value.as_str().unwrap())
+            .unwrap()
+            .with_timezone(&Utc)
+    };
+
+    // A reminder in ten minutes waits, then fires once.
+    let (status, oven) = server
+        .post(
+            &admin,
+            "/v1/reminders",
+            json!({ "message": "Check the oven", "in": "10m" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{oven}");
+    assert_eq!(oven["repeat"], "once");
+    let (_, upcoming) = server.get(&admin, "/v1/reminders/upcoming").await;
+    assert_eq!(upcoming["reminders"][0]["title"], "Check the oven");
+    let fires_at = time(&oven["next_fire_at"]);
+    let report = server
+        .service
+        .run_reminder_tick(fires_at - Duration::seconds(5))
+        .await
+        .unwrap();
+    assert_eq!(report.new_reminders, 0, "not yet");
+    assert_eq!(report.next_wake, Some(fires_at));
+    let report = server
+        .service
+        .run_reminder_tick(fires_at + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(report.new_reminders, 1);
+    let (_, feed) = server.get(&admin, "/v1/reminders").await;
+    let sent = &feed["reminders"][0];
+    assert_eq!(sent["kind"], "manual");
+    assert_eq!(sent["title"], "Check the oven");
+    assert_eq!(sent["deliveries"][0]["channel"], "journal");
+    let (_, upcoming) = server.get(&admin, "/v1/reminders/upcoming").await;
+    assert!(
+        upcoming["reminders"].as_array().unwrap().is_empty(),
+        "{upcoming}"
+    );
+
+    // Snooze brings it back later; done stops it.
+    let event_id = sent["event_id"].as_str().unwrap().to_owned();
+    let (status, snoozed) = server
+        .post(
+            &admin,
+            &format!("/v1/reminders/{event_id}/snooze"),
+            json!({ "in": "5m" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{snoozed}");
+    assert_eq!(snoozed["message"], "Check the oven");
+    let (_, feed) = server.get(&admin, "/v1/reminders").await;
+    assert!(
+        !feed["reminders"][0]["done_at"].is_null(),
+        "snoozing marks it done"
+    );
+    let (status, done) = server
+        .post(&admin, &format!("/v1/reminders/{event_id}/done"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+
+    // A repeating reminder, then cancelled.
+    let (_, standup) = server
+        .post(
+            &admin,
+            "/v1/reminders",
+            json!({ "message": "Stand-up", "cron": "45 9 * * MON-FRI", "timezone": "Asia/Yerevan" }),
+        )
+        .await;
+    assert_eq!(standup["repeat"], "45 9 * * MON-FRI");
+    assert_eq!(standup["timezone"], "Asia/Yerevan");
+    let reminder_id = standup["reminder_id"].as_str().unwrap();
+    let response = server
+        .http
+        .delete(format!(
+            "{}/v1/reminders/upcoming/{reminder_id}",
+            server.base_url
+        ))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, upcoming) = server.get(&admin, "/v1/reminders/upcoming").await;
+    assert!(
+        upcoming["reminders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|reminder| reminder["title"] != "Stand-up"),
+        "{upcoming}"
+    );
+
+    // Requests that cannot work are refused when read.
+    for refused in [
+        json!({ "message": "x" }),
+        json!({ "message": "x", "in": "10m", "at": "2030-01-01T09:00" }),
+        json!({ "message": "x", "in": "10s" }),
+        json!({ "message": "x", "in": "10m", "timezone": "UTC" }),
+        json!({ "message": "x", "cron": "61 * * * *" }),
+        json!({ "message": "x", "at": "2001-01-01T09:00" }),
+        json!({ "message": "x", "in": "10m", "link": "home/nothing/here" }),
+        json!({ "message": "x", "in": "10m", "link": "nothing/here" }),
+    ] {
+        let (status, reply) = server.post(&admin, "/v1/reminders", refused.clone()).await;
+        assert!(status.is_client_error(), "{refused} -> {status} {reply}");
+    }
+
+    // An agent working for the admin may set reminders for them; one working
+    // for nobody may not even hold the permission.
+    for (agent, acts_for) in [("helper", Some("admin")), ("loner", None)] {
+        let mut principal = json!({ "action": "put_principal", "principal_id": agent, "display_name": agent, "kind": "agent" });
+        if let Some(owner) = acts_for {
+            principal["acts_for"] = json!(owner);
+        }
+        server.act_ok(&admin, principal).await;
+    }
+    let (status, _) = server
+        .act(&admin, json!({ "action": "issue_token", "principal_id": "loner", "all_spaces": true, "operations": ["manage_notifications"] }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let issued = server
+        .act_ok(&admin, json!({ "action": "issue_token", "principal_id": "helper", "all_spaces": true, "operations": ["manage_notifications"] }))
+        .await;
+    let helper = issued["issued_token"]["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, set) = server
+        .post(
+            &helper,
+            "/v1/reminders",
+            json!({ "message": "Call Anna", "in": "1h" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{set}");
+    assert_eq!(set["created_by"], "helper");
+    let (_, upcoming) = server.get(&admin, "/v1/reminders/upcoming").await;
+    assert!(upcoming["reminders"].to_string().contains("Call Anna"));
+    let response = server
+        .http
+        .put(format!("{}/v1/notifications/preferences", server.base_url))
+        .bearer_auth(&helper)
+        .json(&json!({ "timezone": "UTC" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "settings stay the user's own"
+    );
+    let (_, overview) = server.get(&admin, "/v1/admin").await;
+    assert_eq!(overview["agent_owners"], json!({ "helper": "admin" }));
+
+    // A routine entry reminds its readers on its schedule.
+    let (status, proposal) = server
+        .post(
+            &admin,
+            "/v1/spaces/home/inbox",
+            json!({ "entry_type": "routine", "title": "Water the plants", "body": "The big ones too.", "remind": "0 9 * * *" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{proposal}");
+    server
+        .post(
+            &admin,
+            "/v1/spaces/home/inbox/review",
+            json!({ "inbox_path": proposal["inbox_path"], "decision": "accept" }),
+        )
+        .await;
+    let (status, _) = server
+        .post(
+            &admin,
+            "/v1/spaces/home/inbox",
+            json!({ "entry_type": "decision", "title": "No", "body": "x", "remind": "0 9 * * *" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "only types with schedules");
+    let (_, upcoming) = server.get(&admin, "/v1/reminders/upcoming").await;
+    let plants = upcoming["reminders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|reminder| reminder["source"] == "schedule")
+        .unwrap()
+        .clone();
+    assert_eq!(plants["title"], "Water the plants");
+    assert_eq!(plants["link"], "home/routines/water-the-plants.md");
+    let nine = time(&plants["next_fire_at"]);
+    let report = server
+        .service
+        .run_reminder_tick(nine + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert!(report.new_reminders >= 1);
+    let (_, feed) = server.get(&admin, "/v1/reminders").await;
+    assert!(
+        feed["reminders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reminder| reminder["kind"] == "scheduled"
+                && reminder["title"] == "Water the plants"),
+        "{feed}"
+    );
 }

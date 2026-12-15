@@ -17,9 +17,9 @@ use mnemosyne_ingest::{
 };
 use mnemosyne_llm::{ModelRouter, ProviderConfig, TaskRoute};
 use mnemosyne_notify::{
-    CommitmentDue, DeliveryChannel, DeliveryReport, DeliverySettings, NotificationPreference,
-    NotifyStorage, PreferenceSource, TursoNotifyStore, assignee_matches, deliver_pending,
-    plan_reminder,
+    CommitmentDue, DeliveryChannel, DeliveryReport, DeliverySettings, ManualReminderState,
+    NotificationPreference, NotifyStorage, PreferenceSource, ScheduledEntry, TursoNotifyStore,
+    assignee_matches, deliver_pending, manual_event, next_scheduled, plan_reminder, plan_scheduled,
 };
 use mnemosyne_okf::{Document, Frontmatter, OkfError, extract_links};
 use mnemosyne_policy::{
@@ -44,8 +44,19 @@ use crate::paging::Page;
 use crate::settings::{ServiceSettings, StatePaths};
 
 mod chat_link;
+mod reminders;
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
+/// How long sent reminders and stopped set reminders are kept.
+const REMINDER_HISTORY_DAYS: i64 = 90;
+
+/// The earlier of two optional times.
+fn earliest(left: Option<DateTime<Utc>>, right: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (time, None) | (None, time) => time,
+    }
+}
 
 /// Per-space settings that shape ingestion.
 #[derive(Debug, Clone, Default)]
@@ -83,6 +94,9 @@ pub struct MnemosyneService {
     channel_overrides: BTreeMap<String, Arc<dyn DeliveryChannel>>,
     runtime: std::sync::RwLock<Arc<Runtime>>,
     reconfigure_lock: tokio::sync::Mutex<()>,
+    /// Woken when a set reminder is added, changed or cancelled, so the
+    /// scheduler can wake for it on time.
+    pub(crate) reminder_changes: tokio::sync::Notify,
     /// The revision in force; changes wake whoever waits on it (the scheduler).
     revision_changes: tokio::sync::watch::Sender<i64>,
     /// When wrong link codes were last tried, to pause guessing.
@@ -101,6 +115,8 @@ struct NotifyRuntime {
 pub struct ReminderTickReport {
     /// Reminders recorded for the first time on this tick.
     pub new_reminders: usize,
+    /// When something next comes due: a set reminder or an entry's schedule.
+    pub next_wake: Option<DateTime<Utc>>,
     pub delivery: DeliveryReport,
 }
 
@@ -340,6 +356,7 @@ impl MnemosyneService {
             revision_changes: tokio::sync::watch::Sender::new(runtime.revision.revision),
             runtime: std::sync::RwLock::new(Arc::new(runtime)),
             reconfigure_lock: tokio::sync::Mutex::new(()),
+            reminder_changes: tokio::sync::Notify::new(),
             link_failures: std::sync::Mutex::new(Vec::new()),
         };
         // Links written before the server stored them in full get upgraded
@@ -725,6 +742,17 @@ impl MnemosyneService {
         let principal_id = authenticated.principal.principal_id.clone();
 
         self.require_entry_type(fields.entry_type.as_str())?;
+        if fields.remind.is_some()
+            && !self
+                .runtime()
+                .catalog
+                .has_schedules(fields.entry_type.as_str())
+        {
+            return Err(ServerError::BadRequest(format!(
+                "`remind` needs an entry type with schedules; `{}` has none",
+                fields.entry_type
+            )));
+        }
         if (fields.due.is_some() || fields.assignee.is_some())
             && !self
                 .runtime()
@@ -760,6 +788,18 @@ impl MnemosyneService {
             proposal.extra.insert(
                 keys::ASSIGNEE.to_owned(),
                 YamlValue::String(assignee.to_string()),
+            );
+        }
+        if let Some(remind) = fields.remind {
+            proposal.extra.insert(
+                keys::REMIND.to_owned(),
+                YamlValue::String(remind.to_string()),
+            );
+        }
+        if let Some(until) = fields.remind_until {
+            proposal.extra.insert(
+                keys::REMIND_UNTIL.to_owned(),
+                YamlValue::String(until.to_string()),
             );
         }
         for (key, json_value) in fields.extra {
@@ -1528,15 +1568,13 @@ impl MnemosyneService {
         raw_token: Option<&str>,
         query: RemindersQueryParams,
     ) -> Result<ListRemindersResponse, ServerError> {
-        let authenticated = self
-            .policy
-            .authenticate(raw_token, Operation::ManageNotifications, None, None)
-            .await?;
-        self.policy
-            .authorize_personal(&authenticated, Operation::ManageNotifications, None)
-            .await?;
+        // A user's own reminders, or those of the user an agent works for.
+        let reminders::ReminderOwner {
+            caller: authenticated,
+            owner,
+        } = self.reminder_owner(raw_token).await?;
         let runtime = self.notify_runtime()?;
-        let principal_id = &authenticated.principal.principal_id;
+        let principal_id = &owner.principal_id;
         let page = Page::new(query.offset, query.limit, DEFAULT_PAGE_SIZE);
 
         // Reminders of spaces the caller can no longer read are left out, so
@@ -1551,17 +1589,20 @@ impl MnemosyneService {
             let log_ended = records.len() < read_up_to;
             let mut reminders = Vec::new();
             for record in records {
-                let space_id = record.event.space_id.clone();
-                let readable = match readable_spaces.get(&space_id) {
-                    Some(readable) => *readable,
-                    None => {
-                        let readable = authenticated.covers_space(&space_id)
-                            && self
-                                .member_may_list_commitments(&space_id, principal_id)
-                                .await?;
-                        readable_spaces.insert(space_id, readable);
-                        readable
-                    }
+                // Reminders about no entry are always the caller's own.
+                let readable = match record.event.space_id.clone() {
+                    None => true,
+                    Some(space_id) => match readable_spaces.get(&space_id) {
+                        Some(readable) => *readable,
+                        None => {
+                            let readable = authenticated.covers_space(&space_id)
+                                && self
+                                    .member_may_list_commitments(&space_id, principal_id)
+                                    .await?;
+                            readable_spaces.insert(space_id, readable);
+                            readable
+                        }
+                    },
                 };
                 if readable {
                     reminders.push(record);
@@ -1585,7 +1626,16 @@ impl MnemosyneService {
     ) -> Result<ReminderTickReport, ServerError> {
         let runtime = self.notify_runtime()?;
         let mut open_commitments: BTreeMap<SpaceId, Vec<CommitmentDue>> = BTreeMap::new();
+        let mut scheduled: BTreeMap<SpaceId, Vec<ScheduledEntry>> = BTreeMap::new();
         let mut new_reminders = 0;
+        let mut next_wake: Option<DateTime<Utc>> = None;
+        let max_age = chrono::Duration::hours(i64::from(
+            self.runtime()
+                .settings
+                .reminders
+                .max_delivery_age_hours
+                .get(),
+        ));
 
         for stored in runtime.store.list_preferences().await? {
             let preference = stored.preference;
@@ -1634,8 +1684,46 @@ impl MnemosyneService {
                         new_reminders += 1;
                     }
                 }
+                if !scheduled.contains_key(space_id) {
+                    let entries = self.scheduled_entries(space_id)?;
+                    scheduled.insert(space_id.clone(), entries);
+                }
+                for entry in &scheduled[space_id] {
+                    if !assignee_matches(
+                        entry.assignee.as_deref(),
+                        &principal.principal_id,
+                        &principal.display_name,
+                    ) {
+                        continue;
+                    }
+                    if let Some(event) = plan_scheduled(entry, &preference, now, max_age)
+                        && runtime
+                            .store
+                            .record_event(
+                                &event,
+                                &preference
+                                    .channels
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .await?
+                    {
+                        new_reminders += 1;
+                    }
+                    next_wake =
+                        earliest(next_wake, next_scheduled(entry, preference.timezone, now));
+                }
             }
         }
+
+        new_reminders += self.fire_set_reminders(&runtime, now, max_age).await?;
+        next_wake = earliest(next_wake, runtime.store.next_set_reminder_at().await?);
+        // Sent reminders and stopped set reminders are kept for 90 days.
+        runtime
+            .store
+            .prune(now - chrono::Duration::days(REMINDER_HISTORY_DAYS))
+            .await?;
 
         let delivery = deliver_pending(
             runtime.store.as_ref(),
@@ -1646,8 +1734,72 @@ impl MnemosyneService {
         .await?;
         Ok(ReminderTickReport {
             new_reminders,
+            next_wake,
             delivery,
         })
+    }
+
+    /// Fires set reminders that are due: one event each, on their own
+    /// channels or the owner's; then the next firing, or finished. A
+    /// reminder older than `max_age` (the server was down) is recorded but
+    /// not pushed. A link stays only while the owner can still read it.
+    async fn fire_set_reminders(
+        &self,
+        runtime: &NotifyRuntime,
+        now: DateTime<Utc>,
+        max_age: chrono::Duration,
+    ) -> Result<usize, ServerError> {
+        let mut fired = 0;
+        for mut reminder in runtime.store.due_set_reminders(now).await? {
+            let Some(due_at) = reminder.next_fire_at else {
+                continue;
+            };
+            let owner = self.policy.get_principal(&reminder.principal_id).await?;
+            if owner.is_none_or(|owner| owner.kind != PrincipalKind::User) {
+                reminder.state = ManualReminderState::Cancelled;
+                reminder.next_fire_at = None;
+                runtime.store.put_set_reminder(&reminder).await?;
+                continue;
+            }
+            let preference = runtime.store.get_preference(&reminder.principal_id).await?;
+            let timezone = preference
+                .as_ref()
+                .map_or(chrono_tz::Tz::UTC, |stored| stored.preference.timezone);
+            let mut event = manual_event(&reminder, due_at, timezone, now);
+            if let Some(space_id) = event.space_id.clone()
+                && !self
+                    .member_may_read(&space_id, &reminder.principal_id)
+                    .await?
+            {
+                event.space_id = None;
+                event.entry_path = None;
+            }
+            let channels: Vec<String> = if now - due_at > max_age {
+                Vec::new()
+            } else if !reminder.channels.is_empty() {
+                reminder.channels.iter().map(ToString::to_string).collect()
+            } else {
+                preference
+                    .map(|stored| {
+                        stored
+                            .preference
+                            .channels
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            if runtime.store.record_event(&event, &channels).await? {
+                fired += 1;
+            }
+            reminder.next_fire_at = reminder.schedule.next_after(now);
+            if reminder.next_fire_at.is_none() {
+                reminder.state = ManualReminderState::Finished;
+            }
+            runtime.store.put_set_reminder(&reminder).await?;
+        }
+        Ok(fired)
     }
 
     fn notify_runtime(&self) -> Result<NotifyRuntime, ServerError> {

@@ -1,22 +1,30 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 
 use crate::service::MnemosyneService;
 
-/// Runs reminder ticks until the task is dropped, waiting the configured
-/// `tick_seconds` between them. A configuration change cuts the wait short,
-/// so a new schedule applies at once. Returns when reminders are not
-/// available. A failed tick is logged and the next one tries again; delivery
-/// state lives in the notify database, so nothing is lost or sent twice.
+/// Runs reminder ticks until the task is dropped. Between ticks it waits
+/// the configured `tick_seconds`, or less when a set reminder or an entry's
+/// schedule comes due sooner; a configuration change or a new set reminder
+/// cuts the wait short. Returns when reminders are not available. A failed
+/// tick is logged and the next one tries again; delivery state lives in the
+/// notify database, so nothing is lost or sent twice.
 pub async fn run_reminder_scheduler(service: Arc<MnemosyneService>) {
     let mut revisions = service.watch_revisions();
+    let mut next_wake = None;
     loop {
         let Some(period) = service.reminder_tick_period() else {
             return;
         };
+        let until_due = next_wake.map(|wake: chrono::DateTime<Utc>| {
+            (wake - Utc::now()).to_std().unwrap_or(Duration::ZERO)
+        });
+        let wait = until_due.map_or(period, |until_due| until_due.min(period));
         tokio::select! {
-            () = tokio::time::sleep(period) => {}
+            () = tokio::time::sleep(wait) => {}
+            () = service.reminder_changes.notified() => {}
             changed = revisions.changed() => {
                 if changed.is_err() {
                     return;
@@ -26,6 +34,7 @@ pub async fn run_reminder_scheduler(service: Arc<MnemosyneService>) {
         }
         match service.run_reminder_tick(Utc::now()).await {
             Ok(report) => {
+                next_wake = report.next_wake;
                 let delivery = &report.delivery;
                 if report.new_reminders + delivery.delivered + delivery.failed + delivery.abandoned
                     > 0

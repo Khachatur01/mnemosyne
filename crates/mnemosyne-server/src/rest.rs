@@ -20,7 +20,8 @@ use crate::api_types::{
     ListInboxResponse, ListRemindersResponse, NotificationPreferenceUpdate,
     NotificationPreferenceView, PageQuery, ProposalOutcome, RedeemLinkCodeRequest,
     RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse, SearchRequest, SearchResponse,
-    SessionView, UnlinkView, WriteInboxRequest, WriteInboxResponse,
+    SessionView, SetReminderRequest, SetReminderView, SnoozeRequest, UnlinkView,
+    UpcomingRemindersResponse, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphQueryParams, GraphView};
@@ -116,7 +117,20 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
         )
         .route("/v1/notifications/link", delete(handle_unlink_chat))
         .route("/v1/link-codes/redeem", post(handle_redeem_link_code))
-        .route("/v1/reminders", get(handle_list_reminders))
+        .route(
+            "/v1/reminders",
+            get(handle_list_reminders).post(handle_set_reminder),
+        )
+        .route("/v1/reminders/upcoming", get(handle_upcoming_reminders))
+        .route(
+            "/v1/reminders/upcoming/{reminder_id}",
+            axum::routing::delete(handle_cancel_reminder),
+        )
+        .route(
+            "/v1/reminders/{event_id}/snooze",
+            post(handle_snooze_reminder),
+        )
+        .route("/v1/reminders/{event_id}/done", post(handle_reminder_done))
         .route("/v1/admin", get(handle_admin_overview))
         .route("/v1/admin/actions", post(handle_admin_action))
         .route("/v1/admin/history", get(handle_admin_history))
@@ -299,6 +313,63 @@ async fn handle_update_preferences(
             .update_notification_preferences(token, update)
             .await?,
     ))
+}
+
+async fn handle_set_reminder(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<SetReminderRequest>,
+) -> Result<(StatusCode, Json<SetReminderView>), ServerError> {
+    let token = extract_bearer_token(&headers);
+    let view = service.set_reminder(token, request).await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn handle_upcoming_reminders(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiQuery(page): ApiQuery<PageQuery>,
+) -> Result<Json<UpcomingRemindersResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.upcoming_reminders(token, page).await?))
+}
+
+async fn handle_cancel_reminder(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(reminder_id): Path<String>,
+) -> Result<Json<SetReminderView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.cancel_reminder(token, &reminder_id).await?))
+}
+
+async fn handle_snooze_reminder(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(event_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<SetReminderView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    // The body is optional: no body snoozes for the default wait.
+    let request: SnoozeRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        SnoozeRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| ServerError::BadRequest(format!("invalid request body: {error}")))?
+    };
+    Ok(Json(
+        service.snooze_reminder(token, &event_id, request).await?,
+    ))
+}
+
+async fn handle_reminder_done(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(event_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let done_at = service.reminder_done(token, &event_id).await?;
+    Ok(Json(json!({ "event_id": event_id, "done_at": done_at })))
 }
 
 async fn handle_list_reminders(

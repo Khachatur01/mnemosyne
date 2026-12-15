@@ -195,11 +195,14 @@ async fn forward(State(upstream): State<Arc<Upstream>>, request: Request) -> Res
     if !is_forwardable(api_path) {
         return error_response(StatusCode::NOT_FOUND, "not_found", "no such API path");
     }
-    if !matches!(parts.method, Method::GET | Method::POST | Method::PUT) {
+    if !matches!(
+        parts.method,
+        Method::GET | Method::POST | Method::PUT | Method::DELETE
+    ) {
         return error_response(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
-            "only GET, POST and PUT are passed through",
+            "only GET, POST, PUT and DELETE are passed through",
         );
     }
     let Ok(body) = axum::body::to_bytes(body, upstream.max_body_bytes).await else {

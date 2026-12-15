@@ -455,12 +455,19 @@ pub struct CliDeliveryStatus {
 pub struct CliReminder {
     pub event_id: String,
     pub principal_id: String,
-    pub space_id: SpaceId,
-    pub entry_path: String,
+    /// The entry it is about, when it is about one.
+    #[serde(default)]
+    pub space_id: Option<SpaceId>,
+    #[serde(default)]
+    pub entry_path: Option<String>,
     pub title: String,
-    pub due: NaiveDate,
-    /// `upcoming`, `due_today` or `overdue`.
+    /// A commitment's due date.
+    #[serde(default)]
+    pub due: Option<NaiveDate>,
+    /// `upcoming`, `due_today`, `overdue`, `scheduled` or `manual`.
     pub kind: String,
+    #[serde(default)]
+    pub done_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub days_until_due: Option<i64>,
     #[serde(default)]
@@ -793,6 +800,79 @@ impl MnemosyneRestClient {
             .get(endpoint)
             .bearer_auth(&self.bearer_token)
             .query(&query_pairs)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Sets a reminder: `{"message", "in" | "at" | "cron", "timezone"?, "link"?, "channels"?}`.
+    pub async fn set_reminder(
+        &self,
+        request: &serde_json::Value,
+    ) -> Result<serde_json::Value, CliError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/reminders", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Set reminders waiting to fire and entries' schedules, soonest first.
+    pub async fn upcoming_reminders(&self, page: CliPage) -> Result<serde_json::Value, CliError> {
+        let mut query_pairs = Vec::new();
+        page.add_to(&mut query_pairs);
+        let response = self
+            .http
+            .get(format!("{}/v1/reminders/upcoming", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .query(&query_pairs)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn cancel_reminder(&self, reminder_id: &str) -> Result<serde_json::Value, CliError> {
+        let response = self
+            .http
+            .delete(format!(
+                "{}/v1/reminders/upcoming/{reminder_id}",
+                self.base_url
+            ))
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Brings a sent reminder back after `wait` (default ten minutes).
+    pub async fn snooze_reminder(
+        &self,
+        event_id: &str,
+        wait: Option<&str>,
+    ) -> Result<serde_json::Value, CliError> {
+        let body = match wait {
+            Some(wait) => serde_json::json!({ "in": wait }),
+            None => serde_json::json!({}),
+        };
+        let response = self
+            .http
+            .post(format!("{}/v1/reminders/{event_id}/snooze", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(&body)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn reminder_done(&self, event_id: &str) -> Result<serde_json::Value, CliError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/reminders/{event_id}/done", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({}))
             .send()
             .await?;
         decode_json_response(response).await

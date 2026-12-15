@@ -195,7 +195,50 @@ enum Command {
         include_archived: bool,
     },
 
-    /// Show your recent commitment reminders and how they were delivered.
+    /// Set a reminder for yourself: after a wait, at a time, or on a schedule.
+    Remind {
+        message: String,
+        /// A wait: `10m`, `2h30m`, `3d`, `1w`.
+        #[arg(long = "in", conflicts_with_all = ["at", "cron"])]
+        wait: Option<String>,
+        /// A time: `2026-12-16T18:30` (your time zone) or with an offset.
+        #[arg(long, conflicts_with = "cron")]
+        at: Option<String>,
+        /// A repeating schedule: `"45 9 * * MON-FRI"`.
+        #[arg(long)]
+        cron: Option<String>,
+        /// Time zone for `--at` or `--cron` (default: yours).
+        #[arg(long)]
+        timezone: Option<String>,
+        /// An entry it is about: `space/path`.
+        #[arg(long)]
+        link: Option<String>,
+        /// Channels to use instead of your reminder channels (repeatable).
+        #[arg(long = "channel")]
+        channels: Vec<String>,
+    },
+
+    /// Reminders to come: those you set, and entries' schedules.
+    Upcoming {
+        #[command(flatten)]
+        page: PageArgs,
+    },
+
+    /// Cancel a reminder you set (its id from `upcoming`).
+    CancelReminder { reminder_id: String },
+
+    /// Bring a sent reminder back later (its id from `reminders`).
+    Snooze {
+        event_id: String,
+        /// How long: `10m` (default), `1h`, ...
+        #[arg(long = "in")]
+        wait: Option<String>,
+    },
+
+    /// Mark a sent reminder done.
+    Done { event_id: String },
+
+    /// Show your recent reminders and how they were delivered.
     Reminders {
         #[command(flatten)]
         page: PageArgs,
@@ -995,6 +1038,96 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
         }
+        Command::Remind {
+            message,
+            wait,
+            at,
+            cron,
+            timezone,
+            link,
+            channels,
+        } => {
+            let mut request = serde_json::json!({ "message": message });
+            for (key, value) in [
+                ("in", wait),
+                ("at", at),
+                ("cron", cron),
+                ("timezone", timezone),
+                ("link", link),
+            ] {
+                if let Some(value) = value {
+                    request[key] = serde_json::Value::String(value);
+                }
+            }
+            if !channels.is_empty() {
+                request["channels"] = serde_json::json!(channels);
+            }
+            let view = client.set_reminder(&request).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            } else {
+                println!(
+                    "Reminder {} set: {} ({}), next {}",
+                    text_of(&view["reminder_id"]),
+                    text_of(&view["message"]),
+                    text_of(&view["repeat"]),
+                    text_of(&view["next_fire_at"])
+                );
+            }
+        }
+        Command::Upcoming { page } => {
+            let listing = client.upcoming_reminders(page.into()).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&listing)?);
+            } else {
+                let reminders = listing["reminders"].as_array().cloned().unwrap_or_default();
+                if reminders.is_empty() {
+                    println!("Nothing to come.");
+                }
+                for reminder in &reminders {
+                    println!(
+                        "{} {} ({}) {}{}",
+                        text_of(&reminder["next_fire_at"]),
+                        reminder["reminder_id"].as_str().unwrap_or("schedule"),
+                        text_of(&reminder["repeat"]),
+                        text_of(&reminder["title"]),
+                        reminder["link"]
+                            .as_str()
+                            .map(|link| format!(" [{link}]"))
+                            .unwrap_or_default()
+                    );
+                }
+                print_next_page(
+                    listing["page"]["next_offset"]
+                        .as_u64()
+                        .map(|next| next as usize),
+                );
+            }
+        }
+        Command::CancelReminder { reminder_id } => {
+            let view = client.cancel_reminder(&reminder_id).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            } else {
+                println!("Cancelled: {}", text_of(&view["message"]));
+            }
+        }
+        Command::Snooze { event_id, wait } => {
+            let view = client.snooze_reminder(&event_id, wait.as_deref()).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            } else {
+                println!("Snoozed until {}", text_of(&view["next_fire_at"]));
+            }
+        }
+        Command::Done { event_id } => {
+            let reply = client.reminder_done(&event_id).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&reply)?);
+            } else {
+                println!("Done.");
+            }
+        }
         Command::Reminders { page } => {
             let response = client.list_reminders(page.into()).await?;
             if output_json {
@@ -1009,18 +1142,29 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                         .map(|status| format!("{}: {}", status.channel, status.state))
                         .collect::<Vec<_>>()
                         .join(", ");
+                    let place = match (&reminder.space_id, &reminder.entry_path) {
+                        (Some(space), Some(path)) => format!(" [{space}/{path}]"),
+                        _ => String::new(),
+                    };
+                    let due = reminder
+                        .due
+                        .map(|due| format!(" (due {due})"))
+                        .unwrap_or_default();
                     println!(
-                        "{created} [{space}:{path}] {slot} (due {due}) {title}{deliveries}",
+                        "{created} {id} {kind}{place}{due} {title}{deliveries}{done}",
                         created = reminder.created_at.format("%Y-%m-%d %H:%M"),
-                        space = reminder.space_id,
-                        path = reminder.entry_path,
-                        slot = reminder.slot,
-                        due = reminder.due,
+                        id = reminder.event_id,
+                        kind = reminder.kind,
                         title = reminder.title,
                         deliveries = if deliveries.is_empty() {
                             String::new()
                         } else {
                             format!(" — {deliveries}")
+                        },
+                        done = if reminder.done_at.is_some() {
+                            " (done)"
+                        } else {
+                            ""
                         },
                     );
                 }

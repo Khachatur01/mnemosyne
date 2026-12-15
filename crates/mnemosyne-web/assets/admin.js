@@ -210,20 +210,6 @@ function fieldset(legend, ...children) {
   return element("fieldset", null, element("legend", null, legend), ...children);
 }
 
-function sectionCard(title, lede, ...children) {
-  return element(
-    "section",
-    { class: "card stack" },
-    element("h3", null, title),
-    lede ? element("p", { class: "hint" }, lede) : null,
-    ...children,
-  );
-}
-
-function details(summary, open, ...children) {
-  return element("details", { class: "editor", open }, element("summary", null, summary), element("div", { class: "stack" }, ...children));
-}
-
 const IDENTIFIER_PATTERN = "[a-z0-9][a-z0-9._\\-]*";
 const IDENTIFIER_HINT = "Lowercase letters, digits, “.”, “_” or “-”.";
 
@@ -524,17 +510,35 @@ function principalForm(overview, principal) {
       adminHint.textContent = "";
     }
   };
-  kind.addEventListener("change", syncAdmin);
-  syncAdmin();
+  // An agent may work for one user: it then manages that user's reminders.
+  const users = overview.principals.filter((candidate) => candidate.kind === "user");
+  const worksFor = select(
+    [["", "Nobody"], ...users.map((user) => [user.principal_id, `${user.display_name} (${user.principal_id})`])],
+    principal ? overview.agent_owners[principal.principal_id] || "" : "",
+    { "aria-label": "Works for" },
+  );
+  const worksForLabel = labelled("Works for", worksFor, "It may then set and manage this person's reminders (never their settings).");
+  const syncKind = () => {
+    syncAdmin();
+    worksForLabel.hidden = kind.value !== "agent";
+  };
+  kind.addEventListener("change", syncKind);
+  syncKind();
   return actionForm(
     { class: "stack" },
-    () => ({
-      action: "put_principal",
-      principal_id: principalId.value.trim(),
-      display_name: displayName.value.trim(),
-      kind: kind.value,
-      admin: admin.input.checked,
-    }),
+    () => {
+      const action = {
+        action: "put_principal",
+        principal_id: principalId.value.trim(),
+        display_name: displayName.value.trim(),
+        kind: kind.value,
+        admin: admin.input.checked,
+      };
+      if (kind.value === "agent" && worksFor.value) {
+        action.acts_for = worksFor.value;
+      }
+      return action;
+    },
     isNew ? "Add" : "Save",
     element(
       "div",
@@ -544,6 +548,7 @@ function principalForm(overview, principal) {
       labelled("Kind", kind),
     ),
     element("div", { class: "row-inline" }, admin.label, adminHint),
+    worksForLabel,
   );
 }
 
@@ -572,6 +577,7 @@ function peopleTab(overview) {
           { class: "meta" },
           badge(principal.kind, principal.kind === "agent" ? "" : "accent"),
           principal.admin ? badge("admin", "warning") : null,
+          overview.agent_owners[principal.principal_id] ? element("span", null, `works for ${overview.agent_owners[principal.principal_id]}`) : null,
           isMe ? badge("you", "success") : null,
           element("span", null, memberships.length ? memberships.map((membership) => `${membership.space_id} (${membership.role})`).join(", ") : "no spaces"),
           element("span", null, `${tokens.length} active token${tokens.length === 1 ? "" : "s"}`),
@@ -773,7 +779,7 @@ function tokensTab(overview) {
     const holder = findPrincipal(overview, principal.value);
     for (const box of operationBoxes) {
       const unusable =
-        (box.operation === "manage_notifications" && holder && holder.kind === "agent") ||
+        (box.operation === "manage_notifications" && holder && holder.kind === "agent" && !overview.agent_owners[holder.principal_id]) ||
         (box.operation === "administer" && !(holder && holder.kind === "user" && holder.admin));
       box.input.disabled = unusable;
       if (unusable) {
@@ -833,6 +839,7 @@ function entryTypeForm(definition) {
   });
   const dueDates = checkbox("Due dates: entries can have a due date and an assignee, be completed, and get reminders", definition ? definition.due_dates : false);
   const extractable = checkbox("Extractable: extraction from sources may propose this type", definition ? definition.extractable : true);
+  const schedules = checkbox("Schedules: entries can carry a repeating reminder (such as every Saturday at 9:00)", definition ? definition.schedules : false);
   // Folders the service reserves are never accepted.
   folder.addEventListener("input", () => {
     folder.setCustomValidity(["inbox", "archive"].includes(folder.value.trim()) ? "inbox and archive are reserved" : "");
@@ -846,12 +853,14 @@ function entryTypeForm(definition) {
       description: description.value.trim(),
       due_dates: dueDates.input.checked,
       extractable: extractable.input.checked,
+      schedules: schedules.input.checked,
     }),
     isNew ? "Add type" : "Save type",
     element("div", { class: "row" }, labelled("Name", name, isNew ? IDENTIFIER_HINT : "Names do not change."), labelled("Folder", folder, "Accepted entries go here; not inbox or archive.")),
     labelled("Description", description, "Shown to people, and to the model when it extracts entries."),
     dueDates.label,
     extractable.label,
+    schedules.label,
   );
 }
 
@@ -879,6 +888,7 @@ function typesTab(overview) {
           { class: "meta" },
           element("span", { class: "path" }, `${definition.folder}/`),
           definition.due_dates ? badge("due dates", "accent") : null,
+          definition.schedules ? badge("schedules", "accent") : null,
           definition.extractable ? badge("extractable") : badge("not extracted"),
         ),
         messageArea,

@@ -7,15 +7,19 @@ use turso::{Builder, Connection, Database, Value};
 
 use crate::error::NotifyError;
 use crate::model::{
-    DeliveryState, DeliveryStatus, NewLinkCode, NotificationPreference, NotifyFuture,
-    PendingDelivery, PreferenceSource, RedeemedLinkCode, ReminderEvent, ReminderRecord,
-    StoredPreference,
+    DeliveryState, DeliveryStatus, ManualReminder, NewLinkCode, NotificationPreference,
+    NotifyFuture, PendingDelivery, PreferenceSource, RedeemedLinkCode, ReminderEvent,
+    ReminderRecord, StoredPreference,
 };
-use crate::planner::reminder_event_id_for;
+use crate::planner::event_id;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("../../../migrations/0003_reminders.sql")),
     (7, include_str!("../../../migrations/0007_link_codes.sql")),
+    (
+        8,
+        include_str!("../../../migrations/0008_set_reminders.sql"),
+    ),
 ];
 
 /// Storage for preferences, emitted reminder events and their deliveries.
@@ -50,6 +54,41 @@ pub trait NotifyStorage: Send + Sync {
     /// Renames a space in recorded reminders and in reminder settings that
     /// name it. Returns how many reminders moved.
     fn rename_space<'a>(&'a self, old: &'a SpaceId, new: &'a SpaceId) -> NotifyFuture<'a, usize>;
+
+    /// Stores a set reminder, new or changed.
+    fn put_set_reminder<'a>(&'a self, reminder: &'a ManualReminder) -> NotifyFuture<'a, ()>;
+
+    fn get_set_reminder<'a>(
+        &'a self,
+        reminder_id: &'a str,
+    ) -> NotifyFuture<'a, Option<ManualReminder>>;
+
+    /// A person's set reminders, active ones first by next firing.
+    fn list_set_reminders<'a>(
+        &'a self,
+        principal_id: &'a str,
+        include_inactive: bool,
+    ) -> NotifyFuture<'a, Vec<ManualReminder>>;
+
+    /// Active set reminders due at or before `now`.
+    fn due_set_reminders(&self, now: DateTime<Utc>) -> NotifyFuture<'_, Vec<ManualReminder>>;
+
+    /// The earliest next firing of any active set reminder.
+    fn next_set_reminder_at(&self) -> NotifyFuture<'_, Option<DateTime<Utc>>>;
+
+    fn get_event<'a>(&'a self, event_id: &'a str) -> NotifyFuture<'a, Option<ReminderRecord>>;
+
+    /// Marks an event done; deliveries not yet made are dropped. Returns
+    /// `false` when there is no such event.
+    fn mark_event_done<'a>(
+        &'a self,
+        event_id: &'a str,
+        at: DateTime<Utc>,
+    ) -> NotifyFuture<'a, bool>;
+
+    /// Forgets events created before `before`, and set reminders that
+    /// stopped before it. Returns how many records went.
+    fn prune(&self, before: DateTime<Utc>) -> NotifyFuture<'_, usize>;
 
     /// Records an event with a pending delivery per channel. Returns `false`
     /// (and changes nothing) when an event with this id already exists.
@@ -104,6 +143,28 @@ pub struct TursoNotifyStore {
 }
 
 impl TursoNotifyStore {
+    async fn set_reminders_where(
+        &self,
+        filter: &str,
+        parameters: Vec<Value>,
+    ) -> Result<Vec<ManualReminder>, NotifyError> {
+        let connection = self.connection.lock().await;
+        let mut rows = connection
+            .query(
+                &format!(
+                    "SELECT reminder_json FROM set_reminders WHERE {filter}
+                     ORDER BY state = 'active' DESC, next_fire_at, created_at"
+                ),
+                parameters,
+            )
+            .await?;
+        let mut reminders = Vec::new();
+        while let Some(row) = rows.next().await? {
+            reminders.push(serde_json::from_str(&row.get::<String>(0)?)?);
+        }
+        Ok(reminders)
+    }
+
     /// Gives recorded events of a space (or one entry of it) their new space
     /// and path, under the ids the planner computes for the new place.
     async fn rekey_events(
@@ -133,17 +194,11 @@ impl TursoNotifyStore {
         drop(rows);
         let mut moved = 0;
         for (old_id, mut event) in events {
-            event.space_id = new_space.clone();
+            event.space_id = Some(new_space.clone());
             if let Some(new_path) = new_path {
-                event.entry_path = new_path.to_owned();
+                event.entry_path = Some(new_path.to_owned());
             }
-            event.event_id = reminder_event_id_for(
-                &event.principal_id,
-                &event.space_id,
-                &event.entry_path,
-                event.due,
-                &event.slot,
-            );
+            event.event_id = event_id(&event);
             let mut existing = connection
                 .query(
                     "SELECT 1 FROM reminder_events WHERE event_id = ?1",
@@ -172,8 +227,8 @@ impl TursoNotifyStore {
                     [
                         Value::Text(old_id.clone()),
                         Value::Text(event.event_id.clone()),
-                        Value::Text(event.space_id.as_str().to_owned()),
-                        Value::Text(event.entry_path.clone()),
+                        Value::Text(stored_space(&event)),
+                        Value::Text(stored_path(&event)),
                         Value::Text(serde_json::to_string(&event)?),
                     ],
                 )
@@ -355,8 +410,8 @@ impl TursoNotifyStore {
                     [
                         Value::Text(event.event_id.clone()),
                         Value::Text(event.principal_id.clone()),
-                        Value::Text(event.space_id.as_str().to_owned()),
-                        Value::Text(event.entry_path.clone()),
+                        Value::Text(stored_space(event)),
+                        Value::Text(stored_path(event)),
                         Value::Text(event_json),
                         Value::Text(event.created_at.to_rfc3339()),
                     ],
@@ -444,31 +499,38 @@ impl TursoNotifyStore {
         }
         drop(rows);
 
+        drop(connection);
         let mut records = Vec::with_capacity(events.len());
         for event in events {
-            let mut rows = connection
-                .query(
-                    "SELECT channel, state, attempts, last_error, updated_at
-                     FROM reminder_deliveries WHERE event_id = ?1 ORDER BY channel",
-                    [Value::Text(event.event_id.clone())],
-                )
-                .await?;
-            let mut deliveries = Vec::new();
-            while let Some(row) = rows.next().await? {
-                let state: String = row.get(1)?;
-                let attempts: i64 = row.get(2)?;
-                let updated_at: String = row.get(4)?;
-                deliveries.push(DeliveryStatus {
-                    channel: row.get(0)?,
-                    state: state.parse()?,
-                    attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
-                    last_error: row.get(3)?,
-                    updated_at: parse_timestamp(&updated_at)?,
-                });
-            }
+            let deliveries = self.deliveries_of(&event.event_id).await?;
             records.push(ReminderRecord { event, deliveries });
         }
         Ok(records)
+    }
+
+    async fn deliveries_of(&self, event_id: &str) -> Result<Vec<DeliveryStatus>, NotifyError> {
+        let connection = self.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT channel, state, attempts, last_error, updated_at
+                 FROM reminder_deliveries WHERE event_id = ?1 ORDER BY channel",
+                [Value::Text(event_id.to_owned())],
+            )
+            .await?;
+        let mut deliveries = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let state: String = row.get(1)?;
+            let attempts: i64 = row.get(2)?;
+            let updated_at: String = row.get(4)?;
+            deliveries.push(DeliveryStatus {
+                channel: row.get(0)?,
+                state: state.parse()?,
+                attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+                last_error: row.get(3)?,
+                updated_at: parse_timestamp(&updated_at)?,
+            });
+        }
+        Ok(deliveries)
     }
 
     async fn forget_entry_inner(
@@ -549,7 +611,172 @@ impl NotifyStorage for TursoNotifyStore {
         from: (&'a SpaceId, &'a str),
         to: (&'a SpaceId, &'a str),
     ) -> NotifyFuture<'a, usize> {
-        Box::pin(self.rekey_events(from.0, Some(from.1), to.0, Some(to.1)))
+        Box::pin(async move {
+            let moved = self
+                .rekey_events(from.0, Some(from.1), to.0, Some(to.1))
+                .await?;
+            // Set reminders that link the entry follow it.
+            for mut reminder in self.set_reminders_where("1 = 1", Vec::new()).await? {
+                if reminder.space_id.as_ref() == Some(from.0)
+                    && reminder.entry_path.as_deref() == Some(from.1)
+                {
+                    reminder.space_id = Some(to.0.clone());
+                    reminder.entry_path = Some(to.1.to_owned());
+                    self.put_set_reminder(&reminder).await?;
+                }
+            }
+            Ok(moved)
+        })
+    }
+
+    fn put_set_reminder<'a>(&'a self, reminder: &'a ManualReminder) -> NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            connection
+                .execute(
+                    "INSERT INTO set_reminders (
+                        reminder_id, principal_id, reminder_json, state, next_fire_at, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(reminder_id) DO UPDATE SET
+                        reminder_json = excluded.reminder_json,
+                        state = excluded.state,
+                        next_fire_at = excluded.next_fire_at",
+                    [
+                        Value::Text(reminder.reminder_id.clone()),
+                        Value::Text(reminder.principal_id.clone()),
+                        Value::Text(serde_json::to_string(reminder)?),
+                        Value::Text(reminder.state.as_str().to_owned()),
+                        reminder
+                            .next_fire_at
+                            .map_or(Value::Null, |at| Value::Text(sortable_time(at))),
+                        Value::Text(sortable_time(reminder.created_at)),
+                    ],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn get_set_reminder<'a>(
+        &'a self,
+        reminder_id: &'a str,
+    ) -> NotifyFuture<'a, Option<ManualReminder>> {
+        Box::pin(async move {
+            Ok(self
+                .set_reminders_where(
+                    "reminder_id = ?1",
+                    vec![Value::Text(reminder_id.to_owned())],
+                )
+                .await?
+                .into_iter()
+                .next())
+        })
+    }
+
+    fn list_set_reminders<'a>(
+        &'a self,
+        principal_id: &'a str,
+        include_inactive: bool,
+    ) -> NotifyFuture<'a, Vec<ManualReminder>> {
+        Box::pin(async move {
+            let filter = if include_inactive {
+                "principal_id = ?1"
+            } else {
+                "principal_id = ?1 AND state = 'active'"
+            };
+            self.set_reminders_where(filter, vec![Value::Text(principal_id.to_owned())])
+                .await
+        })
+    }
+
+    fn due_set_reminders(&self, now: DateTime<Utc>) -> NotifyFuture<'_, Vec<ManualReminder>> {
+        Box::pin(async move {
+            self.set_reminders_where(
+                "state = 'active' AND next_fire_at IS NOT NULL AND next_fire_at <= ?1",
+                vec![Value::Text(sortable_time(now))],
+            )
+            .await
+        })
+    }
+
+    fn next_set_reminder_at(&self) -> NotifyFuture<'_, Option<DateTime<Utc>>> {
+        Box::pin(async move {
+            Ok(self
+                .set_reminders_where("state = 'active' AND next_fire_at IS NOT NULL", Vec::new())
+                .await?
+                .into_iter()
+                .filter_map(|reminder| reminder.next_fire_at)
+                .min())
+        })
+    }
+
+    fn get_event<'a>(&'a self, event_id: &'a str) -> NotifyFuture<'a, Option<ReminderRecord>> {
+        Box::pin(async move {
+            let event = {
+                let connection = self.connection.lock().await;
+                let mut rows = connection
+                    .query(
+                        "SELECT event_json FROM reminder_events WHERE event_id = ?1",
+                        [Value::Text(event_id.to_owned())],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => serde_json::from_str::<ReminderEvent>(&row.get::<String>(0)?)?,
+                    None => return Ok(None),
+                }
+            };
+            let deliveries = self.deliveries_of(event_id).await?;
+            Ok(Some(ReminderRecord { event, deliveries }))
+        })
+    }
+
+    fn mark_event_done<'a>(
+        &'a self,
+        event_id: &'a str,
+        at: DateTime<Utc>,
+    ) -> NotifyFuture<'a, bool> {
+        Box::pin(async move {
+            let Some(record) = self.get_event(event_id).await? else {
+                return Ok(false);
+            };
+            let mut event = record.event;
+            event.done_at = Some(at);
+            let connection = self.connection.lock().await;
+            connection
+                .execute(
+                    "UPDATE reminder_events SET event_json = ?2 WHERE event_id = ?1",
+                    [
+                        Value::Text(event_id.to_owned()),
+                        Value::Text(serde_json::to_string(&event)?),
+                    ],
+                )
+                .await?;
+            // Done means no more nudges about it: unsent deliveries go.
+            connection
+                .execute(
+                    "DELETE FROM reminder_deliveries WHERE event_id = ?1 AND state != 'delivered'",
+                    [Value::Text(event_id.to_owned())],
+                )
+                .await?;
+            Ok(true)
+        })
+    }
+
+    fn prune(&self, before: DateTime<Utc>) -> NotifyFuture<'_, usize> {
+        Box::pin(async move {
+            let cutoff = Value::Text(sortable_time(before));
+            let connection = self.connection.lock().await;
+            let mut removed = 0;
+            for statement in [
+                "DELETE FROM reminder_deliveries WHERE event_id IN (
+                    SELECT event_id FROM reminder_events WHERE created_at < ?1)",
+                "DELETE FROM reminder_events WHERE created_at < ?1",
+                "DELETE FROM set_reminders WHERE state != 'active' AND created_at < ?1",
+            ] {
+                removed += connection.execute(statement, [cutoff.clone()]).await? as usize;
+            }
+            Ok(removed)
+        })
     }
 
     fn rename_space<'a>(&'a self, old: &'a SpaceId, new: &'a SpaceId) -> NotifyFuture<'a, usize> {
@@ -717,4 +944,24 @@ fn parse_timestamp(raw: &str) -> Result<DateTime<Utc>, NotifyError> {
     DateTime::parse_from_rfc3339(raw)
         .map(|timestamp| timestamp.with_timezone(&Utc))
         .map_err(|_| NotifyError::CorruptRecord(format!("bad timestamp `{raw}`")))
+}
+
+/// The event's space as the `reminder_events` table keeps it (empty when
+/// the event is about no entry).
+fn stored_space(event: &ReminderEvent) -> String {
+    event
+        .space_id
+        .as_ref()
+        .map(|space| space.as_str().to_owned())
+        .unwrap_or_default()
+}
+
+fn stored_path(event: &ReminderEvent) -> String {
+    event.entry_path.clone().unwrap_or_default()
+}
+
+/// A UTC time as stored in the notify tables: RFC 3339 with seconds and
+/// `Z`, whose text order is time order.
+fn sortable_time(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }

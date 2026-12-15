@@ -456,9 +456,9 @@ mod tests {
         }))
         .unwrap();
         let names = type_names(&earlier);
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 11);
         assert_eq!(names[0], "commitment");
-        assert_eq!(names[9], "howto");
+        assert_eq!(names[10], "howto");
         assert!(earlier.entry_types[0].due_dates);
 
         // Stored again, the document has the whole list and reads back as is.

@@ -36,6 +36,11 @@ pub enum ServerError {
     #[error("bad request: {0}")]
     BadRequest(String),
 
+    /// Refused for a reason the policy store does not model, such as an
+    /// agent that works for nobody.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -111,6 +116,7 @@ impl ServerError {
                 (StatusCode::UNAUTHORIZED, "unauthenticated")
             }
             Self::Policy(PolicyError::AccessDenied { .. }) => (StatusCode::FORBIDDEN, "forbidden"),
+            Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             Self::Policy(PolicyError::RoleInUse { .. } | PolicyError::BuiltinRole(_)) => {
                 (StatusCode::CONFLICT, "conflict")
             }

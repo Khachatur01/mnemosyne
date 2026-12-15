@@ -5,7 +5,9 @@ use mnemosyne_core::{
     ChannelName, ClaimAttribution, EntryType, EntryTypeName, Line, SpaceId, Text,
 };
 use mnemosyne_ingest::{DuplicateReason, IngestReport, SourceFormat};
-use mnemosyne_notify::{DeliveryTime, LeadDays, NotificationPreference, ReminderRecord};
+use mnemosyne_notify::{
+    CronSchedule, DeliveryTime, LeadDays, NotificationPreference, ReminderRecord,
+};
 use mnemosyne_policy::{Operation, Principal, SpaceRole};
 use mnemosyne_store::EntryPath;
 use serde::{Deserialize, Serialize};
@@ -87,7 +89,7 @@ pub struct EntryView {
 }
 
 /// Frontmatter keys the service sets itself; `extra` may not touch them.
-pub const SERVICE_KEYS: [&str; 20] = [
+pub const SERVICE_KEYS: [&str; 22] = [
     "type",
     "title",
     "status",
@@ -108,6 +110,8 @@ pub const SERVICE_KEYS: [&str; 20] = [
     "contested_by",
     "refines",
     "merged_into",
+    "remind",
+    "remind_until",
 ];
 
 /// A proposed entry. `due` and `assignee` need a type with due dates (checked
@@ -140,6 +144,13 @@ pub struct WriteInboxFields {
     /// Commitments only: the one person reminded (principal id or name).
     #[serde(default)]
     pub assignee: Option<Line>,
+    /// Types with schedules only: a cron line (`0 9 * * SAT`), read in each
+    /// recipient's time zone.
+    #[serde(default)]
+    pub remind: Option<CronSchedule>,
+    /// With `remind`: no reminders after this date.
+    #[serde(default)]
+    pub remind_until: Option<NaiveDate>,
     #[serde(default)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -148,6 +159,9 @@ impl TryFrom<WriteInboxFields> for WriteInboxRequest {
     type Error = String;
 
     fn try_from(fields: WriteInboxFields) -> Result<Self, Self::Error> {
+        if fields.remind_until.is_some() && fields.remind.is_none() {
+            return Err("`remind_until` needs a `remind` schedule".to_owned());
+        }
         for key in fields.extra.keys() {
             if SERVICE_KEYS.contains(&key.as_str()) {
                 return Err(format!(
@@ -781,4 +795,240 @@ mod link_code_tests {
         assert_eq!(LinkCode::parse(&first.display()).unwrap(), first);
         assert_ne!(first, LinkCode::generate().unwrap());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Set reminders
+
+/// How long to wait: `10m`, `2h30m`, `3d`, `1w`; from one minute to a year.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct WaitFor(chrono::Duration);
+
+impl WaitFor {
+    pub fn duration(self) -> chrono::Duration {
+        self.0
+    }
+}
+
+impl TryFrom<String> for WaitFor {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let invalid = || format!("`{text}`: write a wait such as `10m`, `2h30m`, `3d` or `1w`");
+        let mut total = chrono::Duration::zero();
+        let mut digits = String::new();
+        for character in text.trim().chars() {
+            if character.is_ascii_digit() {
+                digits.push(character);
+                continue;
+            }
+            let amount: i64 = digits.parse().map_err(|_| invalid())?;
+            digits.clear();
+            total += match character {
+                'm' => chrono::Duration::minutes(amount),
+                'h' => chrono::Duration::hours(amount),
+                'd' => chrono::Duration::days(amount),
+                'w' => chrono::Duration::weeks(amount),
+                _ => return Err(invalid()),
+            };
+        }
+        if !digits.is_empty() || total < chrono::Duration::minutes(1) {
+            return Err(invalid());
+        }
+        if total > chrono::Duration::days(366) {
+            return Err(format!("`{text}`: a reminder is at most a year away"));
+        }
+        Ok(Self(total))
+    }
+}
+
+impl From<WaitFor> for String {
+    fn from(wait: WaitFor) -> Self {
+        let minutes = wait.0.num_minutes();
+        format!("{minutes}m")
+    }
+}
+
+/// When a set reminder fires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReminderTime {
+    /// After a wait.
+    In(WaitFor),
+    /// At a time: with an offset as given, without one in `timezone` (or the
+    /// recipient's time zone).
+    At {
+        at: chrono::NaiveDateTime,
+        offset: Option<chrono::FixedOffset>,
+        timezone: Option<chrono_tz::Tz>,
+    },
+    /// Again and again on a cron schedule, in `timezone` (or the recipient's).
+    Cron {
+        cron: CronSchedule,
+        timezone: Option<chrono_tz::Tz>,
+    },
+}
+
+/// A reminder for yourself (or, for an agent, for the person it works for).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "SetReminderFields", into = "SetReminderFields")]
+pub struct SetReminderRequest {
+    pub message: Line,
+    pub time: ReminderTime,
+    /// An entry it is about, written `space/path`.
+    pub link: Option<String>,
+    /// Channels to use; empty means your reminder channels.
+    pub channels: BTreeSet<ChannelName>,
+}
+
+/// The wire form of [`SetReminderRequest`]: exactly one of `in`, `at`, `cron`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetReminderFields {
+    pub message: Line,
+    #[serde(default, rename = "in", skip_serializing_if = "Option::is_none")]
+    pub in_: Option<WaitFor>,
+    /// `2026-12-16T18:30` (in `timezone`, or yours) or with an offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<CronSchedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<chrono_tz::Tz>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Line>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub channels: BTreeSet<ChannelName>,
+}
+
+impl TryFrom<SetReminderFields> for SetReminderRequest {
+    type Error = String;
+
+    fn try_from(fields: SetReminderFields) -> Result<Self, Self::Error> {
+        let time = match (fields.in_, fields.at, fields.cron, fields.timezone) {
+            (Some(wait), None, None, None) => ReminderTime::In(wait),
+            (Some(_), None, None, Some(_)) => {
+                return Err("`timezone` goes with `at` or `cron`, not `in`".to_owned());
+            }
+            (None, Some(at), None, timezone) => {
+                let at = at.trim();
+                if let Ok(exact) = chrono::DateTime::parse_from_rfc3339(at) {
+                    if timezone.is_some() {
+                        return Err("`at` has an offset already; leave out `timezone`".to_owned());
+                    }
+                    ReminderTime::At {
+                        at: exact.naive_local(),
+                        offset: Some(*exact.offset()),
+                        timezone: None,
+                    }
+                } else {
+                    let local = chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%dT%H:%M")
+                        .or_else(|_| chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M"))
+                        .map_err(|_| {
+                            format!(
+                                "`at` `{at}`: write `2026-12-16T18:30`, optionally with an offset"
+                            )
+                        })?;
+                    ReminderTime::At {
+                        at: local,
+                        offset: None,
+                        timezone,
+                    }
+                }
+            }
+            (None, None, Some(cron), timezone) => ReminderTime::Cron { cron, timezone },
+            (None, None, None, _) => {
+                return Err(
+                    "say when: `in` (`10m`), `at` (a time) or `cron` (a schedule)".to_owned(),
+                );
+            }
+            _ => return Err("give only one of `in`, `at` and `cron`".to_owned()),
+        };
+        Ok(Self {
+            message: fields.message,
+            time,
+            link: fields.link.map(String::from),
+            channels: fields.channels,
+        })
+    }
+}
+
+impl From<SetReminderRequest> for SetReminderFields {
+    fn from(request: SetReminderRequest) -> Self {
+        let mut fields = Self {
+            message: request.message,
+            in_: None,
+            at: None,
+            cron: None,
+            timezone: None,
+            link: request.link.and_then(|link| Line::new(&link).ok()),
+            channels: request.channels,
+        };
+        match request.time {
+            ReminderTime::In(wait) => fields.in_ = Some(wait),
+            ReminderTime::At {
+                at,
+                offset,
+                timezone,
+            } => {
+                fields.at = Some(match offset {
+                    Some(offset) => at
+                        .and_local_timezone(offset)
+                        .single()
+                        .map_or_else(|| at.to_string(), |exact| exact.to_rfc3339()),
+                    None => at.format("%Y-%m-%dT%H:%M").to_string(),
+                });
+                fields.timezone = timezone;
+            }
+            ReminderTime::Cron { cron, timezone } => {
+                fields.cron = Some(cron);
+                fields.timezone = timezone;
+            }
+        }
+        fields
+    }
+}
+
+/// Snooze a sent reminder: it comes back after the wait (default 10 minutes).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnoozeRequest {
+    #[serde(default, rename = "in")]
+    pub in_: Option<WaitFor>,
+}
+
+/// A set reminder as its owner sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetReminderView {
+    pub reminder_id: String,
+    pub message: String,
+    /// The entry it is about, as `space/path`.
+    pub link: Option<String>,
+    /// `once`, or the cron line.
+    pub repeat: String,
+    pub timezone: Option<String>,
+    pub next_fire_at: Option<DateTime<Utc>>,
+    pub state: String,
+    pub created_by: String,
+    pub channels: Vec<String>,
+}
+
+/// One reminder to come: a set reminder, or an entry's schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpcomingReminder {
+    /// `set` or `schedule`.
+    pub source: String,
+    /// Set reminders only: cancel it with this.
+    pub reminder_id: Option<String>,
+    pub title: String,
+    pub link: Option<String>,
+    /// `once`, or the cron line.
+    pub repeat: String,
+    pub next_fire_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpcomingRemindersResponse {
+    pub reminders: Vec<UpcomingReminder>,
+    pub page: PageInfo,
 }

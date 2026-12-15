@@ -9,6 +9,7 @@ use chrono_tz::Tz;
 use mnemosyne_core::{ChannelName, SpaceId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::cron::CronSchedule;
 use crate::error::NotifyError;
 
 pub type NotifyFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, NotifyError>> + Send + 'a>>;
@@ -18,13 +19,24 @@ pub const MAX_LEAD_DAYS: u32 = 365;
 const MAX_LEAD_TIMES: usize = 8;
 const MAX_CHANNELS: usize = 8;
 
-/// How a commitment stands on the recipient's local date when the reminder is made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// What a reminder is about: a commitment and how it stands on the
+/// recipient's local date, an entry's schedule, or a reminder someone set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReminderKind {
-    Upcoming { days_until_due: i64 },
+    Upcoming {
+        days_until_due: i64,
+    },
     DueToday,
-    Overdue { days_overdue: i64 },
+    Overdue {
+        days_overdue: i64,
+    },
+    /// An entry's `remind` schedule fired.
+    Scheduled,
+    /// A reminder someone set (`POST /v1/reminders`); `reminder_id` names it.
+    Manual {
+        reminder_id: String,
+    },
 }
 
 impl ReminderKind {
@@ -42,46 +54,152 @@ impl ReminderKind {
     }
 }
 
-/// A channel-agnostic reminder for one recipient about one commitment.
+/// A channel-agnostic reminder for one recipient.
 ///
-/// `event_id` is derived from the recipient, the entry, its due date and the
-/// reminder slot, so planning the same reminder twice yields the same id and
-/// it is delivered once; moving the due date starts a fresh series.
+/// `event_id` is derived from the recipient, what it is about and the slot,
+/// so planning the same reminder twice yields the same id and it is
+/// delivered once; moving a due date starts a fresh series.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReminderEvent {
     pub event_id: String,
     pub principal_id: String,
-    pub space_id: SpaceId,
-    pub entry_path: String,
+    /// The entry it is about: always for commitments and schedules, for a
+    /// set reminder only when it links one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<SpaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_path: Option<String>,
+    /// The entry's title, or a set reminder's message.
     pub title: String,
-    pub due: NaiveDate,
+    /// A commitment's due date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<NaiveDate>,
     #[serde(flatten)]
     pub kind: ReminderKind,
-    /// Which planned reminder this is: `before-3`, `due`, `overdue-2`, ...
+    /// Which planned reminder this is: `before-3`, `due`, `overdue-2`, or
+    /// the time a schedule or set reminder fired.
     pub slot: String,
     /// The local date the slot was planned for (it may be sent later, after downtime).
     pub scheduled_for: NaiveDate,
+    /// When a schedule or set reminder was due to fire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// When the recipient marked it done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<DateTime<Utc>>,
 }
 
 impl ReminderEvent {
     /// One-line human summary, for channels that send plain text.
     pub fn message(&self) -> String {
-        let when = match self.kind {
-            ReminderKind::Upcoming { days_until_due: 1 } => "Due tomorrow".to_owned(),
-            ReminderKind::Upcoming { days_until_due } => format!("Due in {days_until_due} days"),
-            ReminderKind::DueToday => "Due today".to_owned(),
-            ReminderKind::Overdue { days_overdue: 1 } => "Overdue by 1 day".to_owned(),
-            ReminderKind::Overdue { days_overdue } => format!("Overdue by {days_overdue} days"),
+        let place = match (&self.space_id, &self.entry_path) {
+            (Some(space), Some(path)) => format!(" [{space}/{path}]"),
+            _ => String::new(),
         };
-        format!(
-            "{when} ({due}): {title} [{space}:{path}]",
-            due = self.due,
-            title = self.title,
-            space = self.space_id,
-            path = self.entry_path
+        let when = match (&self.kind, self.due) {
+            (ReminderKind::Manual { .. }, _) => return format!("Reminder: {}{place}", self.title),
+            (ReminderKind::Scheduled, _) => return format!("Scheduled: {}{place}", self.title),
+            (ReminderKind::Upcoming { days_until_due: 1 }, _) => "Due tomorrow".to_owned(),
+            (ReminderKind::Upcoming { days_until_due }, _) => {
+                format!("Due in {days_until_due} days")
+            }
+            (ReminderKind::DueToday, _) => "Due today".to_owned(),
+            (ReminderKind::Overdue { days_overdue: 1 }, _) => "Overdue by 1 day".to_owned(),
+            (ReminderKind::Overdue { days_overdue }, _) => {
+                format!("Overdue by {days_overdue} days")
+            }
+        };
+        let due = self.due.map(|due| format!(" ({due})")).unwrap_or_default();
+        format!("{when}{due}: {}{place}", self.title)
+    }
+
+    /// Whether this reminder is about a commitment (it has a due date).
+    pub fn is_commitment(&self) -> bool {
+        matches!(
+            self.kind,
+            ReminderKind::Upcoming { .. } | ReminderKind::DueToday | ReminderKind::Overdue { .. }
         )
     }
+}
+
+/// An entry with a `remind` schedule the planner may remind about. The caller
+/// passes only live entries of types that take schedules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledEntry {
+    pub space_id: SpaceId,
+    pub entry_path: String,
+    pub title: String,
+    pub schedule: CronSchedule,
+    /// No reminders after this local date.
+    pub until: Option<NaiveDate>,
+    /// Principal id or display name the entry is assigned to, if any.
+    pub assignee: Option<String>,
+}
+
+/// When a set reminder fires: once, or on a cron schedule in a time zone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "repeat", rename_all = "snake_case")]
+pub enum ReminderSchedule {
+    Once { at: DateTime<Utc> },
+    Cron { cron: CronSchedule, timezone: Tz },
+}
+
+impl ReminderSchedule {
+    /// The next firing after `after`; `None` when there is none.
+    pub fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Once { at } => (*at > after).then_some(*at),
+            Self::Cron { cron, timezone } => cron.next_after(after, *timezone),
+        }
+    }
+}
+
+/// Where a set reminder stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualReminderState {
+    /// Waiting for its next firing.
+    Active,
+    /// Fired for the last time.
+    Finished,
+    Cancelled,
+}
+
+impl ManualReminderState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Finished => "finished",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// A reminder someone set for themselves (or an agent for the person it
+/// works for). It is a nudge, not knowledge: it lives in the reminder
+/// store, not in a space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualReminder {
+    pub reminder_id: String,
+    /// Who is reminded.
+    pub principal_id: String,
+    /// Who set it: the recipient, or an agent working for them.
+    pub created_by: String,
+    pub message: String,
+    /// An entry it is about, as `space` and `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<SpaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_path: Option<String>,
+    pub schedule: ReminderSchedule,
+    /// Channels to deliver on; empty means the recipient's reminder channels.
+    #[serde(default)]
+    pub channels: BTreeSet<ChannelName>,
+    pub state: ManualReminderState,
+    /// The next firing while active.
+    pub next_fire_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
 }
 
 /// An open commitment the planner may remind about. The caller passes only
@@ -463,23 +581,41 @@ mod tests {
         let event = ReminderEvent {
             event_id: "id".to_owned(),
             principal_id: "alice".to_owned(),
-            space_id: SpaceId::new("private").unwrap(),
-            entry_path: "commitments/taxes.md".to_owned(),
+            space_id: Some(SpaceId::new("private").unwrap()),
+            entry_path: Some("commitments/taxes.md".to_owned()),
             title: "File taxes".to_owned(),
-            due,
+            due: Some(due),
             kind: ReminderKind::Upcoming { days_until_due: 1 },
             slot: "before-1".to_owned(),
             scheduled_for: due.pred_opt().unwrap(),
+            fires_at: None,
             created_at: Utc::now(),
+            done_at: None,
         };
         assert_eq!(
             event.message(),
-            "Due tomorrow (2027-01-10): File taxes [private:commitments/taxes.md]"
+            "Due tomorrow (2027-01-10): File taxes [private/commitments/taxes.md]"
         );
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["kind"], "upcoming");
         assert_eq!(json["days_until_due"], 1);
+        assert!(json.get("fires_at").is_none(), "empty fields stay out");
         let round_trip: ReminderEvent = serde_json::from_value(json).unwrap();
         assert_eq!(round_trip, event);
+
+        // A set reminder about no entry.
+        let mut set = event.clone();
+        set.space_id = None;
+        set.entry_path = None;
+        set.due = None;
+        set.title = "Check the oven".to_owned();
+        set.kind = ReminderKind::Manual {
+            reminder_id: "r1".to_owned(),
+        };
+        assert_eq!(set.message(), "Reminder: Check the oven");
+        assert!(!set.is_commitment());
+        let json = serde_json::to_value(&set).unwrap();
+        assert_eq!(json["kind"], "manual");
+        assert_eq!(json["reminder_id"], "r1");
     }
 }
