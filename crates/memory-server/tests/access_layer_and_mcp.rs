@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use memory_cli::{
-    CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest,
-    CliWriteInboxRequest, MemoryRestClient,
+    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliProposalOutcome, CliReviewDecision,
+    CliReviewInboxRequest, CliSearchRequest, CliWriteInboxRequest, MemoryRestClient,
 };
 use memory_core::{ClaimAttribution, SpaceId};
 use memory_okf::{Document, Frontmatter};
@@ -225,6 +225,7 @@ async fn start_test_server() -> RunningTestServer {
                 operations: Operation::read_only(),
             },
         ],
+        notify: Default::default(),
         llm: Default::default(),
         ingest: Default::default(),
     };
@@ -369,7 +370,14 @@ async fn space_a_token_cannot_access_space_b_on_any_rest_endpoint() {
 
     // 6. Negative: `GET /v1/commitments?spaces=space-b` and `GET /v1/spaces/space-b/commitments`.
     let err = client_a
-        .list_commitments(std::slice::from_ref(&space_b), true, true, None)
+        .list_commitments(
+            std::slice::from_ref(&space_b),
+            CliCommitmentsFilter {
+                include_inbox: true,
+                include_archived: true,
+                ..CliCommitmentsFilter::default()
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(err.http_status(), Some(403));
@@ -382,9 +390,23 @@ async fn space_a_token_cannot_access_space_b_on_any_rest_endpoint() {
         .unwrap();
     assert_eq!(direct_space_b_commitments.status().as_u16(), 403);
 
+    // 7. Negative: `POST /v1/spaces/space-b/commitments/complete`.
+    let err = client_a
+        .complete_commitment(
+            &space_b,
+            &CliCompleteCommitmentRequest {
+                path: "commitments/anything.md".to_owned(),
+                completed_on: None,
+                reopen: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.http_status(), Some(403));
+
     // Unfiltered commitments with token A returns ONLY space-a commitments.
     let alice_commitments = client_a
-        .list_commitments(&[], false, false, None)
+        .list_commitments(&[], CliCommitmentsFilter::default())
         .await
         .unwrap();
     assert_eq!(alice_commitments.spaces, vec![space_a.clone()]);
@@ -630,7 +652,7 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
     );
 
     let commitments = owner_client
-        .list_commitments(&[], false, false, None)
+        .list_commitments(&[], CliCommitmentsFilter::default())
         .await
         .unwrap();
     assert_eq!(commitments.commitments.len(), 2);
@@ -790,6 +812,7 @@ async fn mcp_over_http_exposes_all_tools_and_enforces_cross_space_isolation() {
             "remember".to_owned(),
             "ingest".to_owned(),
             "list_commitments".to_owned(),
+            "complete_commitment".to_owned(),
             "review_inbox".to_owned(),
         ])
     );
@@ -965,6 +988,10 @@ async fn mcp_over_http_exposes_all_tools_and_enforces_cross_space_isolation() {
             }),
         ),
         ("list_commitments", json!({ "space": "space-b" })),
+        (
+            "complete_commitment",
+            json!({ "space": "space-b", "path": "commitments/x.md" }),
+        ),
         (
             "review_inbox",
             json!({ "space": "space-b", "action": "list" }),

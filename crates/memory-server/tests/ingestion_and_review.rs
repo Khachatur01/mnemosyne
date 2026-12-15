@@ -142,6 +142,7 @@ async fn start() -> TestServer {
                 Operation::editor_default(),
             ),
         ],
+        notify: Default::default(),
         llm: Default::default(),
         ingest: IngestSettings {
             duplicate_similarity: 0.97,

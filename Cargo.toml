@@ -6,6 +6,7 @@ members = [
   "crates/memory-index",
   "crates/memory-llm",
   "crates/memory-ingest",
+  "crates/memory-notify",
   "crates/memory-policy",
   "crates/memory-server",
   "crates/memory-cli",
@@ -20,6 +21,7 @@ version = "0.1.0"
 [workspace.dependencies]
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 git2 = { version = "0.20", default-features = false }
 proptest = "1"
@@ -41,6 +43,7 @@ memory-store = { path = "crates/memory-store" }
 memory-index = { path = "crates/memory-index" }
 memory-llm = { path = "crates/memory-llm" }
 memory-ingest = { path = "crates/memory-ingest" }
+memory-notify = { path = "crates/memory-notify" }
 memory-policy = { path = "crates/memory-policy" }
 memory-server = { path = "crates/memory-server" }
 memory-cli = { path = "crates/memory-cli" }

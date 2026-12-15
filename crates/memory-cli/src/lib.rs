@@ -289,6 +289,10 @@ pub struct CliCommitmentView {
     pub title: Option<String>,
     pub status: String,
     pub due: Option<NaiveDate>,
+    #[serde(default)]
+    pub completed: Option<NaiveDate>,
+    #[serde(default)]
+    pub assignee: Option<String>,
     pub stale_after: Option<NaiveDate>,
     pub attribution: Option<ClaimAttribution>,
     pub sources: Vec<String>,
@@ -299,6 +303,114 @@ pub struct CliCommitmentView {
 pub struct CliListCommitmentsResponse {
     pub spaces: Vec<SpaceId>,
     pub commitments: Vec<CliCommitmentView>,
+}
+
+/// Which commitments to list besides open live ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CliCommitmentsFilter {
+    pub include_inbox: bool,
+    pub include_archived: bool,
+    pub include_completed: bool,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliCompleteCommitmentRequest {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_on: Option<NaiveDate>,
+    #[serde(default)]
+    pub reopen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliCompleteCommitmentResponse {
+    pub space_id: SpaceId,
+    pub path: String,
+    pub completed: Option<NaiveDate>,
+    pub updated_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliNotificationPreference {
+    pub principal_id: String,
+    pub enabled: bool,
+    pub channels: Vec<String>,
+    pub lead_days: Vec<u32>,
+    pub remind_on_due_date: bool,
+    pub overdue_repeat_days: u32,
+    pub overdue_horizon_days: u32,
+    /// `HH:MM` in `timezone`.
+    pub deliver_at: String,
+    pub timezone: String,
+    pub spaces: Vec<SpaceId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliNotificationPreferenceView {
+    pub preference: CliNotificationPreference,
+    /// `default` (nothing stored, reminders off), `config`, or `user`.
+    pub source: String,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub available_channels: Vec<String>,
+}
+
+/// Changes to reminder settings; `None` keeps the current value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliNotificationPreferenceUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_days: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_on_due_date: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overdue_repeat_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overdue_horizon_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliver_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spaces: Option<Vec<SpaceId>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliDeliveryStatus {
+    pub channel: String,
+    /// `pending`, `delivered`, `failed` (will retry) or `abandoned`.
+    pub state: String,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliReminder {
+    pub event_id: String,
+    pub principal_id: String,
+    pub space_id: SpaceId,
+    pub entry_path: String,
+    pub title: String,
+    pub due: NaiveDate,
+    /// `upcoming`, `due_today` or `overdue`.
+    pub kind: String,
+    #[serde(default)]
+    pub days_until_due: Option<i64>,
+    #[serde(default)]
+    pub days_overdue: Option<i64>,
+    pub slot: String,
+    pub scheduled_for: NaiveDate,
+    pub created_at: DateTime<Utc>,
+    pub deliveries: Vec<CliDeliveryStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliListRemindersResponse {
+    pub reminders: Vec<CliReminder>,
 }
 
 #[derive(Debug, Clone)]
@@ -416,9 +528,7 @@ impl MemoryRestClient {
     pub async fn list_commitments(
         &self,
         spaces: &[SpaceId],
-        include_inbox: bool,
-        include_archived: bool,
-        limit: Option<usize>,
+        filter: CliCommitmentsFilter,
     ) -> Result<CliListCommitmentsResponse, CliError> {
         let endpoint = format!("{}/v1/commitments", self.base_url);
         let mut query_pairs: Vec<(&str, String)> = Vec::new();
@@ -430,16 +540,82 @@ impl MemoryRestClient {
                 .join(",");
             query_pairs.push(("spaces", joined));
         }
-        if include_inbox {
+        if filter.include_inbox {
             query_pairs.push(("include_inbox", "true".to_owned()));
         }
-        if include_archived {
+        if filter.include_archived {
             query_pairs.push(("include_archived", "true".to_owned()));
         }
-        if let Some(max_items) = limit {
+        if filter.include_completed {
+            query_pairs.push(("include_completed", "true".to_owned()));
+        }
+        if let Some(max_items) = filter.limit {
             query_pairs.push(("limit", max_items.to_string()));
         }
 
+        let response = self
+            .http
+            .get(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .query(&query_pairs)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn complete_commitment(
+        &self,
+        space: &SpaceId,
+        request: &CliCompleteCommitmentRequest,
+    ) -> Result<CliCompleteCommitmentResponse, CliError> {
+        let endpoint = format!("{}/v1/spaces/{space}/commitments/complete", self.base_url);
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn notification_preferences(
+        &self,
+    ) -> Result<CliNotificationPreferenceView, CliError> {
+        let endpoint = format!("{}/v1/notifications/preferences", self.base_url);
+        let response = self
+            .http
+            .get(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn update_notification_preferences(
+        &self,
+        update: &CliNotificationPreferenceUpdate,
+    ) -> Result<CliNotificationPreferenceView, CliError> {
+        let endpoint = format!("{}/v1/notifications/preferences", self.base_url);
+        let response = self
+            .http
+            .put(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(update)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn list_reminders(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<CliListRemindersResponse, CliError> {
+        let endpoint = format!("{}/v1/reminders", self.base_url);
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(max_items) = limit {
+            query_pairs.push(("limit", max_items.to_string()));
+        }
         let response = self
             .http
             .get(endpoint)

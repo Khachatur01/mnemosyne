@@ -219,3 +219,94 @@ async fn hashed_tokens_enforce_space_scopes_role_caps_revocation_and_audit_trail
     assert!(!serialized_audit.contains(alice_space_a_secret));
     assert!(!serialized_audit.contains(agent_secret));
 }
+
+#[tokio::test]
+async fn personal_operations_need_token_scope_and_a_user_principal() {
+    let store = TursoPolicyStore::open_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    store
+        .upsert_principal(&Principal::new("alice", "Alice", PrincipalKind::User))
+        .await
+        .unwrap();
+    store
+        .upsert_principal(&Principal::new("bot", "Bot", PrincipalKind::Agent))
+        .await
+        .unwrap();
+    let issue = |token_id: &str, secret: &str, principal: &str, operations| {
+        NewToken::from_raw_secret(token_id, secret, principal, BTreeSet::new(), operations).unwrap()
+    };
+    store
+        .issue_token(&issue(
+            "tok-alice",
+            "mem_alice_personal_secret_123",
+            "alice",
+            Operation::read_only(),
+        ))
+        .await
+        .unwrap();
+    store
+        .issue_token(&issue(
+            "tok-alice-search",
+            "mem_alice_search_secret_12345",
+            "alice",
+            BTreeSet::from([Operation::Search]),
+        ))
+        .await
+        .unwrap();
+    store
+        .issue_token(&issue(
+            "tok-bot",
+            "mem_bot_personal_secret_12345",
+            "bot",
+            Operation::all(),
+        ))
+        .await
+        .unwrap();
+
+    let personal = |secret: &'static str| {
+        let store = &store;
+        async move {
+            let authenticated = store
+                .authenticate(Some(secret), Operation::ManageNotifications, None, None)
+                .await
+                .unwrap();
+            store
+                .authorize_personal(
+                    &authenticated,
+                    Operation::ManageNotifications,
+                    Some("notifications"),
+                )
+                .await
+        }
+    };
+    personal("mem_alice_personal_secret_123").await.unwrap();
+    assert!(matches!(
+        personal("mem_alice_search_secret_12345").await,
+        Err(PolicyError::AccessDenied {
+            reason: DenialReason::OperationNotInTokenScope,
+            ..
+        })
+    ));
+    assert!(matches!(
+        personal("mem_bot_personal_secret_12345").await,
+        Err(PolicyError::AccessDenied {
+            reason: DenialReason::NotAUser,
+            ..
+        })
+    ));
+
+    let audit = store.query_audit_log(&AuditQuery::default()).await.unwrap();
+    let outcomes: Vec<_> = audit
+        .iter()
+        .filter(|event| event.operation == Operation::ManageNotifications)
+        .map(|event| {
+            (
+                event.token_id.as_deref(),
+                event.outcome,
+                event.reason.as_deref(),
+            )
+        })
+        .collect();
+    assert!(outcomes.contains(&(Some("tok-alice"), AuditOutcome::Allowed, None)));
+    assert!(outcomes.contains(&(Some("tok-bot"), AuditOutcome::Denied, Some("not_a_user"))));
+}

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use memory_core::SpaceId;
 use memory_ingest::IngestSettings;
 use memory_llm::LlmConfig;
+use memory_notify::NotifyConfig;
 use memory_policy::{NewToken, Operation, Principal, PrincipalKind, SpaceRole};
 use memory_store::Committer;
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,8 @@ pub struct ServerConfig {
     pub llm: LlmConfig,
     #[serde(default)]
     pub ingest: IngestSettings,
+    #[serde(default)]
+    pub notify: NotifyConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,11 +187,50 @@ impl ServerConfig {
                 "`index_db_path` and `policy_db_path` must be distinct files so the index remains independently disposable".to_owned(),
             ));
         }
+        if let Some(notify_db_path) = &self.notify.db_path
+            && (notify_db_path == &self.index_db_path || notify_db_path == &self.policy_db_path)
+        {
+            return Err(ServerError::Config(
+                "`notify.db_path` must be its own file, apart from the index and policy databases"
+                    .to_owned(),
+            ));
+        }
+        if self.notify.tick_seconds == 0 {
+            return Err(ServerError::Config(
+                "`notify.tick_seconds` must be at least 1".to_owned(),
+            ));
+        }
+        let channel_names: BTreeSet<&str> = self
+            .notify
+            .channels
+            .iter()
+            .map(|channel| channel.name.as_str())
+            .collect();
+        for preference in &self.notify.preferences {
+            if let Some(unknown) = preference
+                .channels
+                .iter()
+                .find(|name| !channel_names.contains(name.trim()))
+            {
+                return Err(ServerError::Config(format!(
+                    "notification preference for `{}` names unknown channel `{unknown}`",
+                    preference.principal_id
+                )));
+            }
+        }
         let mut seen_spaces = BTreeSet::new();
         for space in &self.spaces {
             if !seen_spaces.insert(space.id.clone()) {
                 return Err(ServerError::Config(format!(
                     "duplicate space id `{}` in configuration",
+                    space.id
+                )));
+            }
+            if let Some(notify_db_path) = &self.notify.db_path
+                && notify_db_path.starts_with(&space.path)
+            {
+                return Err(ServerError::Config(format!(
+                    "`notify.db_path` must be outside space `{}`",
                     space.id
                 )));
             }
@@ -317,5 +359,54 @@ duplicate_similarity = 0.93
             "raw_archive_path = \"/var/lib/memory/spaces/health/raw\"",
         );
         assert!(ServerConfig::parse_toml(&inside_space).is_err());
+    }
+
+    const NOTIFY_TOML: &str = r#"
+index_db_path = "/var/lib/memory/index.turso"
+policy_db_path = "/var/lib/memory/policy.turso"
+
+[[spaces]]
+id = "private"
+path = "/var/lib/memory/spaces/private"
+
+[notify]
+db_path = "/var/lib/memory/notify.turso"
+tick_seconds = 120
+
+[[notify.channels]]
+name = "journal"
+kind = "log"
+
+[[notify.preferences]]
+principal = "alice"
+channels = ["journal"]
+lead_days = [3, 1]
+deliver_at = "08:30"
+timezone = "Asia/Yerevan"
+"#;
+
+    #[test]
+    fn parses_notify_settings_and_checks_channels_and_paths() {
+        let parsed = ServerConfig::parse_toml(NOTIFY_TOML).unwrap();
+        assert_eq!(parsed.notify.tick_seconds, 120);
+        assert_eq!(parsed.notify.preferences[0].principal_id, "alice");
+        assert_eq!(parsed.notify.preferences[0].lead_days, [3, 1]);
+
+        let unknown_channel =
+            NOTIFY_TOML.replace("channels = [\"journal\"]", "channels = [\"pager\"]");
+        assert!(ServerConfig::parse_toml(&unknown_channel).is_err());
+        let shared_file = NOTIFY_TOML.replace("notify.turso", "policy.turso");
+        assert!(ServerConfig::parse_toml(&shared_file).is_err());
+        let inside_space = NOTIFY_TOML.replace(
+            "/var/lib/memory/notify.turso",
+            "/var/lib/memory/spaces/private/notify.turso",
+        );
+        assert!(ServerConfig::parse_toml(&inside_space).is_err());
+        assert!(
+            ServerConfig::parse_toml(
+                &NOTIFY_TOML.replace("tick_seconds = 120", "tick_seconds = 0")
+            )
+            .is_err()
+        );
     }
 }

@@ -11,11 +11,13 @@ path = "src/main.rs"
 [dependencies]
 axum.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 clap.workspace = true
 memory-core.workspace = true
 memory-index.workspace = true
 memory-ingest.workspace = true
 memory-llm.workspace = true
+memory-notify.workspace = true
 memory-okf.workspace = true
 memory-policy.workspace = true
 memory-store.workspace = true

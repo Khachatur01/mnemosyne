@@ -8,8 +8,10 @@ use memory_core::SpaceId;
 use serde_json::json;
 
 use crate::api_types::{
-    CommitmentsQueryParams, EntryView, IngestRequest, IngestResponse, ListCommitmentsResponse,
-    ListInboxResponse, ProposalOutcome, ReviewInboxRequest, ReviewInboxResponse, SearchRequest,
+    CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse, EntryView,
+    IngestRequest, IngestResponse, ListCommitmentsResponse, ListInboxResponse,
+    ListRemindersResponse, NotificationPreferenceUpdate, NotificationPreferenceView,
+    ProposalOutcome, RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse, SearchRequest,
     SearchResponse, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::error::ServerError;
@@ -48,6 +50,15 @@ pub fn rest_routes() -> Router<Arc<MemoryService>> {
             "/v1/spaces/{space_id}/commitments",
             get(handle_list_space_commitments),
         )
+        .route(
+            "/v1/spaces/{space_id}/commitments/complete",
+            post(handle_complete_commitment),
+        )
+        .route(
+            "/v1/notifications/preferences",
+            get(handle_get_preferences).put(handle_update_preferences),
+        )
+        .route("/v1/reminders", get(handle_list_reminders))
 }
 
 async fn health_check() -> Json<serde_json::Value> {
@@ -147,13 +158,7 @@ async fn handle_list_commitments(
     }
     let explicit_spaces = (!requested.is_empty()).then_some(requested.as_slice());
     let response = service
-        .list_commitments(
-            token,
-            explicit_spaces,
-            params.include_inbox,
-            params.include_archived,
-            params.limit,
-        )
+        .list_commitments(token, explicit_spaces, params.options())
         .await?;
     Ok(Json(response))
 }
@@ -168,13 +173,50 @@ async fn handle_list_space_commitments(
     let space_id = SpaceId::new(&raw_space_id)?;
     let requested = [space_id];
     let response = service
-        .list_commitments(
-            token,
-            Some(&requested),
-            params.include_inbox,
-            params.include_archived,
-            params.limit,
-        )
+        .list_commitments(token, Some(&requested), params.options())
         .await?;
     Ok(Json(response))
+}
+
+async fn handle_complete_commitment(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Path(space_id): Path<String>,
+    Json(request): Json<CompleteCommitmentRequest>,
+) -> Result<Json<CompleteCommitmentResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let response = service
+        .complete_commitment(token, &space_id, request)
+        .await?;
+    Ok(Json(response))
+}
+
+async fn handle_get_preferences(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+) -> Result<Json<NotificationPreferenceView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.notification_preferences(token).await?))
+}
+
+async fn handle_update_preferences(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Json(update): Json<NotificationPreferenceUpdate>,
+) -> Result<Json<NotificationPreferenceView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(
+        service
+            .update_notification_preferences(token, update)
+            .await?,
+    ))
+}
+
+async fn handle_list_reminders(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Query(params): Query<RemindersQueryParams>,
+) -> Result<Json<ListRemindersResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.list_reminders(token, params.limit).await?))
 }

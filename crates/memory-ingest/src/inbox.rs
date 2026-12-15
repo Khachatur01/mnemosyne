@@ -30,6 +30,11 @@ pub mod keys {
     pub const REFINES: &str = "refines";
     /// On a merged inbox entry: where its content went.
     pub const MERGED_INTO: &str = "merged_into";
+    /// On a commitment: the date it was done (`YYYY-MM-DD`).
+    pub const COMPLETED: &str = "completed";
+    /// On a commitment: principal id or display name it is assigned to;
+    /// only they get reminders. Without it, every subscribed reader does.
+    pub const ASSIGNEE: &str = "assignee";
 }
 
 /// Typed fields that callers may not set through free-form `extra`.

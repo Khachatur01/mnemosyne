@@ -15,7 +15,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api_types::{
-    IngestRequest, ReviewDecision, ReviewInboxRequest, SearchRequest, WriteInboxRequest,
+    CompleteCommitmentRequest, IngestRequest, ListCommitmentsOptions, ReviewDecision,
+    ReviewInboxRequest, SearchRequest, WriteInboxRequest,
 };
 use crate::error::ServerError;
 use crate::rest::extract_bearer_token;
@@ -351,7 +352,19 @@ struct McpListCommitmentsArgs {
     #[serde(default)]
     include_archived: bool,
     #[serde(default)]
+    include_completed: bool,
+    #[serde(default)]
     limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct McpCompleteCommitmentArgs {
+    space: String,
+    path: String,
+    #[serde(default)]
+    completed_on: Option<NaiveDate>,
+    #[serde(default)]
+    reopen: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -497,12 +510,35 @@ async fn handle_tool_call(
                 .list_commitments(
                     raw_token,
                     explicit,
-                    args.include_inbox,
-                    args.include_archived,
-                    args.limit,
+                    ListCommitmentsOptions {
+                        include_inbox: args.include_inbox,
+                        include_archived: args.include_archived,
+                        include_completed: args.include_completed,
+                        limit: args.limit,
+                    },
                 )
                 .await?;
             Ok(serde_json::to_value(response).expect("serializable ListCommitmentsResponse"))
+        }
+        "complete_commitment" => {
+            let args: McpCompleteCommitmentArgs = serde_json::from_value(parsed.arguments)
+                .map_err(|error| {
+                    McpCallFailure::InvalidParams(format!(
+                        "invalid `complete_commitment` arguments: {error}"
+                    ))
+                })?;
+            let response = service
+                .complete_commitment(
+                    raw_token,
+                    &args.space,
+                    CompleteCommitmentRequest {
+                        path: args.path,
+                        completed_on: args.completed_on,
+                        reopen: args.reopen,
+                    },
+                )
+                .await?;
+            Ok(serde_json::to_value(response).expect("serializable CompleteCommitmentResponse"))
         }
         "review_inbox" => {
             let args: McpReviewInboxArgs =
@@ -570,6 +606,7 @@ fn tool_definitions() -> Value {
                     "entry_types": { "type": "array", "items": { "type": "string" }, "description": "Filter by OKF entry `type` values." },
                     "include_inbox": { "type": "boolean", "default": false },
                     "include_archived": { "type": "boolean", "default": false },
+                    "include_completed": { "type": "boolean", "default": false, "description": "Also list commitments marked done." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 },
                 "required": ["query"]
@@ -630,7 +667,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_commitments",
-            "description": "List active (or filtered) commitment entries across authorized spaces.",
+            "description": "List open commitment entries (soonest due first) across authorized spaces; done, inbox and archived ones only on request.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -640,6 +677,20 @@ fn tool_definitions() -> Value {
                     "include_archived": { "type": "boolean", "default": false },
                     "limit": { "type": "integer", "minimum": 1 }
                 }
+            }
+        },
+        {
+            "name": "complete_commitment",
+            "description": "Mark a commitment done (it stops sending reminders), or reopen it with `reopen: true`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space": { "type": "string", "description": "Space slug." },
+                    "path": { "type": "string", "description": "Commitment entry path, such as `commitments/file-taxes.md`." },
+                    "completed_on": { "type": "string", "format": "date", "description": "`YYYY-MM-DD` it was done (default: today)." },
+                    "reopen": { "type": "boolean", "default": false }
+                },
+                "required": ["space", "path"]
             }
         },
         {

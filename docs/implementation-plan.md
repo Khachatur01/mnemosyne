@@ -12,8 +12,8 @@ Builds on [`docs/architecture.md`](architecture.md).
 | `memory-llm` | Model router: task to provider mapping from config (Anthropic, OpenAI-compatible, local hashing embedder), embeddings, extraction and conflict-check prompts |
 | `memory-ingest` | Pipeline: normalize, extract, verify quotes, dedupe, conflict check, inbox. Connector trait |
 | `memory-policy` | Tokens (hashed, scoped, revocable), users, spaces, roles, audit log |
-| `memory-notify` | Reminder events, delivery-channel trait, per-user preference |
-| `memory-server` | Binary: REST, MCP (HTTP), scheduler, config loading |
+| `memory-notify` | Reminder planner (lead days, due date, overdue repeats, per-user timezone), channel-agnostic reminder events, Turso event + delivery log, `DeliveryChannel` trait (log, webhook), per-user preferences |
+| `memory-server` | Binary: REST, MCP (HTTP), reminder scheduler, config loading |
 | `memory-cli` | CLI client over REST |
 
 ## 2. Milestones
@@ -34,7 +34,14 @@ Builds on [`docs/architecture.md`](architecture.md).
   - Config: `raw_archive_path` (refused inside a space repo), `[llm]`, `[ingest]` thresholds, per-space `sensitive` and `owner_names`.
   - *Verified:* provider wire formats against loopback fake servers, pipeline against a real git space + Turso index with scripted models, REST/MCP flows end to end, cross-space denial for `ingest` and `merge`.
   - *Known limits:* ingestion runs inside the request (no job queue yet); changing the `embed` model does not trigger an index rebuild (delete `index.turso` to rebuild); the `embed` route sees text from every space, so use a local embedder when any space is sensitive.
-- **M4 — Commitments and reminders:** commitment due dates, scheduler emitting channel-agnostic reminder events, pluggable delivery trait + per-user preference.
+- **M4 — Commitments and reminders (Complete):**
+  - Commitments: `due` (from extraction or review), optional `assignee` (principal id or display name; only they are reminded), `completed` date. REST `POST /v1/spaces/{space}/commitments/complete` (also `reopen`), MCP `complete_commitment`, CLI `complete`; `list_commitments` hides done ones unless `include_completed`. New operation `update_commitment` (owner, editor).
+  - `memory-notify`: a pure planner turns an open commitment and a user's preference into at most one `ReminderEvent` per tick: slots are lead days before the due date, the due date, then overdue repeats up to a horizon; each opens at `deliver_at` in the user's IANA timezone, and the latest ready slot wins (after downtime, one catch-up reminder, not a backlog). Event ids hash recipient, entry, due date and slot, so each reminder is recorded once; moving the due date starts a new series.
+  - Delivery: `DeliveryChannel` trait (`log` to the journal, `webhook` POSTing JSON with an optional bearer token; Telegram comes in M5). Per-channel attempts are logged in their own Turso file (`[notify] db_path`, migration `0003_reminders.sql`); failures retry on later ticks until `max_attempts`, and reminders older than `max_delivery_age_hours` are abandoned.
+  - Preferences per user (lead days, due-date and overdue reminders, delivery time, timezone, channels, spaces): seeded from `[[notify.preferences]]`, overridden by the user through REST `GET/PUT /v1/notifications/preferences` or CLI `notify show/set` (a user's own setting survives restarts and config changes). Users without one get no reminders. New token scope `manage_notifications`, granted only to user principals (`authorize_personal`, audited).
+  - Scheduler: a tokio task in `memory-server` ticks every `tick_seconds`; each tick re-checks that the recipient is a user with a membership that may list commitments, so revoking access stops reminders. `GET /v1/reminders` (CLI `reminders`) lists the caller's reminders with delivery outcomes, filtered by current token scope and membership.
+  - *Verified:* planner unit tests (slot boundaries, timezones, overdue horizon), store/delivery tests (fire-once, retry, abandon, config vs user preference, forget), webhook against a loopback server, and end-to-end server ticks with recording channels (assignee, inbox and completed commitments skipped, revocation hides and stops reminders, cross-space denial for `complete`).
+  - *Known limits:* each tick reads every commitment from the space repositories (fine at personal scale); `forget_entry` exists in the notify store but no hard-forget endpoint calls it yet; reminders are sent in the scheduler task, so a slow webhook delays that tick.
 - **M5 — Telegram:** bot adapter (inbound capture & inbox review, explicit user link step) + history connector.
 - **M6 — Deploy to the ephen VPS:** NixOS module (`deploy/memory.nix`), VM test (`deploy/vm-test.nix`), `infrastructure` wiring behind Caddy, encrypted backups, rate limiting.
 - **M7 — Chat history imports and web UI:** Claude/ChatGPT/Gemini/coding-agent importers; web UI & PWA.

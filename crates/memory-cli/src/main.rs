@@ -7,8 +7,10 @@ use std::process::ExitCode;
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 use memory_cli::{
-    CliError, CliIngestRequest, CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest,
-    CliSearchRequest, CliSourceFormat, CliWriteInboxRequest, MemoryRestClient,
+    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliError, CliIngestRequest,
+    CliNotificationPreferenceUpdate, CliNotificationPreferenceView, CliProposalOutcome,
+    CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliSourceFormat,
+    CliWriteInboxRequest, MemoryRestClient,
 };
 use memory_core::{ClaimAttribution, SpaceId};
 
@@ -125,8 +127,76 @@ enum Command {
         include_inbox: bool,
         #[arg(long)]
         include_archived: bool,
+        /// Also list commitments marked done.
+        #[arg(long)]
+        include_completed: bool,
         #[arg(long)]
         limit: Option<usize>,
+    },
+
+    /// Mark a commitment done (no more reminders), or reopen it.
+    Complete {
+        space: SpaceId,
+        path: String,
+        /// Date it was done (default: today).
+        #[arg(long = "on")]
+        completed_on: Option<NaiveDate>,
+        #[arg(long, conflicts_with = "completed_on")]
+        reopen: bool,
+    },
+
+    /// Show your recent commitment reminders and how they were delivered.
+    Reminders {
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
+    /// Show or change your reminder settings.
+    Notify {
+        #[command(subcommand)]
+        action: NotifyCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NotifyCommand {
+    /// Show your current reminder settings.
+    Show,
+    /// Change reminder settings; options left out keep their value.
+    Set {
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        #[arg(long)]
+        disable: bool,
+        /// Delivery channel (repeat for several).
+        #[arg(long = "channel")]
+        channels: Vec<String>,
+        /// Deliver to no channel (reminders are only listed).
+        #[arg(long, conflicts_with = "channels")]
+        no_channels: bool,
+        /// Days before the due date, such as `7,1`.
+        #[arg(long, value_delimiter = ',')]
+        lead_days: Option<Vec<u32>>,
+        #[arg(long)]
+        remind_on_due_date: Option<bool>,
+        /// Repeat overdue reminders every N days (0: once).
+        #[arg(long)]
+        overdue_every: Option<u32>,
+        /// Stop overdue reminders N days after the due date.
+        #[arg(long)]
+        overdue_horizon: Option<u32>,
+        /// Local delivery time, `HH:MM`.
+        #[arg(long = "at")]
+        deliver_at: Option<String>,
+        /// IANA timezone, such as `Asia/Yerevan`.
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Only remind about this space (repeat for several).
+        #[arg(long = "space")]
+        spaces: Vec<SpaceId>,
+        /// Remind about every space you can read.
+        #[arg(long, conflicts_with = "spaces")]
+        all_spaces: bool,
     },
 }
 
@@ -584,11 +654,16 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             spaces,
             include_inbox,
             include_archived,
+            include_completed,
             limit,
         } => {
-            let response = client
-                .list_commitments(&spaces, include_inbox, include_archived, limit)
-                .await?;
+            let filter = CliCommitmentsFilter {
+                include_inbox,
+                include_archived,
+                include_completed,
+                limit,
+            };
+            let response = client.list_commitments(&spaces, filter).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&response)?);
             } else if response.commitments.is_empty() {
@@ -596,10 +671,16 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             } else {
                 for commitment in &response.commitments {
                     let title = commitment.title.as_deref().unwrap_or("(untitled)");
-                    let due_label = commitment
+                    let mut due_label = commitment
                         .due
                         .map(|date| format!("due {date}"))
                         .unwrap_or_else(|| "no due date".to_owned());
+                    if let Some(completed) = commitment.completed {
+                        due_label.push_str(&format!(", done {completed}"));
+                    }
+                    if let Some(assignee) = &commitment.assignee {
+                        due_label.push_str(&format!(", for {assignee}"));
+                    }
                     println!(
                         "[{space}:{path}] ({due_label}, {status}) {title}",
                         space = commitment.space_id,
@@ -609,9 +690,163 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
         }
+        Command::Complete {
+            space,
+            path,
+            completed_on,
+            reopen,
+        } => {
+            let response = client
+                .complete_commitment(
+                    &space,
+                    &CliCompleteCommitmentRequest {
+                        path,
+                        completed_on,
+                        reopen,
+                    },
+                )
+                .await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&response)?);
+            } else {
+                match response.completed {
+                    Some(date) => println!(
+                        "Completed [{}:{}] on {date}",
+                        response.space_id, response.path
+                    ),
+                    None => println!("Reopened [{}:{}]", response.space_id, response.path),
+                }
+            }
+        }
+        Command::Reminders { limit } => {
+            let response = client.list_reminders(limit).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&response)?);
+            } else if response.reminders.is_empty() {
+                println!("No reminders yet.");
+            } else {
+                for reminder in &response.reminders {
+                    let deliveries = reminder
+                        .deliveries
+                        .iter()
+                        .map(|status| format!("{}: {}", status.channel, status.state))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "{created} [{space}:{path}] {slot} (due {due}) {title}{deliveries}",
+                        created = reminder.created_at.format("%Y-%m-%d %H:%M"),
+                        space = reminder.space_id,
+                        path = reminder.entry_path,
+                        slot = reminder.slot,
+                        due = reminder.due,
+                        title = reminder.title,
+                        deliveries = if deliveries.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {deliveries}")
+                        },
+                    );
+                }
+            }
+        }
+        Command::Notify { action } => {
+            let view = match action {
+                NotifyCommand::Show => client.notification_preferences().await?,
+                NotifyCommand::Set {
+                    enable,
+                    disable,
+                    channels,
+                    no_channels,
+                    lead_days,
+                    remind_on_due_date,
+                    overdue_every,
+                    overdue_horizon,
+                    deliver_at,
+                    timezone,
+                    spaces,
+                    all_spaces,
+                } => {
+                    let update = CliNotificationPreferenceUpdate {
+                        enabled: if enable {
+                            Some(true)
+                        } else if disable {
+                            Some(false)
+                        } else {
+                            None
+                        },
+                        channels: if no_channels {
+                            Some(Vec::new())
+                        } else {
+                            (!channels.is_empty()).then_some(channels)
+                        },
+                        lead_days,
+                        remind_on_due_date,
+                        overdue_repeat_days: overdue_every,
+                        overdue_horizon_days: overdue_horizon,
+                        deliver_at,
+                        timezone,
+                        spaces: if all_spaces {
+                            Some(Vec::new())
+                        } else {
+                            (!spaces.is_empty()).then_some(spaces)
+                        },
+                    };
+                    client.update_notification_preferences(&update).await?
+                }
+            };
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            } else {
+                print_notification_preferences(&view);
+            }
+        }
     }
 
     Ok(())
+}
+
+fn print_notification_preferences(view: &CliNotificationPreferenceView) {
+    let preference = &view.preference;
+    let list_or = |items: Vec<String>, empty: &str| {
+        if items.is_empty() {
+            empty.to_owned()
+        } else {
+            items.join(", ")
+        }
+    };
+    println!(
+        "Reminders {} (from {})",
+        if preference.enabled { "on" } else { "off" },
+        view.source
+    );
+    println!(
+        "  lead days: {}",
+        list_or(
+            preference.lead_days.iter().map(u32::to_string).collect(),
+            "none"
+        )
+    );
+    println!("  on the due date: {}", preference.remind_on_due_date);
+    println!(
+        "  overdue: every {} day(s), for {} day(s)",
+        preference.overdue_repeat_days, preference.overdue_horizon_days
+    );
+    println!("  at {} {}", preference.deliver_at, preference.timezone);
+    println!(
+        "  channels: {}",
+        list_or(preference.channels.clone(), "none (listed only)")
+    );
+    println!(
+        "  spaces: {}",
+        list_or(
+            preference.spaces.iter().map(ToString::to_string).collect(),
+            "all readable"
+        )
+    );
+    println!(
+        "  available channels: {}",
+        list_or(view.available_channels.clone(), "none")
+    );
 }
 
 #[cfg(test)]
@@ -719,6 +954,81 @@ mod tests {
             Command::Inbox {
                 action: InboxCommand::Merge { .. }
             }
+        ));
+    }
+
+    #[test]
+    fn commitment_and_reminder_commands_parse() {
+        let complete = CliArgs::try_parse_from([
+            "memory-cli",
+            "complete",
+            "private",
+            "commitments/taxes.md",
+            "--on",
+            "2027-03-09",
+        ])
+        .unwrap();
+        assert!(matches!(
+            complete.command,
+            Command::Complete {
+                completed_on: Some(_),
+                reopen: false,
+                ..
+            }
+        ));
+        assert!(
+            CliArgs::try_parse_from([
+                "memory-cli",
+                "complete",
+                "private",
+                "commitments/taxes.md",
+                "--on",
+                "2027-03-09",
+                "--reopen",
+            ])
+            .is_err()
+        );
+
+        let set = CliArgs::try_parse_from([
+            "memory-cli",
+            "notify",
+            "set",
+            "--lead-days",
+            "7,1",
+            "--at",
+            "08:30",
+            "--timezone",
+            "Asia/Yerevan",
+            "--channel",
+            "phone",
+            "--disable",
+        ])
+        .unwrap();
+        let Command::Notify {
+            action:
+                NotifyCommand::Set {
+                    lead_days,
+                    disable,
+                    channels,
+                    ..
+                },
+        } = set.command
+        else {
+            panic!("expected notify set");
+        };
+        assert_eq!(lead_days, Some(vec![7, 1]));
+        assert!(disable);
+        assert_eq!(channels, ["phone"]);
+        assert!(
+            CliArgs::try_parse_from(["memory-cli", "notify", "set", "--enable", "--disable"])
+                .is_err()
+        );
+
+        let reminders =
+            CliArgs::try_parse_from(["memory-cli", "reminders", "--limit", "5"]).unwrap();
+        assert!(matches!(
+            reminders.command,
+            Command::Reminders { limit: Some(5) }
         ));
     }
 }

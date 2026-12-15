@@ -1,0 +1,506 @@
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use memory_core::SpaceId;
+use tokio::sync::Mutex;
+use turso::{Builder, Connection, Database, Value};
+
+use crate::error::NotifyError;
+use crate::model::{
+    DeliveryState, DeliveryStatus, NotificationPreference, NotifyFuture, PendingDelivery,
+    PreferenceSource, ReminderEvent, ReminderRecord, StoredPreference,
+};
+
+const MIGRATIONS: &[(i64, &str)] = &[(3, include_str!("../../../migrations/0003_reminders.sql"))];
+
+/// Storage for preferences, emitted reminder events and their deliveries.
+pub trait NotifyStorage: Send + Sync {
+    fn migrate(&self) -> NotifyFuture<'_, ()>;
+
+    /// Stores a preference from config unless the user has set their own.
+    fn seed_preference<'a>(
+        &'a self,
+        preference: &'a NotificationPreference,
+    ) -> NotifyFuture<'a, ()>;
+
+    /// Stores a preference the user set; it wins over config from then on.
+    fn set_preference<'a>(&'a self, preference: &'a NotificationPreference)
+    -> NotifyFuture<'a, ()>;
+
+    fn get_preference<'a>(
+        &'a self,
+        principal_id: &'a str,
+    ) -> NotifyFuture<'a, Option<StoredPreference>>;
+
+    fn list_preferences(&self) -> NotifyFuture<'_, Vec<StoredPreference>>;
+
+    /// Records an event with a pending delivery per channel. Returns `false`
+    /// (and changes nothing) when an event with this id already exists.
+    fn record_event<'a>(
+        &'a self,
+        event: &'a ReminderEvent,
+        channels: &'a [String],
+    ) -> NotifyFuture<'a, bool>;
+
+    /// Deliveries still owed (pending or failed with attempts left), oldest first.
+    fn pending_deliveries(&self, max_attempts: u32) -> NotifyFuture<'_, Vec<PendingDelivery>>;
+
+    fn update_delivery<'a>(
+        &'a self,
+        event_id: &'a str,
+        channel: &'a str,
+        state: DeliveryState,
+        attempts: u32,
+        last_error: Option<&'a str>,
+    ) -> NotifyFuture<'a, ()>;
+
+    /// The recipient's newest reminders first, with delivery outcomes.
+    fn list_reminders<'a>(
+        &'a self,
+        principal_id: &'a str,
+        limit: usize,
+    ) -> NotifyFuture<'a, Vec<ReminderRecord>>;
+
+    /// Erases every reminder about one entry (part of a hard forget).
+    fn forget_entry<'a>(
+        &'a self,
+        space_id: &'a SpaceId,
+        entry_path: &'a str,
+    ) -> NotifyFuture<'a, u64>;
+}
+
+/// Turso-backed [`NotifyStorage`] in its own database file.
+pub struct TursoNotifyStore {
+    _database: Database,
+    connection: Mutex<Connection>,
+}
+
+impl TursoNotifyStore {
+    pub async fn open(path: &Path) -> Result<Self, NotifyError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        Self::open_location(&path.to_string_lossy()).await
+    }
+
+    pub async fn open_in_memory() -> Result<Self, NotifyError> {
+        Self::open_location(":memory:").await
+    }
+
+    async fn open_location(location: &str) -> Result<Self, NotifyError> {
+        let database = Builder::new_local(location).build().await?;
+        let connection = database.connect()?;
+        Ok(Self {
+            _database: database,
+            connection: Mutex::new(connection),
+        })
+    }
+
+    async fn migrate_inner(&self) -> Result<(), NotifyError> {
+        let connection = self.connection.lock().await;
+        connection
+            .execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                )",
+                (),
+            )
+            .await?;
+        for &(version, sql) in MIGRATIONS {
+            let mut rows = connection
+                .query(
+                    "SELECT version FROM schema_migrations WHERE version = ?1",
+                    [Value::Integer(version)],
+                )
+                .await?;
+            if rows.next().await?.is_some() {
+                continue;
+            }
+            execute_sql_script(&connection, sql).await?;
+            connection
+                .execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    [
+                        Value::Integer(version),
+                        Value::Text(Utc::now().to_rfc3339()),
+                    ],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn write_preference(
+        &self,
+        preference: &NotificationPreference,
+        source: PreferenceSource,
+    ) -> Result<(), NotifyError> {
+        let preference_json = serde_json::to_string(preference)?;
+        let connection = self.connection.lock().await;
+        if source == PreferenceSource::Config {
+            let mut rows = connection
+                .query(
+                    "SELECT source FROM notification_preferences WHERE principal_id = ?1",
+                    [Value::Text(preference.principal_id.clone())],
+                )
+                .await?;
+            if let Some(row) = rows.next().await? {
+                let existing: String = row.get(0)?;
+                if existing.parse::<PreferenceSource>()? == PreferenceSource::User {
+                    return Ok(());
+                }
+            }
+        }
+        connection
+            .execute(
+                "INSERT INTO notification_preferences
+                    (principal_id, preference_json, source, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(principal_id) DO UPDATE SET
+                    preference_json = excluded.preference_json,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at",
+                [
+                    Value::Text(preference.principal_id.clone()),
+                    Value::Text(preference_json),
+                    Value::Text(source.as_str().to_owned()),
+                    Value::Text(Utc::now().to_rfc3339()),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn query_preferences(
+        &self,
+        principal_id: Option<&str>,
+    ) -> Result<Vec<StoredPreference>, NotifyError> {
+        let connection = self.connection.lock().await;
+        let mut rows = match principal_id {
+            Some(principal_id) => {
+                connection
+                    .query(
+                        "SELECT preference_json, source, updated_at
+                         FROM notification_preferences WHERE principal_id = ?1",
+                        [Value::Text(principal_id.to_owned())],
+                    )
+                    .await?
+            }
+            None => {
+                connection
+                    .query(
+                        "SELECT preference_json, source, updated_at
+                         FROM notification_preferences ORDER BY principal_id",
+                        (),
+                    )
+                    .await?
+            }
+        };
+        let mut preferences = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let preference_json: String = row.get(0)?;
+            let source: String = row.get(1)?;
+            let updated_at: String = row.get(2)?;
+            preferences.push(StoredPreference {
+                preference: serde_json::from_str(&preference_json)?,
+                source: source.parse()?,
+                updated_at: parse_timestamp(&updated_at)?,
+            });
+        }
+        Ok(preferences)
+    }
+
+    async fn record_event_inner(
+        &self,
+        event: &ReminderEvent,
+        channels: &[String],
+    ) -> Result<bool, NotifyError> {
+        let event_json = serde_json::to_string(event)?;
+        let now = Utc::now().to_rfc3339();
+        let connection = self.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT 1 FROM reminder_events WHERE event_id = ?1",
+                [Value::Text(event.event_id.clone())],
+            )
+            .await?;
+        if rows.next().await?.is_some() {
+            return Ok(false);
+        }
+        drop(rows);
+
+        connection.execute("BEGIN", ()).await?;
+        let outcome = async {
+            connection
+                .execute(
+                    "INSERT INTO reminder_events
+                        (event_id, principal_id, space_id, entry_path, event_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    [
+                        Value::Text(event.event_id.clone()),
+                        Value::Text(event.principal_id.clone()),
+                        Value::Text(event.space_id.as_str().to_owned()),
+                        Value::Text(event.entry_path.clone()),
+                        Value::Text(event_json),
+                        Value::Text(event.created_at.to_rfc3339()),
+                    ],
+                )
+                .await?;
+            for channel in channels {
+                connection
+                    .execute(
+                        "INSERT INTO reminder_deliveries
+                            (event_id, channel, state, attempts, last_error, updated_at)
+                         VALUES (?1, ?2, ?3, 0, NULL, ?4)",
+                        [
+                            Value::Text(event.event_id.clone()),
+                            Value::Text(channel.clone()),
+                            Value::Text(DeliveryState::Pending.as_str().to_owned()),
+                            Value::Text(now.clone()),
+                        ],
+                    )
+                    .await?;
+            }
+            Ok::<(), NotifyError>(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => {
+                connection.execute("COMMIT", ()).await?;
+                Ok(true)
+            }
+            Err(error) => {
+                let _ = connection.execute("ROLLBACK", ()).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn pending_deliveries_inner(
+        &self,
+        max_attempts: u32,
+    ) -> Result<Vec<PendingDelivery>, NotifyError> {
+        let connection = self.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT events.event_json, deliveries.channel, deliveries.attempts
+                 FROM reminder_deliveries AS deliveries
+                 JOIN reminder_events AS events ON events.event_id = deliveries.event_id
+                 WHERE deliveries.state IN ('pending', 'failed') AND deliveries.attempts < ?1
+                 ORDER BY events.created_at, deliveries.event_id, deliveries.channel",
+                [Value::Integer(i64::from(max_attempts))],
+            )
+            .await?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let event_json: String = row.get(0)?;
+            let channel: String = row.get(1)?;
+            let attempts: i64 = row.get(2)?;
+            pending.push(PendingDelivery {
+                event: serde_json::from_str(&event_json)?,
+                channel,
+                attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+            });
+        }
+        Ok(pending)
+    }
+
+    async fn list_reminders_inner(
+        &self,
+        principal_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ReminderRecord>, NotifyError> {
+        let connection = self.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT event_json FROM reminder_events WHERE principal_id = ?1
+                 ORDER BY created_at DESC, event_id LIMIT ?2",
+                [
+                    Value::Text(principal_id.to_owned()),
+                    Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+                ],
+            )
+            .await?;
+        let mut events: Vec<ReminderEvent> = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let event_json: String = row.get(0)?;
+            events.push(serde_json::from_str(&event_json)?);
+        }
+        drop(rows);
+
+        let mut records = Vec::with_capacity(events.len());
+        for event in events {
+            let mut rows = connection
+                .query(
+                    "SELECT channel, state, attempts, last_error, updated_at
+                     FROM reminder_deliveries WHERE event_id = ?1 ORDER BY channel",
+                    [Value::Text(event.event_id.clone())],
+                )
+                .await?;
+            let mut deliveries = Vec::new();
+            while let Some(row) = rows.next().await? {
+                let state: String = row.get(1)?;
+                let attempts: i64 = row.get(2)?;
+                let updated_at: String = row.get(4)?;
+                deliveries.push(DeliveryStatus {
+                    channel: row.get(0)?,
+                    state: state.parse()?,
+                    attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+                    last_error: row.get(3)?,
+                    updated_at: parse_timestamp(&updated_at)?,
+                });
+            }
+            records.push(ReminderRecord { event, deliveries });
+        }
+        Ok(records)
+    }
+
+    async fn forget_entry_inner(
+        &self,
+        space_id: &SpaceId,
+        entry_path: &str,
+    ) -> Result<u64, NotifyError> {
+        let connection = self.connection.lock().await;
+        let entry_filter = [
+            Value::Text(space_id.as_str().to_owned()),
+            Value::Text(entry_path.to_owned()),
+        ];
+        connection
+            .execute(
+                "DELETE FROM reminder_deliveries WHERE event_id IN (
+                    SELECT event_id FROM reminder_events
+                    WHERE space_id = ?1 AND entry_path = ?2
+                 )",
+                entry_filter.clone(),
+            )
+            .await?;
+        let removed = connection
+            .execute(
+                "DELETE FROM reminder_events WHERE space_id = ?1 AND entry_path = ?2",
+                entry_filter,
+            )
+            .await?;
+        Ok(removed)
+    }
+}
+
+impl NotifyStorage for TursoNotifyStore {
+    fn migrate(&self) -> NotifyFuture<'_, ()> {
+        Box::pin(self.migrate_inner())
+    }
+
+    fn seed_preference<'a>(
+        &'a self,
+        preference: &'a NotificationPreference,
+    ) -> NotifyFuture<'a, ()> {
+        Box::pin(self.write_preference(preference, PreferenceSource::Config))
+    }
+
+    fn set_preference<'a>(
+        &'a self,
+        preference: &'a NotificationPreference,
+    ) -> NotifyFuture<'a, ()> {
+        Box::pin(self.write_preference(preference, PreferenceSource::User))
+    }
+
+    fn get_preference<'a>(
+        &'a self,
+        principal_id: &'a str,
+    ) -> NotifyFuture<'a, Option<StoredPreference>> {
+        Box::pin(async move {
+            Ok(self
+                .query_preferences(Some(principal_id))
+                .await?
+                .into_iter()
+                .next())
+        })
+    }
+
+    fn list_preferences(&self) -> NotifyFuture<'_, Vec<StoredPreference>> {
+        Box::pin(self.query_preferences(None))
+    }
+
+    fn record_event<'a>(
+        &'a self,
+        event: &'a ReminderEvent,
+        channels: &'a [String],
+    ) -> NotifyFuture<'a, bool> {
+        Box::pin(self.record_event_inner(event, channels))
+    }
+
+    fn pending_deliveries(&self, max_attempts: u32) -> NotifyFuture<'_, Vec<PendingDelivery>> {
+        Box::pin(self.pending_deliveries_inner(max_attempts))
+    }
+
+    fn update_delivery<'a>(
+        &'a self,
+        event_id: &'a str,
+        channel: &'a str,
+        state: DeliveryState,
+        attempts: u32,
+        last_error: Option<&'a str>,
+    ) -> NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            connection
+                .execute(
+                    "UPDATE reminder_deliveries
+                     SET state = ?3, attempts = ?4, last_error = ?5, updated_at = ?6
+                     WHERE event_id = ?1 AND channel = ?2",
+                    [
+                        Value::Text(event_id.to_owned()),
+                        Value::Text(channel.to_owned()),
+                        Value::Text(state.as_str().to_owned()),
+                        Value::Integer(i64::from(attempts)),
+                        match last_error {
+                            Some(message) => Value::Text(message.to_owned()),
+                            None => Value::Null,
+                        },
+                        Value::Text(Utc::now().to_rfc3339()),
+                    ],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn list_reminders<'a>(
+        &'a self,
+        principal_id: &'a str,
+        limit: usize,
+    ) -> NotifyFuture<'a, Vec<ReminderRecord>> {
+        Box::pin(self.list_reminders_inner(principal_id, limit))
+    }
+
+    fn forget_entry<'a>(
+        &'a self,
+        space_id: &'a SpaceId,
+        entry_path: &'a str,
+    ) -> NotifyFuture<'a, u64> {
+        Box::pin(self.forget_entry_inner(space_id, entry_path))
+    }
+}
+
+async fn execute_sql_script(connection: &Connection, script: &str) -> Result<(), NotifyError> {
+    let without_comments: String = script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for raw_statement in without_comments.split(';') {
+        let statement = raw_statement.trim();
+        if !statement.is_empty() {
+            connection.execute(statement, ()).await?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_timestamp(raw: &str) -> Result<DateTime<Utc>, NotifyError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|timestamp| timestamp.with_timezone(&Utc))
+        .map_err(|_| NotifyError::CorruptRecord(format!("bad timestamp `{raw}`")))
+}

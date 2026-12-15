@@ -82,7 +82,12 @@ pub enum Operation {
     ListCommitments,
     WriteInbox,
     ReviewInbox,
+    /// Mark a commitment done or reopen it (changes a live entry).
+    UpdateCommitment,
     ManageSpace,
+    /// Read and change one's own reminder settings and reminders. Not tied
+    /// to a space: checked against the token scope only.
+    ManageNotifications,
 }
 
 impl Operation {
@@ -93,7 +98,9 @@ impl Operation {
             Self::ListCommitments => "list_commitments",
             Self::WriteInbox => "write_inbox",
             Self::ReviewInbox => "review_inbox",
+            Self::UpdateCommitment => "update_commitment",
             Self::ManageSpace => "manage_space",
+            Self::ManageNotifications => "manage_notifications",
         }
     }
 
@@ -104,7 +111,9 @@ impl Operation {
             Self::ListCommitments,
             Self::WriteInbox,
             Self::ReviewInbox,
+            Self::UpdateCommitment,
             Self::ManageSpace,
+            Self::ManageNotifications,
         ])
     }
 
@@ -115,6 +124,8 @@ impl Operation {
             Self::ListCommitments,
             Self::WriteInbox,
             Self::ReviewInbox,
+            Self::UpdateCommitment,
+            Self::ManageNotifications,
         ])
     }
 
@@ -128,7 +139,12 @@ impl Operation {
     }
 
     pub fn read_only() -> BTreeSet<Self> {
-        BTreeSet::from([Self::Search, Self::Read, Self::ListCommitments])
+        BTreeSet::from([
+            Self::Search,
+            Self::Read,
+            Self::ListCommitments,
+            Self::ManageNotifications,
+        ])
     }
 }
 
@@ -148,6 +164,8 @@ impl FromStr for Operation {
             "list_commitments" => Ok(Self::ListCommitments),
             "write_inbox" => Ok(Self::WriteInbox),
             "review_inbox" => Ok(Self::ReviewInbox),
+            "update_commitment" => Ok(Self::UpdateCommitment),
+            "manage_notifications" => Ok(Self::ManageNotifications),
             "manage_space" => Ok(Self::ManageSpace),
             other => Err(PolicyError::UnknownOperation(other.to_owned())),
         }
@@ -184,6 +202,7 @@ impl SpaceRole {
                     | Operation::ListCommitments
                     | Operation::WriteInbox
                     | Operation::ReviewInbox
+                    | Operation::UpdateCommitment
             ),
             Self::Reader => matches!(
                 operation,
@@ -398,6 +417,7 @@ pub enum DenialReason {
     OperationNotInTokenScope,
     NoSpaceMembership,
     InsufficientRole,
+    NotAUser,
 }
 
 impl DenialReason {
@@ -412,6 +432,7 @@ impl DenialReason {
             Self::OperationNotInTokenScope => "operation_not_in_token_scope",
             Self::NoSpaceMembership => "no_space_membership",
             Self::InsufficientRole => "insufficient_role",
+            Self::NotAUser => "not_a_user",
         }
     }
 }
@@ -533,6 +554,44 @@ pub trait PolicyStorage: Send + Sync {
 
     fn record_audit<'a>(&'a self, event: &'a NewAuditEvent) -> BoxPolicyFuture<'a, ()>;
 
+    /// Authorizes a user's operation on their own data, outside any space
+    /// (such as reminder settings): the token scope must include `operation`
+    /// and the principal must be a user, not an agent. Audited either way.
+    fn authorize_personal<'a>(
+        &'a self,
+        authenticated: &'a AuthenticatedToken,
+        operation: Operation,
+        target_path: Option<&'a str>,
+    ) -> BoxPolicyFuture<'a, ()> {
+        Box::pin(async move {
+            let denial = if !authenticated.allowed_operations.contains(&operation) {
+                Some(DenialReason::OperationNotInTokenScope)
+            } else if authenticated.principal.kind != PrincipalKind::User {
+                Some(DenialReason::NotAUser)
+            } else {
+                None
+            };
+            self.record_audit(&NewAuditEvent {
+                token_id: Some(authenticated.token_id.clone()),
+                principal_id: Some(authenticated.principal.principal_id.clone()),
+                space_id: None,
+                operation,
+                target_path: target_path.map(ToOwned::to_owned),
+                outcome: if denial.is_some() {
+                    AuditOutcome::Denied
+                } else {
+                    AuditOutcome::Allowed
+                },
+                reason: denial.map(|reason| reason.as_str().to_owned()),
+            })
+            .await?;
+            match denial {
+                Some(reason) => Err(PolicyError::access_denied(reason, None, operation)),
+                None => Ok(()),
+            }
+        })
+    }
+
     fn query_audit_log<'a>(&'a self, query: &'a AuditQuery)
     -> BoxPolicyFuture<'a, Vec<AuditEvent>>;
 }
@@ -549,6 +608,7 @@ mod tests {
 
         assert!(SpaceRole::Editor.allows(Operation::ReviewInbox));
         assert!(SpaceRole::Editor.allows(Operation::WriteInbox));
+        assert!(SpaceRole::Editor.allows(Operation::UpdateCommitment));
         assert!(!SpaceRole::Editor.allows(Operation::ManageSpace));
 
         assert!(SpaceRole::AgentOnly.allows(Operation::Search));
@@ -556,6 +616,7 @@ mod tests {
         assert!(SpaceRole::AgentOnly.allows(Operation::ListCommitments));
         assert!(SpaceRole::AgentOnly.allows(Operation::WriteInbox));
         assert!(!SpaceRole::AgentOnly.allows(Operation::ReviewInbox));
+        assert!(!SpaceRole::AgentOnly.allows(Operation::UpdateCommitment));
         assert!(!SpaceRole::AgentOnly.allows(Operation::ManageSpace));
 
         assert!(SpaceRole::Reader.allows(Operation::Search));
@@ -563,6 +624,7 @@ mod tests {
         assert!(SpaceRole::Reader.allows(Operation::ListCommitments));
         assert!(!SpaceRole::Reader.allows(Operation::WriteInbox));
         assert!(!SpaceRole::Reader.allows(Operation::ReviewInbox));
+        assert!(!SpaceRole::Reader.allows(Operation::UpdateCommitment));
     }
 
     #[test]

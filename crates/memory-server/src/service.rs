@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use memory_core::{ClaimAttribution, EntryKind, LifecycleStatus, SpaceId};
 use memory_index::{IndexStorage, SearchQuery, TextEmbedder, TursoIndex};
 use memory_ingest::inbox::{
@@ -13,6 +13,11 @@ use memory_ingest::{
     IndexEmbedder, IngestOptions, IngestPipeline, Proposal, SourceInput, SpaceTarget,
 };
 use memory_llm::ModelRouter;
+use memory_notify::{
+    CommitmentDue, DeliveryChannel, DeliveryReport, DeliverySettings, NotificationPreference,
+    NotifyStorage, PreferenceSource, TursoNotifyStore, assignee_matches, build_channels,
+    deliver_pending, plan_reminder,
+};
 use memory_okf::{Document, Frontmatter, OkfError};
 use memory_policy::{
     AuthenticatedToken, Operation, PolicyStorage, PrincipalKind, TursoPolicyStore,
@@ -21,8 +26,10 @@ use memory_store::{BatchOperation, EntryPath, RawArchive, SpaceRepository, Store
 use serde_yaml_ng::Value as YamlValue;
 
 use crate::api_types::{
-    CommitmentView, EntryView, InboxItemView, IngestRequest, IngestResponse,
-    ListCommitmentsResponse, ListInboxResponse, ProposalOutcome, ReviewDecision,
+    CommitmentView, CompleteCommitmentRequest, CompleteCommitmentResponse, EntryView,
+    InboxItemView, IngestRequest, IngestResponse, ListCommitmentsOptions, ListCommitmentsResponse,
+    ListInboxResponse, ListRemindersResponse, NotificationPreferenceUpdate,
+    NotificationPreferenceView, PreferenceOrigin, ProposalOutcome, ReviewDecision,
     ReviewInboxRequest, ReviewInboxResponse, SearchHitView, SearchRequest, SearchResponse,
     WriteInboxRequest, WriteInboxResponse,
 };
@@ -31,6 +38,8 @@ use crate::error::ServerError;
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 const MAX_SEARCH_LIMIT: usize = 200;
+const DEFAULT_REMINDER_LIMIT: usize = 50;
+const MAX_REMINDER_LIMIT: usize = 500;
 
 /// Per-space settings that shape ingestion.
 #[derive(Debug, Clone, Default)]
@@ -48,6 +57,23 @@ pub struct MemoryService {
     policy: Arc<dyn PolicyStorage>,
     embedder: Option<Arc<dyn TextEmbedder>>,
     pipeline: IngestPipeline,
+    notify: Option<NotifyRuntime>,
+}
+
+/// Reminder state and delivery, present when `[notify] db_path` is set.
+struct NotifyRuntime {
+    store: Arc<dyn NotifyStorage>,
+    channels: BTreeMap<String, Arc<dyn DeliveryChannel>>,
+    settings: DeliverySettings,
+    tick_period: std::time::Duration,
+}
+
+/// What one scheduler tick did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReminderTickReport {
+    /// Reminders recorded for the first time on this tick.
+    pub new_reminders: usize,
+    pub delivery: DeliveryReport,
 }
 
 impl MemoryService {
@@ -62,6 +88,16 @@ impl MemoryService {
     pub async fn from_config_with_models(
         config: &ServerConfig,
         router: ModelRouter,
+    ) -> Result<Self, ServerError> {
+        Self::from_config_with_channels(config, router, BTreeMap::new()).await
+    }
+
+    /// Like [`Self::from_config_with_models`]; `channels` replace configured
+    /// delivery channels of the same name (tests, custom channels).
+    pub async fn from_config_with_channels(
+        config: &ServerConfig,
+        router: ModelRouter,
+        channels: BTreeMap<String, Arc<dyn DeliveryChannel>>,
     ) -> Result<Self, ServerError> {
         config.validate()?;
 
@@ -132,6 +168,27 @@ impl MemoryService {
             index_store.clone(),
             config.ingest.clone(),
         );
+        let notify = match &config.notify.db_path {
+            Some(path) => {
+                let store = TursoNotifyStore::open(path).await?;
+                store.migrate().await?;
+                for preference in &config.notify.preferences {
+                    store
+                        .seed_preference(&preference.clone().normalize()?)
+                        .await?;
+                }
+                let mut all_channels = build_channels(&config.notify.channels)?;
+                all_channels.extend(channels);
+                Some(NotifyRuntime {
+                    store: Arc::new(store),
+                    channels: all_channels,
+                    settings: config.notify.delivery_settings(),
+                    tick_period: std::time::Duration::from_secs(config.notify.tick_seconds),
+                })
+            }
+            None => None,
+        };
+
         let configured_space_ids = spaces.keys().cloned().collect();
         Ok(Self {
             spaces,
@@ -141,7 +198,14 @@ impl MemoryService {
             policy: Arc::new(policy_store),
             embedder,
             pipeline,
+            notify,
         })
+    }
+
+    /// How often the reminder scheduler should tick; `None` when reminders
+    /// are not configured.
+    pub fn reminder_tick_period(&self) -> Option<std::time::Duration> {
+        self.notify.as_ref().map(|runtime| runtime.tick_period)
     }
 
     pub fn policy(&self) -> &Arc<dyn PolicyStorage> {
@@ -790,9 +854,7 @@ impl MemoryService {
         &self,
         raw_token: Option<&str>,
         requested_spaces: Option<&[SpaceId]>,
-        include_inbox: bool,
-        include_archived: bool,
-        limit: Option<usize>,
+        options: ListCommitmentsOptions,
     ) -> Result<ListCommitmentsResponse, ServerError> {
         let first_space = requested_spaces.and_then(|spaces| spaces.first());
         let authenticated = self
@@ -828,10 +890,14 @@ impl MemoryService {
                     .as_deref()
                     .unwrap_or(LifecycleStatus::Active.as_str())
                     .to_owned();
-                if status == LifecycleStatus::Inbox.as_str() && !include_inbox {
+                if status == LifecycleStatus::Inbox.as_str() && !options.include_inbox {
                     continue;
                 }
-                if status == LifecycleStatus::Archived.as_str() && !include_archived {
+                if status == LifecycleStatus::Archived.as_str() && !options.include_archived {
+                    continue;
+                }
+                let completed = extract_date(&document.frontmatter, keys::COMPLETED);
+                if completed.is_some() && !options.include_completed {
                     continue;
                 }
 
@@ -843,6 +909,8 @@ impl MemoryService {
                     title: document.frontmatter.title,
                     status,
                     due,
+                    completed,
+                    assignee: extra_text(&document.frontmatter.extra, keys::ASSIGNEE),
                     stale_after: document.frontmatter.stale_after,
                     attribution,
                     sources: document.frontmatter.sources,
@@ -859,7 +927,7 @@ impl MemoryService {
                 .then_with(|| left.space_id.cmp(&right.space_id))
                 .then_with(|| left.path.cmp(&right.path))
         });
-        if let Some(max_items) = limit {
+        if let Some(max_items) = options.limit {
             commitments.truncate(max_items);
         }
 
@@ -867,6 +935,367 @@ impl MemoryService {
             spaces: authorized_spaces,
             commitments,
         })
+    }
+
+    /// Marks a live commitment done on a date (default today, UTC), or
+    /// reopens it. Done commitments drop out of reminders and of default
+    /// commitment lists.
+    pub async fn complete_commitment(
+        &self,
+        raw_token: Option<&str>,
+        raw_space_id: &str,
+        request: CompleteCommitmentRequest,
+    ) -> Result<CompleteCommitmentResponse, ServerError> {
+        let space_id = SpaceId::new(raw_space_id)?;
+        let authenticated = self
+            .authorize(
+                raw_token,
+                &space_id,
+                Operation::UpdateCommitment,
+                &request.path,
+            )
+            .await?;
+        let path = EntryPath::new(&request.path)?;
+        let repository = self.require_space(&space_id)?;
+        let space_lock = self.pipeline.space_lock(&space_id);
+        let _guard = space_lock.lock().await;
+        let mut document = repository.read(&path)?;
+
+        if document.frontmatter.entry_type != EntryKind::Commitment.as_str() {
+            return Err(ServerError::BadRequest(format!(
+                "entry `{path}` is a `{}`, not a commitment",
+                document.frontmatter.entry_type
+            )));
+        }
+        let status = document
+            .frontmatter
+            .status
+            .as_deref()
+            .unwrap_or(LifecycleStatus::Active.as_str());
+        if status == LifecycleStatus::Inbox.as_str() || status == LifecycleStatus::Archived.as_str()
+        {
+            return Err(ServerError::Conflict(format!(
+                "commitment `{path}` has status `{status}`; only live commitments can be completed"
+            )));
+        }
+
+        let actor = authenticated.principal.principal_id;
+        let previous = extract_date(&document.frontmatter, keys::COMPLETED);
+        let (completed, message) = if request.reopen {
+            document.frontmatter.extra.remove(keys::COMPLETED);
+            (None, format!("Reopen commitment `{path}` (by {actor})"))
+        } else {
+            let completed_on = request
+                .completed_on
+                .unwrap_or_else(|| Utc::now().date_naive());
+            set_text(
+                &mut document.frontmatter.extra,
+                keys::COMPLETED,
+                &completed_on.to_string(),
+            );
+            (
+                Some(completed_on),
+                format!("Complete commitment `{path}` on {completed_on} (by {actor})"),
+            )
+        };
+
+        if completed != previous {
+            let reindex = vec![(path.clone(), document.clone())];
+            let embeddings = self.embed_documents(&reindex).await;
+            repository.write(&path, &document, &message)?;
+            self.reindex(&space_id, &reindex, &embeddings).await?;
+        }
+        Ok(CompleteCommitmentResponse {
+            space_id,
+            path: path.to_string(),
+            completed,
+            updated_by: actor,
+        })
+    }
+
+    /// The caller's reminder settings (defaults, switched off, when none are stored).
+    pub async fn notification_preferences(
+        &self,
+        raw_token: Option<&str>,
+    ) -> Result<NotificationPreferenceView, ServerError> {
+        let (runtime, principal_id) = self.authorize_notifications(raw_token, None).await?;
+        self.preference_view(runtime, &principal_id).await
+    }
+
+    /// Applies the given changes to the caller's reminder settings.
+    pub async fn update_notification_preferences(
+        &self,
+        raw_token: Option<&str>,
+        update: NotificationPreferenceUpdate,
+    ) -> Result<NotificationPreferenceView, ServerError> {
+        let (runtime, principal_id) = self
+            .authorize_notifications(raw_token, Some("preferences"))
+            .await?;
+        // A first save starts from enabled defaults: changing anything opts in.
+        let mut preference = match runtime.store.get_preference(&principal_id).await? {
+            Some(stored) => stored.preference,
+            None => NotificationPreference::new(&principal_id),
+        };
+        if let Some(enabled) = update.enabled {
+            preference.enabled = enabled;
+        }
+        if let Some(channels) = update.channels {
+            preference.channels = channels;
+        }
+        if let Some(lead_days) = update.lead_days {
+            preference.lead_days = lead_days;
+        }
+        if let Some(remind_on_due_date) = update.remind_on_due_date {
+            preference.remind_on_due_date = remind_on_due_date;
+        }
+        if let Some(overdue_repeat_days) = update.overdue_repeat_days {
+            preference.overdue_repeat_days = overdue_repeat_days;
+        }
+        if let Some(overdue_horizon_days) = update.overdue_horizon_days {
+            preference.overdue_horizon_days = overdue_horizon_days;
+        }
+        if let Some(deliver_at) = update.deliver_at {
+            preference.deliver_at = deliver_at;
+        }
+        if let Some(timezone) = update.timezone {
+            preference.timezone = timezone;
+        }
+        if let Some(spaces) = update.spaces {
+            preference.spaces = spaces;
+        }
+        let preference = preference.normalize()?;
+        if let Some(unknown) = preference
+            .channels
+            .iter()
+            .find(|name| !runtime.channels.contains_key(name.as_str()))
+        {
+            return Err(ServerError::BadRequest(format!(
+                "unknown channel `{unknown}`; available: {}",
+                runtime
+                    .channels
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        if let Some(unknown) = preference
+            .spaces
+            .iter()
+            .find(|space_id| !self.spaces.contains_key(*space_id))
+        {
+            return Err(ServerError::BadRequest(format!(
+                "space `{unknown}` is not configured"
+            )));
+        }
+        runtime.store.set_preference(&preference).await?;
+        self.preference_view(runtime, &principal_id).await
+    }
+
+    /// The caller's most recent reminders, newest first, limited to spaces
+    /// the token and the caller's current memberships still cover.
+    pub async fn list_reminders(
+        &self,
+        raw_token: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ListRemindersResponse, ServerError> {
+        let authenticated = self
+            .policy
+            .authenticate(raw_token, Operation::ManageNotifications, None, None)
+            .await?;
+        self.policy
+            .authorize_personal(&authenticated, Operation::ManageNotifications, None)
+            .await?;
+        let runtime = self.notify_runtime()?;
+        let principal_id = &authenticated.principal.principal_id;
+        let limit = limit
+            .unwrap_or(DEFAULT_REMINDER_LIMIT)
+            .clamp(1, MAX_REMINDER_LIMIT);
+
+        let mut readable_spaces = BTreeMap::new();
+        let mut reminders = Vec::new();
+        for record in runtime.store.list_reminders(principal_id, limit).await? {
+            let space_id = record.event.space_id.clone();
+            let readable = match readable_spaces.get(&space_id) {
+                Some(readable) => *readable,
+                None => {
+                    let readable = authenticated.allowed_spaces.contains(&space_id)
+                        && self
+                            .member_may_list_commitments(&space_id, principal_id)
+                            .await?;
+                    readable_spaces.insert(space_id, readable);
+                    readable
+                }
+            };
+            if readable {
+                reminders.push(record);
+            }
+        }
+        Ok(ListRemindersResponse { reminders })
+    }
+
+    /// One scheduler pass: plans the reminders every subscribed user is owed
+    /// about open commitments in spaces they can still read, records new
+    /// ones, then delivers everything outstanding.
+    pub async fn run_reminder_tick(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<ReminderTickReport, ServerError> {
+        let runtime = self.notify_runtime()?;
+        let mut open_commitments: BTreeMap<SpaceId, Vec<CommitmentDue>> = BTreeMap::new();
+        let mut new_reminders = 0;
+
+        for stored in runtime.store.list_preferences().await? {
+            let preference = stored.preference;
+            if !preference.enabled {
+                continue;
+            }
+            let Some(principal) = self.policy.get_principal(&preference.principal_id).await? else {
+                continue;
+            };
+            if principal.kind != PrincipalKind::User {
+                continue;
+            }
+            for space_id in &self.configured_space_ids {
+                if !preference.covers_space(space_id)
+                    || !self
+                        .member_may_list_commitments(space_id, &principal.principal_id)
+                        .await?
+                {
+                    continue;
+                }
+                if !open_commitments.contains_key(space_id) {
+                    let commitments = self.open_commitments(space_id)?;
+                    open_commitments.insert(space_id.clone(), commitments);
+                }
+                for commitment in &open_commitments[space_id] {
+                    if !assignee_matches(
+                        commitment.assignee.as_deref(),
+                        &principal.principal_id,
+                        &principal.display_name,
+                    ) {
+                        continue;
+                    }
+                    if let Some(event) = plan_reminder(commitment, &preference, now)
+                        && runtime
+                            .store
+                            .record_event(&event, &preference.channels)
+                            .await?
+                    {
+                        new_reminders += 1;
+                    }
+                }
+            }
+        }
+
+        let delivery = deliver_pending(
+            runtime.store.as_ref(),
+            &runtime.channels,
+            runtime.settings,
+            now,
+        )
+        .await?;
+        Ok(ReminderTickReport {
+            new_reminders,
+            delivery,
+        })
+    }
+
+    fn notify_runtime(&self) -> Result<&NotifyRuntime, ServerError> {
+        self.notify.as_ref().ok_or_else(|| {
+            ServerError::NotConfigured("reminders need `[notify] db_path`".to_owned())
+        })
+    }
+
+    async fn authorize_notifications(
+        &self,
+        raw_token: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<(&NotifyRuntime, String), ServerError> {
+        let authenticated = self
+            .policy
+            .authenticate(raw_token, Operation::ManageNotifications, None, target)
+            .await?;
+        self.policy
+            .authorize_personal(&authenticated, Operation::ManageNotifications, target)
+            .await?;
+        Ok((self.notify_runtime()?, authenticated.principal.principal_id))
+    }
+
+    async fn preference_view(
+        &self,
+        runtime: &NotifyRuntime,
+        principal_id: &str,
+    ) -> Result<NotificationPreferenceView, ServerError> {
+        let available_channels = runtime.channels.keys().cloned().collect();
+        Ok(match runtime.store.get_preference(principal_id).await? {
+            Some(stored) => NotificationPreferenceView {
+                preference: stored.preference,
+                source: match stored.source {
+                    PreferenceSource::Config => PreferenceOrigin::Config,
+                    PreferenceSource::User => PreferenceOrigin::User,
+                },
+                updated_at: Some(stored.updated_at),
+                available_channels,
+            },
+            None => NotificationPreferenceView {
+                preference: NotificationPreference {
+                    enabled: false,
+                    ..NotificationPreference::new(principal_id)
+                },
+                source: PreferenceOrigin::Default,
+                updated_at: None,
+                available_channels,
+            },
+        })
+    }
+
+    async fn member_may_list_commitments(
+        &self,
+        space_id: &SpaceId,
+        principal_id: &str,
+    ) -> Result<bool, ServerError> {
+        Ok(self
+            .policy
+            .get_membership(space_id, principal_id)
+            .await?
+            .is_some_and(|role| role.allows(Operation::ListCommitments)))
+    }
+
+    /// Live, not yet completed commitments with a due date.
+    fn open_commitments(&self, space_id: &SpaceId) -> Result<Vec<CommitmentDue>, ServerError> {
+        let repository = self.require_space(space_id)?;
+        let mut commitments = Vec::new();
+        for (path, document) in repository.read_all_entries()? {
+            let frontmatter = &document.frontmatter;
+            if frontmatter.entry_type != EntryKind::Commitment.as_str() {
+                continue;
+            }
+            let status = frontmatter
+                .status
+                .as_deref()
+                .unwrap_or(LifecycleStatus::Active.as_str());
+            if status == LifecycleStatus::Inbox.as_str()
+                || status == LifecycleStatus::Archived.as_str()
+                || extract_date(frontmatter, keys::COMPLETED).is_some()
+            {
+                continue;
+            }
+            let Some(due) = extract_due_date(frontmatter) else {
+                continue;
+            };
+            commitments.push(CommitmentDue {
+                space_id: space_id.clone(),
+                entry_path: path.to_string(),
+                title: frontmatter
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| path.to_string()),
+                due,
+                assignee: extra_text(&frontmatter.extra, keys::ASSIGNEE),
+            });
+        }
+        Ok(commitments)
     }
 
     /// Authenticates the token and checks one space; both steps are audited.
@@ -1141,10 +1570,13 @@ fn extract_attribution(frontmatter: &Frontmatter) -> Option<ClaimAttribution> {
 }
 
 fn extract_due_date(frontmatter: &Frontmatter) -> Option<NaiveDate> {
+    extract_date(frontmatter, keys::DUE).or_else(|| extract_date(frontmatter, "x-due"))
+}
+
+fn extract_date(frontmatter: &Frontmatter, key: &str) -> Option<NaiveDate> {
     frontmatter
         .extra
-        .get(keys::DUE)
-        .or_else(|| frontmatter.extra.get("x-due"))
+        .get(key)
         .and_then(YamlValue::as_str)
-        .and_then(|raw| NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok())
+        .and_then(|raw| NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok())
 }

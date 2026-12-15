@@ -5,6 +5,7 @@ use memory_core::{LifecycleError, SpaceIdError};
 use memory_index::IndexError;
 use memory_ingest::IngestError;
 use memory_llm::LlmError;
+use memory_notify::NotifyError;
 use memory_okf::OkfError;
 use memory_policy::PolicyError;
 use memory_store::StoreError;
@@ -48,6 +49,9 @@ pub enum ServerError {
 
     #[error("{0}")]
     Llm(LlmError),
+
+    #[error("{0}")]
+    Notify(NotifyError),
 }
 
 impl From<LlmError> for ServerError {
@@ -55,6 +59,16 @@ impl From<LlmError> for ServerError {
         match error {
             LlmError::Unrouted(_) | LlmError::Config(_) => Self::NotConfigured(error.to_string()),
             other => Self::Llm(other),
+        }
+    }
+}
+
+impl From<NotifyError> for ServerError {
+    fn from(error: NotifyError) -> Self {
+        match error {
+            NotifyError::InvalidPreference(reason) => Self::BadRequest(reason),
+            NotifyError::Config(reason) => Self::Config(reason),
+            other => Self::Notify(other),
         }
     }
 }
@@ -92,7 +106,7 @@ impl ServerError {
             | Self::InvalidSpaceId(_)
             | Self::BadRequest(_)
             | Self::Okf(_) => (StatusCode::BAD_REQUEST, "bad_request"),
-            Self::Store(_) | Self::Index(_) | Self::Config(_) => {
+            Self::Store(_) | Self::Index(_) | Self::Config(_) | Self::Notify(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
             }
             Self::NotConfigured(_) => (StatusCode::SERVICE_UNAVAILABLE, "not_configured"),

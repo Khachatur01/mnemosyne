@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use memory_server::{MemoryService, ServerConfig, build_router};
+use memory_server::{MemoryService, ServerConfig, build_router, run_reminder_scheduler};
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
@@ -32,6 +32,10 @@ async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig::load_from_path(&args.config)?;
     let listen_addr = config.listen_addr;
     let service = Arc::new(MemoryService::from_config(&config).await?);
+    if let Some(period) = service.reminder_tick_period() {
+        eprintln!("reminder scheduler: every {} s", period.as_secs());
+        tokio::spawn(run_reminder_scheduler(service.clone()));
+    }
     let router = build_router(service);
 
     let listener = TcpListener::bind(listen_addr).await?;
