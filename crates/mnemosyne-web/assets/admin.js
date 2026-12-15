@@ -318,6 +318,7 @@ function spacesTab(overview) {
         candidates.length ? addMember : null,
         messageArea,
         details("Settings", false, editForm),
+        details("Restructure", false, restructurePanel(overview, space)),
         element(
           "div",
           { class: "actions" },
@@ -360,6 +361,142 @@ function spacesTab(overview) {
     ),
   );
   return parts;
+}
+
+// ---------------------------------------------------------------------------
+// Restructuring a space
+
+const SPACE_ID_PATTERN = "[a-z0-9][a-z0-9_\\-]*";
+
+/** Rename, write links in full, and move entries out: each rewrites the links that lead to what changes, in every space. */
+function restructurePanel(overview, space) {
+  const otherSpaces = overview.settings.spaces.filter((candidate) => candidate.id !== space.id);
+
+  const normalize = actionForm(
+    { class: "stack" },
+    () => (confirm(`Rewrite links in “${space.id}” such as [[people/sam]] to [[${space.id}/people/sam]]? One commit; nothing else changes.`) ? { action: "normalize_links", space_id: space.id } : null),
+    "Write links in full",
+    element("p", { class: "hint" }, `Links that do not name their space, such as [[people/sam]] or [[sam]], become [[${space.id}/people/sam]]: unambiguous, and readable by Obsidian when all spaces are one vault.`),
+  );
+
+  const newId = textInput("", { required: true, pattern: SPACE_ID_PATTERN, maxlength: 64, placeholder: "household", "aria-label": "New id" });
+  newId.addEventListener("input", () => {
+    const taken = overview.settings.spaces.some((candidate) => candidate.id === newId.value.trim());
+    newId.setCustomValidity(taken ? "A space with this id exists" : "");
+  });
+  const rename = actionForm(
+    { class: "stack" },
+    () => {
+      const target = newId.value.trim();
+      return confirm(
+        `Rename “${space.id}” to “${target}”? Links to it in every space, its folder, members, tokens, reminders and settings follow. Bookmarks, chat links, scripts and agent prompts that name “${space.id}” do not.`,
+      )
+        ? { action: "rename_space", space_id: space.id, new_id: target }
+        : null;
+    },
+    "Rename space",
+    labelled("New id", newId, "Lowercase letters, digits, “-” or “_”."),
+  );
+
+  const parts = [element("h4", null, "Links"), normalize, element("h4", null, "Rename"), rename, element("h4", null, "Move entries to another space")];
+  if (!otherSpaces.length) {
+    parts.push(element("p", { class: "hint" }, "Add another space to move entries into."));
+  } else if (!mayInSpace(space.id, "read")) {
+    parts.push(element("p", { class: "hint" }, "To choose entries, make yourself a member who may read this space."));
+  } else {
+    parts.push(moveEntriesForm(space, otherSpaces));
+  }
+  return element("div", { class: "stack" }, ...parts);
+}
+
+/** Pick entries (filter by folder or title) and the space they move to. */
+function moveEntriesForm(space, otherSpaces) {
+  const target = select(otherSpaces.map((candidate) => [candidate.id, candidate.id]), otherSpaces[0].id, { "aria-label": "Move to" });
+  const filter = element("input", { type: "search", placeholder: "Filter by folder or title, such as people/", "aria-label": "Filter entries" });
+  const listArea = element("div");
+  const chosen = new Set();
+  const count = element("span", { class: "hint" }, "No entries chosen.");
+  let entries = [];
+  const showCount = () => {
+    count.textContent = chosen.size ? `${chosen.size} entr${chosen.size === 1 ? "y" : "ies"} chosen.` : "No entries chosen.";
+  };
+  const showList = () => {
+    const needle = filter.value.trim().toLowerCase();
+    const shown = entries.filter((entry) => !needle || `${entry.path} ${entry.title || ""}`.toLowerCase().includes(needle));
+    const selectShown = element("button", {
+      type: "button",
+      class: "small",
+      onclick: () => {
+        for (const entry of shown) {
+          chosen.add(entry.path);
+        }
+        showCount();
+        showList();
+      },
+    }, `Choose all ${shown.length} shown`);
+    const clear = element("button", {
+      type: "button",
+      class: "small",
+      onclick: () => {
+        chosen.clear();
+        showCount();
+        showList();
+      },
+    }, "Clear");
+    listArea.replaceChildren(
+      element("div", { class: "actions" }, selectShown, clear),
+      pagedList(
+        shown,
+        (entry) => {
+          const box = checkbox("", chosen.has(entry.path));
+          box.input.addEventListener("change", () => {
+            if (box.input.checked) {
+              chosen.add(entry.path);
+            } else {
+              chosen.delete(entry.path);
+            }
+            showCount();
+          });
+          box.label.append(element("span", { class: "path" }, entry.path), entry.title ? ` — ${entry.title}` : "");
+          return element("li", null, box.label);
+        },
+        { tag: "ul", attributes: { class: "plain" }, size: 15 },
+      ),
+    );
+  };
+  filter.addEventListener("input", showList);
+  // The entry list loads when asked for, not for every space card at once.
+  const load = element("button", {
+    type: "button",
+    class: "small",
+    onclick: () => {
+      listArea.replaceChildren(element("p", { class: "hint" }, "Loading entries…"));
+      api("GET", `/v1/graph?spaces=${encodeURIComponent(space.id)}&include_inbox=true&include_archived=true`)
+        .then((graph) => {
+          entries = graph.nodes.filter((node) => !node.missing && node.path !== "index.md");
+          showList();
+        })
+        .catch((error) => listArea.replaceChildren(errorNotice(error)));
+    },
+  }, "Choose entries…");
+  listArea.append(load);
+
+  return actionForm(
+    { class: "stack" },
+    () => {
+      if (!chosen.size) {
+        throw new Error("Choose at least one entry.");
+      }
+      return confirm(`Move ${chosen.size} entr${chosen.size === 1 ? "y" : "ies"} from “${space.id}” to “${target.value}”? Links to them in every space are rewritten, and their reminders follow.`)
+        ? { action: "move_entries", from: space.id, to: target.value, paths: [...chosen] }
+        : null;
+    },
+    "Move entries",
+    labelled("Move to", target, "Entries keep their paths; the target must not have them already."),
+    filter,
+    listArea,
+    count,
+  );
 }
 
 // ---------------------------------------------------------------------------

@@ -11,4 +11,4 @@ mod links;
 
 pub use document::{Document, Frontmatter};
 pub use error::OkfError;
-pub use links::extract_links;
+pub use links::{extract_links, rewrite_links};

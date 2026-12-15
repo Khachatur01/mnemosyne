@@ -9,8 +9,8 @@ mod turso_backend;
 
 pub use error::IndexError;
 pub use model::{
-    BoxFuture, GraphEntry, GraphLink, IndexStorage, LinkNeighborhood, SearchHit, SearchQuery,
-    SpaceGraph, SpaceWatermark, TextEmbedder,
+    BoxFuture, GraphEntry, GraphLink, IncomingLink, IndexStorage, LinkNeighborhood, SearchHit,
+    SearchQuery, SpaceGraph, SpaceWatermark, TextEmbedder,
 };
 pub use ranking::ScoreBreakdown;
 pub use tokenizer::{normalize_link_target, tokenize};

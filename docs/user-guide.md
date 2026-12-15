@@ -44,7 +44,7 @@ reviewed_by: alice
 Decided on 2026-11-30 to go skiing. Ask [[people/sam]] about the cabin.
 ```
 
-Every entry has a **type** from the list the admin keeps. A new server starts with `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept` and `sensitive`; the admin may change or remove any of them and add others (see [Entry types](#entry-types)). A type with **due dates** makes its entries commitments: they can have a due date and an assignee, be completed, and get reminders. The type chooses the folder an entry goes to (`commitments/`, `decisions/`, `people/`, …). `[[wikilinks]]` link entries to each other.
+Every entry has a **type** from the list the admin keeps. A new server starts with `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept` and `sensitive`; the admin may change or remove any of them and add others (see [Entry types](#entry-types)). A type with **due dates** makes its entries commitments: they can have a due date and an assignee, be completed, and get reminders. The type chooses the folder an entry goes to (`commitments/`, `decisions/`, `people/`, …). `[[wikilinks]]` link entries to each other. Write them in full, space first: `[[home/people/sam]]`, `[[family/people/sam]]`. A link whose first part is not a space (`[[people/sam]]`, or a bare name like `[[sam]]`) means the linking entry's own space; **Write links in full** rewrites such links (see [Restructuring later](#restructuring-later)). A link into a space shows only to people who may read that space; to everyone else it is plain text, and it never appears in their link lists, backlinks or graph.
 
 **Review first.** Nothing becomes trusted knowledge on its own. New entries, whether typed by you, proposed by an AI agent or extracted from an imported chat, land in the space's **inbox**. A person with the right role then accepts, edits, merges or rejects them.
 
@@ -432,7 +432,7 @@ A space is three things at once: an **access boundary** (memberships and tokens 
 
 - **Split by audience.** Make a space for each group of people who should see the same things: `private` for you alone, `family` for the household, one per team or client whose members differ. If the same people would read both, it is one space.
 - **Split by sensitivity.** Health, money, legal papers or anything you would not send to a hosted model go in a space marked sensitive (such as `vault`), routed to a local model.
-- **Do not split by topic.** Topics belong to entry types, folders, titles and `[[wikilinks]]`. Search already spans all your spaces, while links and the graph work only inside a space. A `travel` space and a `cooking` space with the same readers just cut the links between them.
+- **Do not split by topic.** Topics belong to entry types, folders, titles and `[[wikilinks]]`. Search already spans all your spaces, and links can cross spaces (`[[family/people/sam]]`), but only readers of both sides see such a link, so a split by topic hides connections from people who read only one side.
 - **Start with few spaces.** `private` plus one per real sharing need is enough for most people. Splitting later is easier than merging, because a split can follow a folder or type boundary.
 - **Choose ids that last.** Ids appear in tokens, links in chats, reminders and backups. Prefer `family` over `smiths-2026`, and `acme` over `project-phoenix` if the project name may change.
 - **Give each space its owner names** (Spaces → Settings), so extraction can tell the owner's statements from other people's in that circle.
@@ -440,27 +440,27 @@ A space is three things at once: an **access boundary** (memberships and tokens 
 
 ### Restructuring later
 
-Needs change: a family grows, a project ends, a shared space should become two. What you can do now:
+Needs change: a family grows, a project ends, a shared space should become two. Each change below keeps links working: the server rewrites every link that leads to what changed, in every space, with one commit per space.
 
-| Change | How | Cost |
-|---|---|---|
-| Change who sees a space | Memberships and roles (Spaces → Members) | None; takes effect at once |
-| Retire a space | Remove it (memberships end; the repository stays), or keep it with readers only | None; adding it again later brings it back |
-| Rename a type's folder | Change the type (Admin → Entry types) | New entries go to the new folder; old entries stay where they are |
-| Move a space's repository | Move the folder, then `put_space` with the new `path` (or just restart, if it is under `spaces/<id>`) | None; history and members are kept |
-| Move, split or merge entries between spaces | By hand with git, below | Manual; links across the cut break |
+| Change | How |
+|---|---|
+| Change who sees a space | Memberships and roles (Spaces → Members); takes effect at once |
+| Write a space's links in full | Spaces → *space* → Restructure → **Write links in full** (`normalize_links`). `[[people/sam]]` and `[[sam]]` become `[[home/people/sam]]` |
+| Move entries to another space (split, or merge two spaces) | Restructure → **Move entries**: choose entries (filter by folder or title, choose all shown) and the target space (`move_entries`). They keep their paths; links to them follow; links inside them that meant their old space now name it; their recorded reminders follow, so nothing is sent twice |
+| Rename a space | Restructure → **Rename space** (`rename_space`). Links in every space, the folder (when it is the default `spaces/<id>`), memberships, tokens limited to the space, reminder settings and recorded reminders all take the new name |
+| Retire a space | Remove it (memberships end; the repository stays), or keep it with readers only |
+| Rename a type's folder | Change the type (Admin → Entry types); new entries go to the new folder, old ones stay |
+| Point a space at a moved repository | `put_space` with the new `path` (or just restart, if it is under `spaces/<id>`) |
 
-**Moving entries by hand.** The server is the only writer while it runs, but it re-indexes any space whose git history changed while it was stopped.
+To merge `work` into `office`: move all of `work`'s entries (filter nothing, **Choose all shown**, page by page if there are many), then remove `work`. To split a folder out: filter by the folder, choose all shown, move.
 
-1. Stop the service and back up the whole state directory (see [Backups](#backups)).
-2. For a new space, add it first (start, `put_space`, stop) so its repository exists.
-3. Copy the entry files to the same paths in the target repository and commit there; remove them in the source repository and commit there, saying where they went. To keep each file's history, use `git subtree split` or `git filter-repo` on the folder instead of copying.
-4. Fix links: a `[[path]]` that pointed into the other space now points at nothing. The graph shows such links as dashed "missing" nodes, which makes them easy to find.
-5. Start the service; both spaces are re-indexed. Then adjust memberships so the right people can read the new place.
-
-Know what moves with an entry and what does not. Its text, front matter and (with subtree or filter-repo) history move. Search results and the graph follow at once. A commitment that moves is a new entry to the reminder log, so a reminder already sent for its due date may be sent once more. The audit log keeps its old `space:path` targets, as history should.
+What does not follow: anything outside the server. Browser bookmarks, links in chat messages, scripts, agent prompts and MCP settings that name the old space or path; the Telegram bot's default space for a chat (choose it again with `/space`); old git commits, which keep the old links as history; and the audit log, which records what happened under the names of the time. Moved entries start a new history in the target repository; their earlier history stays in the source one, whose commit says where they went.
 
 **Signs a space should split:** you keep wishing to share part of it with someone, or an agent needs only one corner of it. **Signs two should merge:** the same people read both, and you keep wanting to link across them.
+
+### Obsidian
+
+Entries are plain Markdown with front matter, so Obsidian can open them. Open the folder that holds all space repositories (`/var/lib/mnemosyne/spaces/`, readable by the `mnemosyne` group) as one vault: full links such as `[[family/people/sam]]` then resolve in Obsidian too. Read only: the server is the only writer, and edits made beside it would conflict with its commits.
 
 ### People
 
@@ -787,6 +787,9 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 | `remove_entry_type` | `name` (not the last type) |
 | `put_role` | `name`, `description`, `operations` (space operations, at least one; not `owner`) |
 | `remove_role` | `name` (when nobody holds it) |
+| `normalize_links` | `space_id`: rewrite links that do not name their space to `[[space/path]]` |
+| `move_entries` | `from`, `to`, `paths` (one or more entry paths): move entries, rewriting every link to them; reminders follow |
+| `rename_space` | `space_id`, `new_id`: rename a space everywhere (links in all spaces, default folder, memberships, token scopes, reminders, settings) |
 
 Every field is checked when the request is read: names must be lowercase identifiers, URLs absolute `http(s)://`, emails real addresses, numbers in range, and combinations that cannot work (an option the chosen kind does not take, both `spaces` and `all_spaces`, a webhook without a URL) are refused with a 400 that names the field. Nothing is stored.
 

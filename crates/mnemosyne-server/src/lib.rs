@@ -12,6 +12,7 @@ pub mod paging;
 #[cfg(test)]
 mod parity;
 pub mod rest;
+mod restructure;
 pub mod scheduler;
 pub mod service;
 pub mod settings;

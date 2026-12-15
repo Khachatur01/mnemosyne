@@ -74,8 +74,16 @@ pub struct EntryView {
     pub sources: Vec<String>,
     pub extra: BTreeMap<String, Value>,
     pub body: String,
+    /// Entries this one links to, as `space/path`; links into spaces the
+    /// reader cannot read are left out.
     pub outgoing_links: Vec<String>,
+    /// Entries linking here, as `space/path.md`, from spaces the reader can read.
     pub backlinks: Vec<String>,
+    /// Each link target as written in `body`, with where it leads
+    /// (`space/path.md`), or `null` when it leads into a space the reader
+    /// cannot read: then it shows as text, not as a link.
+    #[serde(default)]
+    pub links: BTreeMap<String, Option<String>>,
 }
 
 /// Frontmatter keys the service sets itself; `extra` may not touch them.

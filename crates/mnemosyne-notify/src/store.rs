@@ -11,6 +11,7 @@ use crate::model::{
     PendingDelivery, PreferenceSource, RedeemedLinkCode, ReminderEvent, ReminderRecord,
     StoredPreference,
 };
+use crate::planner::reminder_event_id_for;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("../../../migrations/0003_reminders.sql")),
@@ -37,6 +38,18 @@ pub trait NotifyStorage: Send + Sync {
     ) -> NotifyFuture<'a, Option<StoredPreference>>;
 
     fn list_preferences(&self) -> NotifyFuture<'_, Vec<StoredPreference>>;
+
+    /// Moves the reminders recorded for an entry to its new place, so the
+    /// planner knows what was already sent there. Returns how many moved.
+    fn move_reminders<'a>(
+        &'a self,
+        from: (&'a SpaceId, &'a str),
+        to: (&'a SpaceId, &'a str),
+    ) -> NotifyFuture<'a, usize>;
+
+    /// Renames a space in recorded reminders and in reminder settings that
+    /// name it. Returns how many reminders moved.
+    fn rename_space<'a>(&'a self, old: &'a SpaceId, new: &'a SpaceId) -> NotifyFuture<'a, usize>;
 
     /// Records an event with a pending delivery per channel. Returns `false`
     /// (and changes nothing) when an event with this id already exists.
@@ -91,6 +104,91 @@ pub struct TursoNotifyStore {
 }
 
 impl TursoNotifyStore {
+    /// Gives recorded events of a space (or one entry of it) their new space
+    /// and path, under the ids the planner computes for the new place.
+    async fn rekey_events(
+        &self,
+        space: &SpaceId,
+        path: Option<&str>,
+        new_space: &SpaceId,
+        new_path: Option<&str>,
+    ) -> Result<usize, NotifyError> {
+        let connection = self.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT event_id, event_json FROM reminder_events
+                 WHERE space_id = ?1 AND (?2 IS NULL OR entry_path = ?2)",
+                [
+                    Value::Text(space.as_str().to_owned()),
+                    path.map_or(Value::Null, |path| Value::Text(path.to_owned())),
+                ],
+            )
+            .await?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let old_id: String = row.get(0)?;
+            let event: ReminderEvent = serde_json::from_str(&row.get::<String>(1)?)?;
+            events.push((old_id, event));
+        }
+        drop(rows);
+        let mut moved = 0;
+        for (old_id, mut event) in events {
+            event.space_id = new_space.clone();
+            if let Some(new_path) = new_path {
+                event.entry_path = new_path.to_owned();
+            }
+            event.event_id = reminder_event_id_for(
+                &event.principal_id,
+                &event.space_id,
+                &event.entry_path,
+                event.due,
+                &event.slot,
+            );
+            let mut existing = connection
+                .query(
+                    "SELECT 1 FROM reminder_events WHERE event_id = ?1",
+                    [Value::Text(event.event_id.clone())],
+                )
+                .await?;
+            let already_there = existing.next().await?.is_some();
+            drop(existing);
+            if already_there {
+                // The new place already has this reminder: the old record goes.
+                for statement in [
+                    "DELETE FROM reminder_deliveries WHERE event_id = ?1",
+                    "DELETE FROM reminder_events WHERE event_id = ?1",
+                ] {
+                    connection
+                        .execute(statement, [Value::Text(old_id.clone())])
+                        .await?;
+                }
+                continue;
+            }
+            connection
+                .execute(
+                    "UPDATE reminder_events
+                     SET event_id = ?2, space_id = ?3, entry_path = ?4, event_json = ?5
+                     WHERE event_id = ?1",
+                    [
+                        Value::Text(old_id.clone()),
+                        Value::Text(event.event_id.clone()),
+                        Value::Text(event.space_id.as_str().to_owned()),
+                        Value::Text(event.entry_path.clone()),
+                        Value::Text(serde_json::to_string(&event)?),
+                    ],
+                )
+                .await?;
+            connection
+                .execute(
+                    "UPDATE reminder_deliveries SET event_id = ?2 WHERE event_id = ?1",
+                    [Value::Text(old_id), Value::Text(event.event_id.clone())],
+                )
+                .await?;
+            moved += 1;
+        }
+        Ok(moved)
+    }
+
     pub async fn open(path: &Path) -> Result<Self, NotifyError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -444,6 +542,38 @@ impl NotifyStorage for TursoNotifyStore {
         channels: &'a [String],
     ) -> NotifyFuture<'a, bool> {
         Box::pin(self.record_event_inner(event, channels))
+    }
+
+    fn move_reminders<'a>(
+        &'a self,
+        from: (&'a SpaceId, &'a str),
+        to: (&'a SpaceId, &'a str),
+    ) -> NotifyFuture<'a, usize> {
+        Box::pin(self.rekey_events(from.0, Some(from.1), to.0, Some(to.1)))
+    }
+
+    fn rename_space<'a>(&'a self, old: &'a SpaceId, new: &'a SpaceId) -> NotifyFuture<'a, usize> {
+        Box::pin(async move {
+            let moved = self.rekey_events(old, None, new, None).await?;
+            for stored in self.query_preferences(None).await? {
+                let mut preference = stored.preference;
+                if preference.spaces.remove(old) {
+                    preference.spaces.insert(new.clone());
+                    let connection = self.connection.lock().await;
+                    connection
+                        .execute(
+                            "UPDATE notification_preferences SET preference_json = ?2
+                             WHERE principal_id = ?1",
+                            [
+                                Value::Text(preference.principal_id.clone()),
+                                Value::Text(serde_json::to_string(&preference)?),
+                            ],
+                        )
+                        .await?;
+                }
+            }
+            Ok(moved)
+        })
     }
 
     fn pending_deliveries(&self, max_attempts: u32) -> NotifyFuture<'_, Vec<PendingDelivery>> {

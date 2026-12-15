@@ -3,6 +3,7 @@
 //! channels) is configured through the admin API, takes effect at once, and
 //! survives a restart.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -1075,4 +1076,255 @@ async fn a_task_falls_back_to_the_next_model_in_its_list() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn links_cross_spaces_only_for_readers_of_both() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    for space in ["home", "work"] {
+        server
+            .act_ok(&admin, json!({ "action": "put_space", "space_id": space }))
+            .await;
+    }
+    for (space, title, body) in [
+        ("work", "Use Turso", "Embedded and small."),
+        (
+            "home",
+            "Weekend plan",
+            "Read about [[work/decisions/use-turso]] at home.",
+        ),
+    ] {
+        let (_, proposal) = server
+            .post(
+                &admin,
+                &format!("/v1/spaces/{space}/inbox"),
+                json!({ "entry_type": "decision", "title": title, "body": body }),
+            )
+            .await;
+        let (status, review) = server
+            .post(
+                &admin,
+                &format!("/v1/spaces/{space}/inbox/review"),
+                json!({ "inbox_path": proposal["inbox_path"], "decision": "accept" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{review}");
+    }
+
+    let (_, plan) = server
+        .get(&admin, "/v1/spaces/home/entries/decisions/weekend-plan.md")
+        .await;
+    assert_eq!(plan["outgoing_links"], json!(["work/decisions/use-turso"]));
+    assert_eq!(
+        plan["links"],
+        json!({ "work/decisions/use-turso": "work/decisions/use-turso.md" })
+    );
+    let (_, turso) = server
+        .get(&admin, "/v1/spaces/work/entries/decisions/use-turso.md")
+        .await;
+    assert_eq!(
+        turso["backlinks"],
+        json!(["home/decisions/weekend-plan.md"])
+    );
+    let (_, graph) = server.get(&admin, "/v1/graph").await;
+    assert_eq!(
+        graph["edges"],
+        json!([{ "source": "home:decisions/weekend-plan.md", "target": "work:decisions/use-turso.md" }])
+    );
+
+    // Readers of one space see no links into or out of the other.
+    let mut tokens = BTreeMap::new();
+    for (person, space) in [("anna", "home"), ("ben", "work")] {
+        server
+            .act_ok(&admin, json!({ "action": "put_principal", "principal_id": person, "display_name": person, "kind": "user" }))
+            .await;
+        server
+            .act_ok(&admin, json!({ "action": "set_membership", "space_id": space, "principal_id": person, "role": "reader" }))
+            .await;
+        let issued = server
+            .act_ok(&admin, json!({ "action": "issue_token", "principal_id": person, "all_spaces": true, "operations": ["read"] }))
+            .await;
+        tokens.insert(
+            person,
+            issued["issued_token"]["secret"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let (_, plan) = server
+        .get(
+            &tokens["anna"],
+            "/v1/spaces/home/entries/decisions/weekend-plan.md",
+        )
+        .await;
+    assert_eq!(plan["outgoing_links"], json!([]));
+    let (_, turso) = server
+        .get(
+            &tokens["ben"],
+            "/v1/spaces/work/entries/decisions/use-turso.md",
+        )
+        .await;
+    assert_eq!(turso["backlinks"], json!([]));
+    let (_, graph) = server.get(&tokens["anna"], "/v1/graph").await;
+    assert_eq!(graph["edges"], json!([]));
+}
+
+#[tokio::test]
+async fn restructuring_keeps_every_link_working() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    for space in ["home", "work"] {
+        server
+            .act_ok(&admin, json!({ "action": "put_space", "space_id": space }))
+            .await;
+    }
+    for (space, entry_type, title, body) in [
+        ("home", "person", "Sam", "A friend."),
+        (
+            "home",
+            "decision",
+            "Weekend plan",
+            "Ask [[people/sam]] and [[sam|Sam]] about [[work/decisions/use-turso]]. `[[people/sam]]` stays code.",
+        ),
+        (
+            "work",
+            "decision",
+            "Use Turso",
+            "Planned in [[home/decisions/weekend-plan]].",
+        ),
+    ] {
+        let (_, proposal) = server
+            .post(
+                &admin,
+                &format!("/v1/spaces/{space}/inbox"),
+                json!({ "entry_type": entry_type, "title": title, "body": body }),
+            )
+            .await;
+        let (status, review) = server
+            .post(
+                &admin,
+                &format!("/v1/spaces/{space}/inbox/review"),
+                json!({ "inbox_path": proposal["inbox_path"], "decision": "accept" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{review}");
+    }
+    let body = |space: &'static str, path: &'static str| {
+        let server = &server;
+        let admin = admin.clone();
+        async move {
+            let (status, entry) = server
+                .get(&admin, &format!("/v1/spaces/{space}/entries/{path}"))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{space}/{path}: {entry}");
+            entry["body"].as_str().unwrap().trim().to_owned()
+        }
+    };
+
+    // 1. Links written without their space get it.
+    let outcome = server
+        .act_ok(
+            &admin,
+            json!({ "action": "normalize_links", "space_id": "home" }),
+        )
+        .await;
+    assert!(
+        outcome["summary"]
+            .as_str()
+            .unwrap()
+            .contains("1 entry changed"),
+        "{outcome}"
+    );
+    assert_eq!(
+        body("home", "decisions/weekend-plan.md").await,
+        "Ask [[home/people/sam]] and [[home/people/sam|Sam]] about [[work/decisions/use-turso]]. `[[people/sam]]` stays code."
+    );
+
+    // 2. Sam moves to work; links to Sam follow.
+    let (status, refused) = server
+        .act(&admin, json!({ "action": "move_entries", "from": "home", "to": "home", "paths": ["people/sam.md"] }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    server
+        .act_ok(&admin, json!({ "action": "move_entries", "from": "home", "to": "work", "paths": ["people/sam.md"] }))
+        .await;
+    assert_eq!(body("work", "people/sam.md").await, "A friend.");
+    assert_eq!(
+        server
+            .get(&admin, "/v1/spaces/home/entries/people/sam.md")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        body("home", "decisions/weekend-plan.md")
+            .await
+            .starts_with("Ask [[work/people/sam]] and [[work/people/sam|Sam]]")
+    );
+
+    // 3. work becomes office: links, folder, memberships and token scopes follow.
+    server
+        .act_ok(&admin, json!({ "action": "put_principal", "principal_id": "anna", "display_name": "Anna", "kind": "user" }))
+        .await;
+    server
+        .act_ok(&admin, json!({ "action": "set_membership", "space_id": "work", "principal_id": "anna", "role": "reader" }))
+        .await;
+    let issued = server
+        .act_ok(&admin, json!({ "action": "issue_token", "principal_id": "anna", "spaces": ["work"], "operations": ["read"] }))
+        .await;
+    let anna = issued["issued_token"]["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _) = server
+        .act(
+            &admin,
+            json!({ "action": "rename_space", "space_id": "work", "new_id": "home" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    server
+        .act_ok(
+            &admin,
+            json!({ "action": "rename_space", "space_id": "work", "new_id": "office" }),
+        )
+        .await;
+    assert_eq!(
+        body("home", "decisions/weekend-plan.md").await,
+        "Ask [[office/people/sam]] and [[office/people/sam|Sam]] about [[office/decisions/use-turso]]. `[[people/sam]]` stays code."
+    );
+    assert!(directory.path().join("spaces/office/.git").is_dir());
+    assert!(!directory.path().join("spaces/work").exists());
+    let (status, entry) = server
+        .get(&anna, "/v1/spaces/office/entries/decisions/use-turso.md")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{entry}");
+    assert_eq!(
+        server
+            .get(&admin, "/v1/spaces/work/entries/decisions/use-turso.md")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, turso) = server
+        .get(&admin, "/v1/spaces/office/entries/decisions/use-turso.md")
+        .await;
+    assert_eq!(
+        turso["backlinks"],
+        json!(["home/decisions/weekend-plan.md"])
+    );
+    let (_, graph) = server.get(&admin, "/v1/graph").await;
+    assert_eq!(graph["spaces"], json!(["home", "office"]));
+    assert!(
+        graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| node["missing"] == false),
+        "{graph}"
+    );
 }

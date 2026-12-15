@@ -78,11 +78,24 @@ pub struct SearchHit {
     pub breakdown: ScoreBreakdown,
 }
 
+/// One link as stored: from an entry of `space_id`, with its target as written
+/// (normalized, without `.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingLink {
+    pub space_id: SpaceId,
+    pub source: EntryPath,
+    pub target: String,
+}
+
 /// Immediate outgoing links and incoming backlinks around one entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkNeighborhood {
     pub outgoing_targets: Vec<String>,
     pub backlink_sources: Vec<EntryPath>,
+    /// Links from any space whose target text could name this entry
+    /// (`path` or `space/path`); callers decide which really do, and show
+    /// only those from spaces the reader may read.
+    pub incoming: Vec<IncomingLink>,
 }
 
 /// One indexed entry, as a knowledge graph shows it.
@@ -153,6 +166,13 @@ pub trait IndexStorage: Send + Sync {
         space_id: &'a SpaceId,
         path: &'a EntryPath,
     ) -> BoxFuture<'a, LinkNeighborhood>;
+
+    /// Links from any space whose target text could name `path` in `space_id`.
+    fn links_to<'a>(
+        &'a self,
+        space_id: &'a SpaceId,
+        path: &'a EntryPath,
+    ) -> BoxFuture<'a, Vec<IncomingLink>>;
 
     /// All entries of a space and the links they write, for graph views.
     fn graph<'a>(&'a self, space_id: &'a SpaceId) -> BoxFuture<'a, SpaceGraph>;

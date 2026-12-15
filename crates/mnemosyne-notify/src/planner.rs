@@ -1,4 +1,5 @@
 use chrono::{DateTime, Days, NaiveDate, Utc};
+use mnemosyne_core::SpaceId;
 use sha2::{Digest, Sha256};
 
 use crate::model::{CommitmentDue, NotificationPreference, ReminderEvent, ReminderKind};
@@ -100,12 +101,30 @@ fn overdue_slot(
 }
 
 fn reminder_event_id(commitment: &CommitmentDue, principal_id: &str, slot: &str) -> String {
+    reminder_event_id_for(
+        principal_id,
+        &commitment.space_id,
+        commitment.entry_path.as_str(),
+        commitment.due,
+        slot,
+    )
+}
+
+/// The id of the reminder for one recipient, entry, due date and slot. An
+/// entry that moves keeps its reminders by having them re-keyed with this.
+pub fn reminder_event_id_for(
+    principal_id: &str,
+    space_id: &SpaceId,
+    entry_path: &str,
+    due: NaiveDate,
+    slot: &str,
+) -> String {
     let mut hasher = Sha256::new();
     for part in [
         principal_id,
-        commitment.space_id.as_str(),
-        commitment.entry_path.as_str(),
-        &commitment.due.to_string(),
+        space_id.as_str(),
+        entry_path,
+        &due.to_string(),
         slot,
     ] {
         hasher.update(part.as_bytes());

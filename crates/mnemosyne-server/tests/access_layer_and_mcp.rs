@@ -664,7 +664,7 @@ async fn rest_inbox_review_promotion_disposable_index_and_audit_log_end_to_end()
     assert!(
         sam_entry
             .backlinks
-            .contains(&"commitments/m2-benchmark.md".to_owned())
+            .contains(&"space-a/commitments/m2-benchmark.md".to_owned())
     );
 
     let commitments = owner_client
@@ -967,7 +967,7 @@ async fn mcp_over_http_exposes_all_tools_and_enforces_cross_space_isolation() {
     .await;
     assert_eq!(
         read_reply["result"]["structuredContent"]["outgoing_links"],
-        json!(["people/sam"])
+        json!(["space-a/people/sam"])
     );
 
     // 2e. `list_commitments`

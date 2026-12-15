@@ -10,8 +10,8 @@ use turso::{Builder, Connection, Database, Value};
 
 use crate::error::IndexError;
 use crate::model::{
-    BoxFuture, GraphEntry, GraphLink, IndexStorage, LinkNeighborhood, SearchHit, SearchQuery,
-    SpaceGraph, SpaceWatermark, TextEmbedder,
+    BoxFuture, GraphEntry, GraphLink, IncomingLink, IndexStorage, LinkNeighborhood, SearchHit,
+    SearchQuery, SpaceGraph, SpaceWatermark, TextEmbedder,
 };
 use crate::ranking::{
     bm25_term_score, combine_hybrid_score, cosine_similarity, decode_vector_le, encode_vector_le,
@@ -725,10 +725,47 @@ impl IndexStorage for TursoIndex {
         Box::pin(async move {
             let outgoing_targets = self.outgoing_links(space_id, path).await?;
             let backlink_sources = self.backlinks(space_id, path.as_str()).await?;
+            let incoming = self.links_to(space_id, path).await?;
             Ok(LinkNeighborhood {
                 outgoing_targets,
                 backlink_sources,
+                incoming,
             })
+        })
+    }
+
+    fn links_to<'a>(
+        &'a self,
+        space_id: &'a SpaceId,
+        path: &'a EntryPath,
+    ) -> BoxFuture<'a, Vec<IncomingLink>> {
+        Box::pin(async move {
+            let relative = normalize_link_target(path.as_str());
+            let full = format!("{space_id}/{relative}");
+            let connection = self.connection.lock().await;
+            let mut rows = connection
+                .query(
+                    "SELECT DISTINCT space_id, source_path, normalized_target
+                     FROM entry_links
+                     WHERE (space_id = ?1 AND normalized_target IN (?2, ?3))
+                        OR (space_id != ?1 AND normalized_target = ?3)
+                     ORDER BY space_id, source_path",
+                    [
+                        Value::Text(space_id.as_str().to_owned()),
+                        Value::Text(relative),
+                        Value::Text(full),
+                    ],
+                )
+                .await?;
+            let mut links = Vec::new();
+            while let Some(row) = rows.next().await? {
+                links.push(IncomingLink {
+                    space_id: SpaceId::new(&row.get::<String>(0)?)?,
+                    source: EntryPath::new(&row.get::<String>(1)?)?,
+                    target: row.get(2)?,
+                });
+            }
+            Ok(links)
         })
     }
 

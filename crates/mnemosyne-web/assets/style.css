@@ -887,3 +887,9 @@ input:invalid:not(:placeholder-shown) {
   color: var(--text-muted);
   margin-bottom: 0.25rem;
 }
+
+/* A link into a space the reader cannot open. */
+.link-closed {
+  border-bottom: 1px dotted var(--text-muted);
+  cursor: help;
+}

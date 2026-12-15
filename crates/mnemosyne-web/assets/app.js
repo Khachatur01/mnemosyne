@@ -289,6 +289,30 @@ function linkTargetPath(target) {
   return trimmed.endsWith(".md") ? trimmed : `${trimmed}.md`;
 }
 
+/** Where a link written in an entry of `spaceId` leads: `{space, path}`, or
+ *  `null` when it leads into a space the reader cannot read. The full form is
+ *  `[[space/path]]`; a first segment that is not a readable space means the
+ *  entry's own space. `links`, when the server sent it with the entry, decides. */
+function linkDestination(spaceId, target, links) {
+  const written = target.trim();
+  if (links && Object.prototype.hasOwnProperty.call(links, written)) {
+    const leadsTo = links[written];
+    return leadsTo ? splitFullPath(leadsTo) : null;
+  }
+  const trimmed = written.replace(/^\.\//, "").replace(/^\/+/, "");
+  const slash = trimmed.indexOf("/");
+  if (slash > 0 && mayInSpace(trimmed.slice(0, slash), "read")) {
+    return { space: trimmed.slice(0, slash), path: linkTargetPath(trimmed.slice(slash + 1)) };
+  }
+  return { space: spaceId, path: linkTargetPath(trimmed) };
+}
+
+/** Splits a full `space/path` as the server returns it. */
+function splitFullPath(full) {
+  const slash = full.indexOf("/");
+  return { space: full.slice(0, slash), path: linkTargetPath(full.slice(slash + 1)) };
+}
+
 // ---------------------------------------------------------------------------
 // API
 
@@ -453,7 +477,7 @@ function browserTimeZone() {
 const INLINE_PATTERN =
   /(`[^`\n]+`)|(\[\[[^\]\n]+\]\])|(\*\*[^*\n]+\*\*)|(\*[^*\s][^*\n]*\*)|(_[^_\s][^_\n]*_)|(\[[^\]\n]+\]\([^)\s]+\))/g;
 
-function renderInline(text, spaceId) {
+function renderInline(text, spaceId, links) {
   const nodes = [];
   let position = 0;
   for (const match of text.matchAll(INLINE_PATTERN)) {
@@ -467,15 +491,20 @@ function renderInline(text, spaceId) {
       const inner = token.slice(2, -2);
       const [targetPart, label] = inner.split("|", 2);
       const target = targetPart.split("#", 1)[0];
-      nodes.push(
-        target.trim() && spaceId
-          ? element("a", { href: entryHref(spaceId, linkTargetPath(target)) }, (label || targetPart).trim())
-          : token,
-      );
+      const text = (label || targetPart).trim();
+      const destination = target.trim() && spaceId ? linkDestination(spaceId, target, links) : undefined;
+      if (destination === undefined) {
+        nodes.push(token);
+      } else if (destination === null) {
+        // A space the reader cannot open: the text stays, the link does not.
+        nodes.push(element("span", { class: "link-closed", title: "In a space you cannot read" }, text));
+      } else {
+        nodes.push(element("a", { href: entryHref(destination.space, destination.path) }, text));
+      }
     } else if (match[3]) {
-      nodes.push(element("strong", null, renderInline(token.slice(2, -2), spaceId)));
+      nodes.push(element("strong", null, renderInline(token.slice(2, -2), spaceId, links)));
     } else if (match[4] || match[5]) {
-      nodes.push(element("em", null, renderInline(token.slice(1, -1), spaceId)));
+      nodes.push(element("em", null, renderInline(token.slice(1, -1), spaceId, links)));
     } else if (match[6]) {
       const split = token.lastIndexOf("](");
       const label = token.slice(1, split);
@@ -494,7 +523,7 @@ function renderInline(text, spaceId) {
   return nodes;
 }
 
-function renderMarkdown(markdown, spaceId) {
+function renderMarkdown(markdown, spaceId, links) {
   const container = element("div", { class: "body" });
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
   let paragraph = [];
@@ -503,7 +532,7 @@ function renderMarkdown(markdown, spaceId) {
 
   const flushParagraph = () => {
     if (paragraph.length) {
-      container.append(element("p", null, renderInline(paragraph.join(" "), spaceId)));
+      container.append(element("p", null, renderInline(paragraph.join(" "), spaceId, links)));
       paragraph = [];
     }
   };
@@ -515,7 +544,7 @@ function renderMarkdown(markdown, spaceId) {
   };
   const flushQuote = () => {
     if (quote.length) {
-      container.append(element("blockquote", null, renderInline(quote.join(" "), spaceId)));
+      container.append(element("blockquote", null, renderInline(quote.join(" "), spaceId, links)));
       quote = [];
     }
   };
@@ -547,7 +576,7 @@ function renderMarkdown(markdown, spaceId) {
     if (heading) {
       flushAll();
       const level = Math.min(heading[1].length + 2, 6);
-      container.append(element(`h${level}`, null, renderInline(heading[2], spaceId)));
+      container.append(element(`h${level}`, null, renderInline(heading[2], spaceId, links)));
       continue;
     }
     if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
@@ -579,13 +608,13 @@ function renderMarkdown(markdown, spaceId) {
           "li",
           null,
           task ? `${bullet[1].trim() ? "☑" : "☐"} ` : null,
-          renderInline(content, spaceId),
+          renderInline(content, spaceId, links),
         ),
       );
       continue;
     }
     if (list && /^\s{2,}\S/.test(line)) {
-      list.lastElementChild.append(" ", ...renderInline(line.trim(), spaceId));
+      list.lastElementChild.append(" ", ...renderInline(line.trim(), spaceId, links));
       continue;
     }
     flushList();
@@ -1038,7 +1067,14 @@ async function entryView(route) {
       null,
       element("h4", null, title),
       paths.length
-        ? element("ul", null, paths.map((target) => element("li", null, entryLink(spaceId, linkTargetPath(target), target))))
+        ? element(
+            "ul",
+            null,
+            paths.map((full) => {
+              const destination = splitFullPath(full);
+              return element("li", null, entryLink(destination.space, destination.path, full));
+            }),
+          )
         : element("p", { class: "hint" }, "None"),
     );
 
@@ -1064,11 +1100,11 @@ async function entryView(route) {
     isCommitment && !["inbox", "archived"].includes(entry.status)
       ? element("div", { class: "actions" }, completionButton(spaceId, entry.path, completed, messageArea))
       : null,
-    element("div", { class: "card" }, renderMarkdown(entry.body, spaceId)),
+    element("div", { class: "card" }, renderMarkdown(entry.body, spaceId, entry.links)),
     fields,
     element("div", { class: "links" }, linkList("Links to", entry.outgoing_links), linkList("Linked from", entry.backlinks)),
     VIEWS.graph && entry.status !== "inbox"
-      ? element("p", null, element("a", { href: routeHref("graph", { focus: `${entry.space_id}:${entry.path}`, space: entry.space_id }) }, "Show in the graph"))
+      ? element("p", null, element("a", { href: routeHref("graph", { focus: `${entry.space_id}:${entry.path}` }) }, "Show in the graph"))
       : null,
   );
 }
@@ -1506,7 +1542,7 @@ function rememberView() {
     ),
     commitmentFields,
     labelled("Title", titleInput),
-    labelled("Text", bodyInput, "Markdown. Link other entries with [[path/to/entry]]."),
+    labelled("Text", bodyInput, "Markdown. Link other entries with [[space/path/to/entry]], such as [[family/people/sam]]."),
     element(
       "details",
       null,

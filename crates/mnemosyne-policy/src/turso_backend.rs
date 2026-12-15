@@ -929,6 +929,47 @@ impl PolicyStorage for TursoPolicyStore {
         })
     }
 
+    fn rename_space<'a>(&'a self, old: &'a SpaceId, new: &'a SpaceId) -> BoxPolicyFuture<'a, ()> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            connection
+                .execute(
+                    "UPDATE space_memberships SET space_id = ?2 WHERE space_id = ?1",
+                    [
+                        Value::Text(old.as_str().to_owned()),
+                        Value::Text(new.as_str().to_owned()),
+                    ],
+                )
+                .await?;
+            let mut rows = connection
+                .query("SELECT token_id, spaces_json FROM api_tokens", ())
+                .await?;
+            let mut renamed = Vec::new();
+            while let Some(row) = rows.next().await? {
+                let token_id: String = row.get(0)?;
+                let mut spaces: Vec<SpaceId> = serde_json::from_str(&row.get::<String>(1)?)?;
+                if spaces.contains(old) {
+                    for space in &mut spaces {
+                        if space == old {
+                            *space = new.clone();
+                        }
+                    }
+                    renamed.push((token_id, serde_json::to_string(&spaces)?));
+                }
+            }
+            drop(rows);
+            for (token_id, spaces_json) in renamed {
+                connection
+                    .execute(
+                        "UPDATE api_tokens SET spaces_json = ?2 WHERE token_id = ?1",
+                        [Value::Text(token_id), Value::Text(spaces_json)],
+                    )
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
     fn list_tokens(&self) -> BoxPolicyFuture<'_, Vec<TokenMetadata>> {
         Box::pin(async move {
             let connection = self.connection.lock().await;

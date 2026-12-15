@@ -676,6 +676,10 @@ pub trait PolicyStorage: Send + Sync {
     /// Removes every membership of a space; returns how many there were.
     fn remove_space_memberships<'a>(&'a self, space_id: &'a SpaceId) -> BoxPolicyFuture<'a, usize>;
 
+    /// Renames a space in memberships and in the scopes of tokens that name
+    /// it. The audit log keeps the old name, as history.
+    fn rename_space<'a>(&'a self, old: &'a SpaceId, new: &'a SpaceId) -> BoxPolicyFuture<'a, ()>;
+
     /// Metadata of every token, revoked ones included, ordered by id.
     fn list_tokens(&self) -> BoxPolicyFuture<'_, Vec<TokenMetadata>>;
 

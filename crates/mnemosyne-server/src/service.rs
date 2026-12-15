@@ -7,8 +7,10 @@ use chrono::{DateTime, NaiveDate, Utc};
 use mnemosyne_config::{
     ConfigChange, ConfigStore, MasterKey, Revision, SecretChange, StoredConfiguration,
 };
-use mnemosyne_core::{ClaimAttribution, EntryTypeCatalog, LifecycleStatus, SpaceId, Text};
-use mnemosyne_index::{IndexStorage, SearchQuery, TextEmbedder, TursoIndex};
+use mnemosyne_core::{
+    ClaimAttribution, EntryTypeCatalog, LifecycleStatus, SpaceId, Text, resolve_link_target,
+};
+use mnemosyne_index::{IndexStorage, SearchQuery, TextEmbedder, TursoIndex, normalize_link_target};
 use mnemosyne_ingest::inbox::{ARCHIVE_FOLDER, INBOX_FOLDER, keys, validate_promoted_path};
 use mnemosyne_ingest::{
     IndexEmbedder, IngestOptions, IngestPipeline, Proposal, SourceInput, SpaceTarget,
@@ -19,7 +21,7 @@ use mnemosyne_notify::{
     NotifyStorage, PreferenceSource, TursoNotifyStore, assignee_matches, deliver_pending,
     plan_reminder,
 };
-use mnemosyne_okf::{Document, Frontmatter, OkfError};
+use mnemosyne_okf::{Document, Frontmatter, OkfError, extract_links};
 use mnemosyne_policy::{
     AuthenticatedToken, NewToken, Operation, PolicyStorage, Principal, PrincipalKind,
     TursoPolicyStore, generate_token_secret,
@@ -75,8 +77,8 @@ pub struct MnemosyneService {
     pub(crate) index: Arc<dyn IndexStorage>,
     pub(crate) policy: Arc<dyn PolicyStorage>,
     pub(crate) config_store: ConfigStore,
-    pipeline: IngestPipeline,
-    notify_store: Option<Arc<dyn NotifyStorage>>,
+    pub(crate) pipeline: IngestPipeline,
+    pub(crate) notify_store: Option<Arc<dyn NotifyStorage>>,
     router_override: Option<ModelRouter>,
     channel_overrides: BTreeMap<String, Arc<dyn DeliveryChannel>>,
     runtime: std::sync::RwLock<Arc<Runtime>>,
@@ -629,7 +631,8 @@ impl MnemosyneService {
         raw_entry_path: &str,
     ) -> Result<EntryView, ServerError> {
         let space_id = SpaceId::new(raw_space_id)?;
-        self.authorize(raw_token, &space_id, Operation::Read, raw_entry_path)
+        let authenticated = self
+            .authorize(raw_token, &space_id, Operation::Read, raw_entry_path)
             .await?;
 
         let entry_path = EntryPath::new(raw_entry_path)?;
@@ -637,16 +640,58 @@ impl MnemosyneService {
         let document = read_entry_or_index_file(&repository, &entry_path)?;
         let neighborhood = self.index.neighborhood(&space_id, &entry_path).await?;
 
+        // Links lead into other spaces only for readers of those spaces.
+        let space_ids = self.runtime().space_ids.clone();
+        let is_space = |candidate: &str| space_ids.iter().any(|known| known.as_str() == candidate);
+        let mut readable = BTreeMap::from([(space_id.clone(), true)]);
+        let mut links = BTreeMap::new();
+        for written in extract_links(&document.body) {
+            let target = resolve_link_target(&written, &space_id, is_space);
+            let leads_to = self
+                .may_read(&authenticated, &target.space, &mut readable)
+                .await?
+                .then(|| format!("{}/{}.md", target.space, normalize_link_target(target.path)));
+            links.insert(written.trim().to_owned(), leads_to);
+        }
+        let mut outgoing = Vec::new();
+        for written in neighborhood.outgoing_targets {
+            let target = resolve_link_target(&written, &space_id, is_space);
+            if self
+                .may_read(&authenticated, &target.space, &mut readable)
+                .await?
+            {
+                let full = format!("{}/{}", target.space, target.path);
+                if !outgoing.contains(&full) {
+                    outgoing.push(full);
+                }
+            }
+        }
+        // Candidates name this entry by text; keep those that really lead here.
+        let relative = normalize_link_target(entry_path.as_str());
+        let mut backlinks = Vec::new();
+        for link in neighborhood.incoming {
+            let target = resolve_link_target(&link.target, &link.space_id, is_space);
+            let leads_here =
+                target.space == space_id && normalize_link_target(target.path) == relative;
+            if leads_here
+                && self
+                    .may_read(&authenticated, &link.space_id, &mut readable)
+                    .await?
+            {
+                let full = format!("{}/{}", link.space_id, link.source);
+                if !backlinks.contains(&full) {
+                    backlinks.push(full);
+                }
+            }
+        }
+
         Ok(document_to_entry_view(
             space_id,
             &entry_path,
             document,
-            neighborhood.outgoing_targets,
-            neighborhood
-                .backlink_sources
-                .into_iter()
-                .map(|path| path.to_string())
-                .collect(),
+            outgoing,
+            backlinks,
+            links,
         ))
     }
 
@@ -1650,6 +1695,37 @@ impl MnemosyneService {
         })
     }
 
+    /// Whether the caller may read `space_id` (its token and its role), to
+    /// decide which links to show. Remembered in `known` per request, and not
+    /// audited: it filters what is shown and grants nothing.
+    async fn may_read(
+        &self,
+        authenticated: &AuthenticatedToken,
+        space_id: &SpaceId,
+        known: &mut BTreeMap<SpaceId, bool>,
+    ) -> Result<bool, ServerError> {
+        if let Some(readable) = known.get(space_id) {
+            return Ok(*readable);
+        }
+        let readable = authenticated.allowed_operations.contains(&Operation::Read)
+            && authenticated.covers_space(space_id)
+            && self.runtime().space_ids.contains(space_id)
+            && match self
+                .policy
+                .get_membership(space_id, &authenticated.principal.principal_id)
+                .await?
+            {
+                Some(role) => self
+                    .policy
+                    .get_role(&role)
+                    .await?
+                    .is_some_and(|definition| definition.allows(Operation::Read)),
+                None => false,
+            };
+        known.insert(space_id.clone(), readable);
+        Ok(readable)
+    }
+
     async fn member_may_list_commitments(
         &self,
         space_id: &SpaceId,
@@ -1752,7 +1828,10 @@ impl MnemosyneService {
         Ok(())
     }
 
-    fn require_space(&self, space_id: &SpaceId) -> Result<Arc<SpaceRepository>, ServerError> {
+    pub(crate) fn require_space(
+        &self,
+        space_id: &SpaceId,
+    ) -> Result<Arc<SpaceRepository>, ServerError> {
         self.runtime()
             .spaces
             .get(space_id)
@@ -1949,6 +2028,7 @@ fn document_to_entry_view(
     document: Document,
     outgoing_links: Vec<String>,
     backlinks: Vec<String>,
+    links: BTreeMap<String, Option<String>>,
 ) -> EntryView {
     let frontmatter = document.frontmatter;
     let attribution = extract_attribution(&frontmatter);
@@ -1977,6 +2057,7 @@ fn document_to_entry_view(
         body: document.body,
         outgoing_links,
         backlinks,
+        links,
     }
 }
 

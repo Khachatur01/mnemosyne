@@ -20,5 +20,5 @@ pub use model::{
     NewLinkCode, NotificationPreference, NotifyFuture, PendingDelivery, PreferenceSource,
     RedeemedLinkCode, ReminderEvent, ReminderKind, ReminderRecord, StoredPreference,
 };
-pub use planner::{assignee_matches, plan_reminder};
+pub use planner::{assignee_matches, plan_reminder, reminder_event_id_for};
 pub use store::{NotifyStorage, TursoNotifyStore};

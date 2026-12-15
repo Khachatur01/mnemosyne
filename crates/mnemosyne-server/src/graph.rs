@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mnemosyne_core::{LifecycleStatus, SpaceId};
+use mnemosyne_core::{LifecycleStatus, SpaceId, resolve_link_target};
 use mnemosyne_index::SpaceGraph;
 use mnemosyne_policy::Operation;
 use serde::{Deserialize, Serialize};
@@ -106,72 +106,107 @@ fn shows(status: &str, options: GraphOptions) -> bool {
     }
 }
 
-/// Nodes and edges of one space.
-pub fn space_graph(
-    space_id: &SpaceId,
-    graph: SpaceGraph,
-    options: GraphOptions,
-) -> (Vec<GraphNode>, Vec<GraphEdge>) {
-    let without_extension = |path: &str| path.strip_suffix(".md").unwrap_or(path).to_owned();
-    // Every entry, shown or not, so a link to a hidden entry is not "missing".
-    let mut by_path: BTreeMap<String, (String, bool)> = BTreeMap::new();
-    let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut nodes = Vec::new();
-    for entry in &graph.entries {
-        let path = entry.path.as_str().to_owned();
-        let shown = shows(&entry.status, options);
-        let stem = without_extension(&path);
-        let name = stem.rsplit('/').next().unwrap_or(&stem).to_owned();
-        by_name.entry(name).or_default().push(path.clone());
-        by_path.insert(stem, (path.clone(), shown));
-        if shown {
-            nodes.push(GraphNode {
-                id: node_id(space_id, &path),
-                space_id: space_id.clone(),
-                path,
-                title: entry.title.clone(),
-                entry_type: Some(entry.entry_type.clone()),
-                status: Some(entry.status.clone()),
-                missing: false,
-            });
-        }
-    }
-    let shown_paths: BTreeSet<&str> = nodes.iter().map(|node| node.path.as_str()).collect();
+/// Where each entry of one space is, by path and by file name.
+struct SpaceIndex {
+    by_path: BTreeMap<String, (String, bool)>,
+    by_name: BTreeMap<String, Vec<String>>,
+}
 
-    let mut edges = BTreeSet::new();
-    let mut missing = BTreeSet::new();
-    for link in &graph.links {
-        let source = link.source.as_str();
-        if !shown_paths.contains(source) {
-            continue;
-        }
-        let target = without_extension(&link.target);
-        let resolved = by_path.get(&target).cloned().or_else(|| {
-            match by_name.get(&target).map(Vec::as_slice) {
+fn without_extension(path: &str) -> String {
+    path.strip_suffix(".md").unwrap_or(path).to_owned()
+}
+
+impl SpaceIndex {
+    /// The entry a link names in this space, and whether it is shown.
+    fn resolve(&self, target: &str) -> Option<(String, bool)> {
+        let target = without_extension(target);
+        self.by_path.get(&target).cloned().or_else(|| {
+            match self.by_name.get(&target).map(Vec::as_slice) {
                 Some([only]) if !target.contains('/') => {
-                    by_path.get(&without_extension(only)).cloned()
+                    self.by_path.get(&without_extension(only)).cloned()
                 }
                 _ => None,
             }
-        });
-        let target_id = match resolved {
-            Some((_, false)) => continue,
-            Some((path, true)) if path == source => continue,
-            Some((path, true)) => node_id(space_id, &path),
-            None => {
-                missing.insert(target.clone());
-                node_id(space_id, &target)
-            }
-        };
-        edges.insert(GraphEdge {
-            source: node_id(space_id, source),
-            target: target_id,
-        });
+        })
     }
-    nodes.extend(missing.into_iter().map(|target| GraphNode {
-        id: node_id(space_id, &target),
-        space_id: space_id.clone(),
-        path: target,
+}
+
+/// Nodes and edges of the spaces in view. A `[[space/path]]` link joins two
+/// spaces when both are in view; a link into a space outside the view is
+/// left out, since the reader may not be able to read it. `known_spaces` are
+/// all configured spaces, so such links are not mistaken for folders.
+pub fn build_graph(
+    spaces: Vec<(SpaceId, SpaceGraph)>,
+    known_spaces: &[SpaceId],
+    options: GraphOptions,
+) -> (Vec<GraphNode>, Vec<GraphEdge>) {
+    let mut indexes: BTreeMap<SpaceId, SpaceIndex> = BTreeMap::new();
+    let mut nodes = Vec::new();
+    for (space_id, graph) in &spaces {
+        // Every entry, shown or not, so a link to a hidden entry is not "missing".
+        let mut index = SpaceIndex {
+            by_path: BTreeMap::new(),
+            by_name: BTreeMap::new(),
+        };
+        for entry in &graph.entries {
+            let path = entry.path.as_str().to_owned();
+            let shown = shows(&entry.status, options);
+            let stem = without_extension(&path);
+            let name = stem.rsplit('/').next().unwrap_or(&stem).to_owned();
+            index.by_name.entry(name).or_default().push(path.clone());
+            index.by_path.insert(stem, (path.clone(), shown));
+            if shown {
+                nodes.push(GraphNode {
+                    id: node_id(space_id, &path),
+                    space_id: space_id.clone(),
+                    path,
+                    title: entry.title.clone(),
+                    entry_type: Some(entry.entry_type.clone()),
+                    status: Some(entry.status.clone()),
+                    missing: false,
+                });
+            }
+        }
+        indexes.insert(space_id.clone(), index);
+    }
+    let shown_ids: BTreeSet<String> = nodes.iter().map(|node| node.id.clone()).collect();
+
+    let mut edges = BTreeSet::new();
+    let mut missing = BTreeSet::new();
+    for (space_id, graph) in &spaces {
+        for link in &graph.links {
+            let source_id = node_id(space_id, link.source.as_str());
+            if !shown_ids.contains(&source_id) {
+                continue;
+            }
+            let target = resolve_link_target(&link.target, space_id, |candidate| {
+                known_spaces.iter().any(|known| known.as_str() == candidate)
+            });
+            let target_space = target.space;
+            let Some(index) = indexes.get(&target_space) else {
+                continue;
+            };
+            let target_id = match index.resolve(target.path) {
+                Some((_, false)) => continue,
+                Some((path, true)) => node_id(&target_space, &path),
+                None => {
+                    let path = without_extension(target.path);
+                    missing.insert((target_space.clone(), path.clone()));
+                    node_id(&target_space, &path)
+                }
+            };
+            if target_id != source_id {
+                edges.insert(GraphEdge {
+                    source: source_id,
+                    target: target_id,
+                });
+            }
+        }
+    }
+    nodes.extend(missing.into_iter().map(|(space_id, path)| GraphNode {
+        id: node_id(&space_id, &path),
+        space_id,
+        path,
         title: None,
         entry_type: None,
         status: None,
@@ -209,14 +244,12 @@ impl MnemosyneService {
             )
             .await?;
 
-        let mut nodes = Vec::new();
-        let mut edges = Vec::new();
+        let mut graphs = Vec::with_capacity(spaces.len());
         for space_id in &spaces {
-            let graph = self.index.graph(space_id).await?;
-            let (space_nodes, space_edges) = space_graph(space_id, graph, options);
-            nodes.extend(space_nodes);
-            edges.extend(space_edges);
+            graphs.push((space_id.clone(), self.index.graph(space_id).await?));
         }
+        let known_spaces = self.runtime().space_ids.clone();
+        let (mut nodes, mut edges) = build_graph(graphs, &known_spaces, options);
         let truncated = nodes.len() > MAX_GRAPH_NODES;
         if truncated {
             nodes.truncate(MAX_GRAPH_NODES);
@@ -258,6 +291,46 @@ mod tests {
     }
 
     #[test]
+    fn links_join_spaces_in_view_and_skip_the_rest() {
+        let home = SpaceId::new("home").unwrap();
+        let work = SpaceId::new("work").unwrap();
+        let home_graph = SpaceGraph {
+            entries: vec![entry("notes/plan.md", "active")],
+            links: vec![
+                link("notes/plan.md", "work/decisions/use-turso"),
+                link("notes/plan.md", "work/ghost"),
+                link("notes/plan.md", "vault/secret"),
+                link("notes/plan.md", "home/notes/plan"),
+            ],
+        };
+        let work_graph = SpaceGraph {
+            entries: vec![entry("decisions/use-turso.md", "active")],
+            links: vec![],
+        };
+        let known = [home.clone(), work.clone(), SpaceId::new("vault").unwrap()];
+        let (nodes, edges) = build_graph(
+            vec![(home, home_graph), (work, work_graph)],
+            &known,
+            GraphOptions::default(),
+        );
+        let ids: Vec<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "home:notes/plan.md",
+                "work:decisions/use-turso.md",
+                "work:ghost"
+            ]
+        );
+        let targets: Vec<&str> = edges.iter().map(|edge| edge.target.as_str()).collect();
+        assert_eq!(
+            targets,
+            ["work:decisions/use-turso.md", "work:ghost"],
+            "the space outside the view is left out, and a full link to itself is no edge"
+        );
+    }
+
+    #[test]
     fn links_resolve_by_path_or_unique_name_and_the_rest_are_missing() {
         let space = SpaceId::new("home").unwrap();
         let graph = SpaceGraph {
@@ -280,7 +353,11 @@ mod tests {
                 link("inbox/draft.md", "people/sam"),
             ],
         };
-        let (nodes, edges) = space_graph(&space, graph, GraphOptions::default());
+        let (nodes, edges) = build_graph(
+            vec![(space.clone(), graph)],
+            std::slice::from_ref(&space),
+            GraphOptions::default(),
+        );
         let ids: Vec<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -320,7 +397,11 @@ mod tests {
             ],
             links: vec![link("inbox/draft.md", "people/sam.md")],
         };
-        let (nodes, edges) = space_graph(&space, graph, with_hidden);
+        let (nodes, edges) = build_graph(
+            vec![(space.clone(), graph)],
+            std::slice::from_ref(&space),
+            with_hidden,
+        );
         assert_eq!(nodes.len(), 2);
         assert_eq!(edges.len(), 1);
     }

@@ -381,3 +381,55 @@ async fn a_link_code_works_once_and_only_before_it_expires() {
         "an expired code does not work"
     );
 }
+
+#[tokio::test]
+async fn moved_and_renamed_entries_keep_their_reminders() {
+    let store = open_store().await;
+    let mut preference = NotificationPreference::new("alice");
+    preference.spaces.insert(SpaceId::new("private").unwrap());
+    store.set_preference(&preference).await.unwrap();
+    let now = Utc.with_ymd_and_hms(2027, 3, 9, 10, 0, 0).unwrap();
+    let due = NaiveDate::from_ymd_opt(2027, 3, 10).unwrap();
+    let event = plan_reminder(&commitment("commitments/taxes.md", due), &preference, now).unwrap();
+    assert!(
+        store
+            .record_event(&event, &["log".to_owned()])
+            .await
+            .unwrap()
+    );
+
+    // Moved to another space: planning there finds the reminder already sent.
+    let family = SpaceId::new("family").unwrap();
+    let private = SpaceId::new("private").unwrap();
+    let moved = store
+        .move_reminders(
+            (&private, "commitments/taxes.md"),
+            (&family, "commitments/taxes.md"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved, 1);
+    let mut there = commitment("commitments/taxes.md", due);
+    there.space_id = family.clone();
+    let everywhere = NotificationPreference::new("alice");
+    let again = plan_reminder(&there, &everywhere, now).unwrap();
+    assert!(
+        !store
+            .record_event(&again, &["log".to_owned()])
+            .await
+            .unwrap(),
+        "not sent twice"
+    );
+    let records = store.list_reminders("alice", 10).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].event.space_id, family);
+    assert_eq!(records[0].deliveries.len(), 1, "the delivery moved along");
+
+    // A renamed space keeps its reminders and the settings that name it.
+    let household = SpaceId::new("household").unwrap();
+    assert_eq!(store.rename_space(&family, &household).await.unwrap(), 1);
+    assert_eq!(store.rename_space(&private, &household).await.unwrap(), 0);
+    let stored = store.get_preference("alice").await.unwrap().unwrap();
+    assert!(stored.preference.spaces.contains(&household));
+    assert!(!stored.preference.spaces.contains(&private));
+}

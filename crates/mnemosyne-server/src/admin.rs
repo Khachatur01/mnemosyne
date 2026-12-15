@@ -31,6 +31,7 @@ use mnemosyne_policy::{
     PrincipalKind, RoleDefinition, SpaceMembership, SpaceRole, TokenMetadata,
     generate_token_secret,
 };
+use mnemosyne_store::EntryPath;
 use serde::{Deserialize, Serialize};
 
 use crate::api_types::DEFAULT_PAGE_SIZE;
@@ -352,6 +353,57 @@ pub struct RouteSpec {
     pub dimensions: Option<NonZeroUsize>,
 }
 
+/// Entries to move from one space to another: at least one, each once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "MoveEntriesFields", into = "MoveEntriesFields")]
+pub struct MoveEntries {
+    from: SpaceId,
+    to: SpaceId,
+    paths: Vec<EntryPath>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveEntriesFields {
+    from: SpaceId,
+    to: SpaceId,
+    paths: Vec<EntryPath>,
+}
+
+impl TryFrom<MoveEntriesFields> for MoveEntries {
+    type Error = String;
+
+    fn try_from(fields: MoveEntriesFields) -> Result<Self, Self::Error> {
+        if fields.from == fields.to {
+            return Err("`from` and `to` are the same space".to_owned());
+        }
+        if fields.paths.is_empty() {
+            return Err("name at least one entry in `paths`".to_owned());
+        }
+        let mut paths = Vec::new();
+        for path in fields.paths {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        Ok(Self {
+            from: fields.from,
+            to: fields.to,
+            paths,
+        })
+    }
+}
+
+impl From<MoveEntries> for MoveEntriesFields {
+    fn from(spec: MoveEntries) -> Self {
+        Self {
+            from: spec.from,
+            to: spec.to,
+            paths: spec.paths,
+        }
+    }
+}
+
 /// A task's models in order: the first that answers serves it, the rest are
 /// fallbacks. No models leaves the task unrouted; `embed` takes at most one,
 /// since vectors from different models cannot be compared.
@@ -654,6 +706,20 @@ pub enum AdminAction {
     SetCommitter {
         name: Line,
         email: EmailAddress,
+    },
+    /// Rewrites a space's links that do not name their space
+    /// (`[[people/sam]]`) to the full form (`[[home/people/sam]]`).
+    NormalizeLinks {
+        space_id: SpaceId,
+    },
+    /// Moves entries to another space under the same paths, rewriting every
+    /// link to them; their reminders follow them.
+    MoveEntries(MoveEntries),
+    /// Renames a space everywhere: links in every space, its folder,
+    /// memberships, token scopes, reminders and configuration.
+    RenameSpace {
+        space_id: SpaceId,
+        new_id: SpaceId,
     },
     /// Adds an entry type, or changes the one with that name.
     PutEntryType(EntryType),
@@ -1322,6 +1388,18 @@ impl MnemosyneService {
                 Ok(config_outcome(summary, revision))
             }
 
+            AdminAction::NormalizeLinks { space_id } => Ok(access_outcome(
+                self.normalize_links(&actor_id, &space_id).await?,
+            )),
+
+            AdminAction::MoveEntries(MoveEntries { from, to, paths }) => Ok(access_outcome(
+                self.move_entries(&actor_id, &from, &to, &paths).await?,
+            )),
+
+            AdminAction::RenameSpace { space_id, new_id } => Ok(access_outcome(
+                self.rename_space(&actor_id, &space_id, &new_id).await?,
+            )),
+
             AdminAction::PutEntryType(entry_type) => {
                 let summary = format!(
                     "Set entry type `{}` (folder `{}`)",
@@ -1571,6 +1649,14 @@ fn action_target(action: &AdminAction) -> String {
         AdminAction::SetReminderSchedule(_) => ("set_reminder_schedule", String::new()),
         AdminAction::SetIngestSettings { .. } => ("set_ingest_settings", String::new()),
         AdminAction::SetCommitter { .. } => ("set_committer", String::new()),
+        AdminAction::NormalizeLinks { space_id } => ("normalize_links", space_id.to_string()),
+        AdminAction::MoveEntries(spec) => (
+            "move_entries",
+            format!("{}->{}:{}", spec.from, spec.to, spec.paths.len()),
+        ),
+        AdminAction::RenameSpace { space_id, new_id } => {
+            ("rename_space", format!("{space_id}->{new_id}"))
+        }
         AdminAction::PutEntryType(entry_type) => ("put_entry_type", entry_type.name.to_string()),
         AdminAction::RemoveEntryType { name } => ("remove_entry_type", name.to_string()),
         AdminAction::PutRole(spec) => ("put_role", spec.0.name.to_string()),
