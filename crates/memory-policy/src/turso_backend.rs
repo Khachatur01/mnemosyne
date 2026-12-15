@@ -9,14 +9,20 @@ use turso::{Builder, Connection, Database, Value};
 use crate::error::PolicyError;
 use crate::model::{
     AuditEvent, AuditOutcome, AuditQuery, AuthenticatedToken, BoxPolicyFuture, DenialReason,
-    NewAuditEvent, NewToken, Operation, PolicyStorage, Principal, PrincipalKind, SpaceRole,
-    TokenMetadata, constant_time_hash_eq, hash_token_secret,
+    NewAuditEvent, NewToken, Operation, PolicyStorage, Principal, PrincipalKind, SpaceMembership,
+    SpaceRole, TokenMetadata, constant_time_hash_eq, hash_token_secret,
 };
 
-const MIGRATIONS: &[(i64, &str)] = &[(
-    2,
-    include_str!("../../../migrations/0002_policy_and_audit.sql"),
-)];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        2,
+        include_str!("../../../migrations/0002_policy_and_audit.sql"),
+    ),
+    (
+        4,
+        include_str!("../../../migrations/0004_admin_and_token_scope.sql"),
+    ),
+];
 
 /// Turso-backed store for principals, space ACLs, hashed tokens, and audit logs.
 pub struct TursoPolicyStore {
@@ -126,7 +132,7 @@ impl TursoPolicyStore {
     ) -> Result<Option<Principal>, PolicyError> {
         let mut rows = connection
             .query(
-                "SELECT principal_id, display_name, principal_kind
+                "SELECT principal_id, display_name, principal_kind, is_admin
                  FROM principals WHERE principal_id = ?1",
                 [Value::Text(principal_id.to_owned())],
             )
@@ -142,6 +148,7 @@ impl TursoPolicyStore {
             principal_id: id,
             display_name,
             kind,
+            admin: row.get::<i64>(3)? != 0,
         }))
     }
 
@@ -176,7 +183,7 @@ impl TursoPolicyStore {
         if !authenticated.allowed_operations.contains(&operation) {
             return Err(DenialReason::OperationNotInTokenScope);
         }
-        if !authenticated.allowed_spaces.contains(space_id) {
+        if !authenticated.covers_space(space_id) {
             return Err(DenialReason::SpaceNotInTokenScope);
         }
         let role = match Self::get_membership_locked(
@@ -236,16 +243,18 @@ impl PolicyStorage for TursoPolicyStore {
             let now = Utc::now().to_rfc3339();
             connection
                 .execute(
-                    "INSERT INTO principals (principal_id, display_name, principal_kind, created_at)
-                     VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO principals (principal_id, display_name, principal_kind, created_at, is_admin)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(principal_id) DO UPDATE SET
                         display_name = excluded.display_name,
-                        principal_kind = excluded.principal_kind",
+                        principal_kind = excluded.principal_kind,
+                        is_admin = excluded.is_admin",
                     [
                         Value::Text(principal.principal_id.clone()),
                         Value::Text(principal.display_name.clone()),
                         Value::Text(principal.kind.as_str().to_owned()),
                         Value::Text(now),
+                        Value::Integer(i64::from(principal.admin)),
                     ],
                 )
                 .await?;
@@ -332,14 +341,15 @@ impl PolicyStorage for TursoPolicyStore {
                 .execute(
                     "INSERT INTO api_tokens (
                         token_id, token_hash, principal_id, description,
-                        spaces_json, operations_json, created_at, revoked_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)
+                        spaces_json, operations_json, created_at, revoked_at, all_spaces
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)
                     ON CONFLICT(token_id) DO UPDATE SET
                         token_hash = excluded.token_hash,
                         principal_id = excluded.principal_id,
                         description = excluded.description,
                         spaces_json = excluded.spaces_json,
                         operations_json = excluded.operations_json,
+                        all_spaces = excluded.all_spaces,
                         revoked_at = NULL",
                     [
                         Value::Text(new_token.token_id.clone()),
@@ -349,6 +359,7 @@ impl PolicyStorage for TursoPolicyStore {
                         Value::Text(spaces_json),
                         Value::Text(operations_json),
                         Value::Text(now),
+                        Value::Integer(i64::from(new_token.all_spaces)),
                     ],
                 )
                 .await?;
@@ -366,14 +377,15 @@ impl PolicyStorage for TursoPolicyStore {
                 .execute(
                     "INSERT INTO api_tokens (
                         token_id, token_hash, principal_id, description,
-                        spaces_json, operations_json, created_at, revoked_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)
+                        spaces_json, operations_json, created_at, revoked_at, all_spaces
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)
                     ON CONFLICT(token_id) DO UPDATE SET
                         token_hash = excluded.token_hash,
                         principal_id = excluded.principal_id,
                         description = excluded.description,
                         spaces_json = excluded.spaces_json,
-                        operations_json = excluded.operations_json",
+                        operations_json = excluded.operations_json,
+                        all_spaces = excluded.all_spaces",
                     [
                         Value::Text(new_token.token_id.clone()),
                         Value::Text(new_token.token_hash.clone()),
@@ -382,6 +394,7 @@ impl PolicyStorage for TursoPolicyStore {
                         Value::Text(spaces_json),
                         Value::Text(operations_json),
                         Value::Text(now),
+                        Value::Integer(i64::from(new_token.all_spaces)),
                     ],
                 )
                 .await?;
@@ -414,7 +427,7 @@ impl PolicyStorage for TursoPolicyStore {
             let mut rows = connection
                 .query(
                     "SELECT token_id, principal_id, description, spaces_json,
-                            operations_json, created_at, revoked_at
+                            operations_json, created_at, revoked_at, all_spaces
                      FROM api_tokens WHERE token_id = ?1",
                     [Value::Text(token_id.to_owned())],
                 )
@@ -438,6 +451,7 @@ impl PolicyStorage for TursoPolicyStore {
                 principal_id,
                 description,
                 allowed_spaces,
+                all_spaces: row.get::<i64>(7)? != 0,
                 allowed_operations,
                 created_at: parse_timestamp(&created_at_raw),
                 revoked_at: revoked_at_raw.as_deref().map(parse_timestamp),
@@ -491,7 +505,7 @@ impl PolicyStorage for TursoPolicyStore {
             let mut rows = connection
                 .query(
                     "SELECT token_id, token_hash, principal_id, spaces_json,
-                            operations_json, revoked_at
+                            operations_json, revoked_at, all_spaces
                      FROM api_tokens WHERE token_hash = ?1",
                     [Value::Text(candidate_hash.clone())],
                 )
@@ -512,6 +526,7 @@ impl PolicyStorage for TursoPolicyStore {
             let spaces_json: String = row.get(3)?;
             let operations_json: String = row.get(4)?;
             let revoked_at: Option<String> = row.get(5)?;
+            let all_spaces = row.get::<i64>(6)? != 0;
 
             if !constant_time_hash_eq(&stored_hash, &candidate_hash) {
                 Self::insert_audit_locked(
@@ -556,6 +571,7 @@ impl PolicyStorage for TursoPolicyStore {
                 token_id,
                 principal,
                 allowed_spaces,
+                all_spaces,
                 allowed_operations,
             })
         })
@@ -760,6 +776,159 @@ impl PolicyStorage for TursoPolicyStore {
         Box::pin(async move {
             let connection = self.connection.lock().await;
             Self::insert_audit_locked(&connection, event).await
+        })
+    }
+
+    fn list_principals(&self) -> BoxPolicyFuture<'_, Vec<Principal>> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            let mut rows = connection
+                .query(
+                    "SELECT principal_id, display_name, principal_kind, is_admin
+                     FROM principals ORDER BY principal_id",
+                    (),
+                )
+                .await?;
+            let mut principals = Vec::new();
+            while let Some(row) = rows.next().await? {
+                let kind_raw: String = row.get(2)?;
+                principals.push(Principal {
+                    principal_id: row.get(0)?,
+                    display_name: row.get(1)?,
+                    kind: kind_raw.parse()?,
+                    admin: row.get::<i64>(3)? != 0,
+                });
+            }
+            Ok(principals)
+        })
+    }
+
+    fn delete_principal<'a>(&'a self, principal_id: &'a str) -> BoxPolicyFuture<'a, bool> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            let now = Utc::now().to_rfc3339();
+            connection.execute("BEGIN", ()).await?;
+            let outcome = async {
+                connection
+                    .execute(
+                        "DELETE FROM space_memberships WHERE principal_id = ?1",
+                        [Value::Text(principal_id.to_owned())],
+                    )
+                    .await?;
+                connection
+                    .execute(
+                        "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?2)
+                         WHERE principal_id = ?1",
+                        [Value::Text(principal_id.to_owned()), Value::Text(now)],
+                    )
+                    .await?;
+                let deleted = connection
+                    .execute(
+                        "DELETE FROM principals WHERE principal_id = ?1",
+                        [Value::Text(principal_id.to_owned())],
+                    )
+                    .await?;
+                Ok::<bool, PolicyError>(deleted > 0)
+            }
+            .await;
+            match outcome {
+                Ok(deleted) => {
+                    connection.execute("COMMIT", ()).await?;
+                    Ok(deleted)
+                }
+                Err(error) => {
+                    connection.execute("ROLLBACK", ()).await?;
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    fn list_memberships<'a>(
+        &'a self,
+        space_id: Option<&'a SpaceId>,
+    ) -> BoxPolicyFuture<'a, Vec<SpaceMembership>> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            let mut rows = match space_id {
+                Some(space_id) => {
+                    connection
+                        .query(
+                            "SELECT space_id, principal_id, role, granted_at
+                             FROM space_memberships WHERE space_id = ?1
+                             ORDER BY space_id, principal_id",
+                            [Value::Text(space_id.as_str().to_owned())],
+                        )
+                        .await?
+                }
+                None => {
+                    connection
+                        .query(
+                            "SELECT space_id, principal_id, role, granted_at
+                             FROM space_memberships ORDER BY space_id, principal_id",
+                            (),
+                        )
+                        .await?
+                }
+            };
+            let mut memberships = Vec::new();
+            while let Some(row) = rows.next().await? {
+                let space_raw: String = row.get(0)?;
+                let role_raw: String = row.get(2)?;
+                let granted_raw: String = row.get(3)?;
+                memberships.push(SpaceMembership {
+                    space_id: SpaceId::new(&space_raw)?,
+                    principal_id: row.get(1)?,
+                    role: role_raw.parse()?,
+                    granted_at: parse_timestamp(&granted_raw),
+                });
+            }
+            Ok(memberships)
+        })
+    }
+
+    fn remove_space_memberships<'a>(&'a self, space_id: &'a SpaceId) -> BoxPolicyFuture<'a, usize> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            let removed = connection
+                .execute(
+                    "DELETE FROM space_memberships WHERE space_id = ?1",
+                    [Value::Text(space_id.as_str().to_owned())],
+                )
+                .await?;
+            Ok(removed as usize)
+        })
+    }
+
+    fn list_tokens(&self) -> BoxPolicyFuture<'_, Vec<TokenMetadata>> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            let mut rows = connection
+                .query(
+                    "SELECT token_id, principal_id, description, spaces_json,
+                            operations_json, created_at, revoked_at, all_spaces
+                     FROM api_tokens ORDER BY token_id",
+                    (),
+                )
+                .await?;
+            let mut tokens = Vec::new();
+            while let Some(row) = rows.next().await? {
+                let spaces_json: String = row.get(3)?;
+                let operations_json: String = row.get(4)?;
+                let created_at_raw: String = row.get(5)?;
+                let revoked_at_raw: Option<String> = row.get(6)?;
+                tokens.push(TokenMetadata {
+                    token_id: row.get(0)?,
+                    principal_id: row.get(1)?,
+                    description: row.get(2)?,
+                    allowed_spaces: serde_json::from_str(&spaces_json)?,
+                    all_spaces: row.get::<i64>(7)? != 0,
+                    allowed_operations: serde_json::from_str(&operations_json)?,
+                    created_at: parse_timestamp(&created_at_raw),
+                    revoked_at: revoked_at_raw.as_deref().map(parse_timestamp),
+                });
+            }
+            Ok(tokens)
         })
     }
 

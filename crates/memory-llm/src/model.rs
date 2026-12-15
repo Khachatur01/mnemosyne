@@ -27,6 +27,14 @@ pub enum LlmTask {
 }
 
 impl LlmTask {
+    pub const ALL: [Self; 5] = [
+        Self::Extract,
+        Self::Embed,
+        Self::Summarize,
+        Self::Sensitive,
+        Self::ConflictCheck,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Extract => "extract",

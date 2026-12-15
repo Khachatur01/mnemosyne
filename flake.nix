@@ -10,7 +10,12 @@
   };
 
   outputs =
-    { nixpkgs, rust-overlay, ... }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+      ...
+    }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
@@ -27,6 +32,11 @@
       memoryPackage = pkgs.callPackage ./deploy/package.nix {
         inherit rustToolchain;
       };
+      # The service module, defaulting to this flake's package.
+      memoryModule = {
+        imports = [ ./deploy/memory.nix ];
+        services.memory.package = nixpkgs.lib.mkDefault self.packages.${system}.memory;
+      };
     in
     {
       packages.${system} = {
@@ -36,9 +46,17 @@
 
       checks.${system} = {
         package = memoryPackage;
+        vm = import ./deploy/vm-test.nix {
+          inherit pkgs memoryModule memoryPackage;
+        };
         workspace = pkgs.callPackage ./deploy/workspace-check.nix {
           inherit rustToolchain;
         };
+      };
+
+      nixosModules = {
+        default = memoryModule;
+        memory = memoryModule;
       };
 
       devShells.${system}.default = pkgs.mkShell {

@@ -8,7 +8,8 @@ mod turso_backend;
 pub use error::PolicyError;
 pub use model::{
     AuditEvent, AuditOutcome, AuditQuery, AuthenticatedToken, BoxPolicyFuture, DenialReason,
-    NewAuditEvent, NewToken, Operation, PolicyStorage, Principal, PrincipalKind, SpaceRole,
-    TokenMetadata, constant_time_hash_eq, hash_token_secret, normalize_token_hash,
+    NewAuditEvent, NewToken, Operation, PolicyStorage, Principal, PrincipalKind, SpaceMembership,
+    SpaceRole, TokenMetadata, constant_time_hash_eq, generate_token_secret, hash_token_secret,
+    normalize_token_hash,
 };
 pub use turso_backend::TursoPolicyStore;

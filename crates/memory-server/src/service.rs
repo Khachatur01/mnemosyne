@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, Utc};
+use memory_config::{
+    ConfigChange, ConfigStore, MasterKey, Revision, SecretChange, StoredConfiguration,
+};
 use memory_core::{ClaimAttribution, EntryKind, LifecycleStatus, SpaceId};
 use memory_index::{IndexStorage, SearchQuery, TextEmbedder, TursoIndex};
 use memory_ingest::inbox::{
@@ -12,15 +16,16 @@ use memory_ingest::inbox::{
 use memory_ingest::{
     IndexEmbedder, IngestOptions, IngestPipeline, Proposal, SourceInput, SpaceTarget,
 };
-use memory_llm::ModelRouter;
+use memory_llm::{ModelRouter, ProviderConfig, TaskRoute};
 use memory_notify::{
     CommitmentDue, DeliveryChannel, DeliveryReport, DeliverySettings, NotificationPreference,
-    NotifyStorage, PreferenceSource, TursoNotifyStore, assignee_matches, build_channels,
-    deliver_pending, plan_reminder,
+    NotifyStorage, PreferenceSource, TursoNotifyStore, assignee_matches, deliver_pending,
+    plan_reminder,
 };
 use memory_okf::{Document, Frontmatter, OkfError};
 use memory_policy::{
-    AuthenticatedToken, Operation, PolicyStorage, PrincipalKind, TursoPolicyStore,
+    AuthenticatedToken, NewToken, Operation, PolicyStorage, Principal, PrincipalKind,
+    TursoPolicyStore, generate_token_secret,
 };
 use memory_store::{BatchOperation, EntryPath, RawArchive, SpaceRepository, StoreError};
 use serde_yaml_ng::Value as YamlValue;
@@ -31,10 +36,11 @@ use crate::api_types::{
     ListInboxResponse, ListRemindersResponse, NotificationPreferenceUpdate,
     NotificationPreferenceView, PreferenceOrigin, ProposalOutcome, ReviewDecision,
     ReviewInboxRequest, ReviewInboxResponse, SearchHitView, SearchRequest, SearchResponse,
-    WriteInboxRequest, WriteInboxResponse,
+    SessionSpaceView, SessionView, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::config::ServerConfig;
 use crate::error::ServerError;
+use crate::settings::{ServiceSettings, StatePaths};
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 const MAX_SEARCH_LIMIT: usize = 200;
@@ -48,24 +54,43 @@ pub struct SpaceProfile {
     pub owner_names: Vec<String>,
 }
 
-/// Core access-controlled operations shared by REST endpoints and MCP tools.
-pub struct MemoryService {
-    spaces: BTreeMap<SpaceId, Arc<SpaceRepository>>,
-    profiles: BTreeMap<SpaceId, SpaceProfile>,
-    configured_space_ids: Vec<SpaceId>,
-    index: Arc<dyn IndexStorage>,
-    policy: Arc<dyn PolicyStorage>,
-    embedder: Option<Arc<dyn TextEmbedder>>,
-    pipeline: IngestPipeline,
-    notify: Option<NotifyRuntime>,
+/// Spaces, models and channels built from one configuration revision.
+/// Replaced as a whole when the configuration changes; each request works on
+/// the snapshot it started with.
+pub(crate) struct Runtime {
+    pub(crate) revision: Revision,
+    pub(crate) settings: ServiceSettings,
+    pub(crate) spaces: BTreeMap<SpaceId, Arc<SpaceRepository>>,
+    pub(crate) profiles: BTreeMap<SpaceId, SpaceProfile>,
+    pub(crate) space_ids: Vec<SpaceId>,
+    pub(crate) embedder: Option<Arc<dyn TextEmbedder>>,
+    pub(crate) router: ModelRouter,
+    pub(crate) channels: BTreeMap<String, Arc<dyn DeliveryChannel>>,
+    /// Parts of the configuration that could not be put to use at startup.
+    pub(crate) problems: Vec<String>,
 }
 
-/// Reminder state and delivery, present when `[notify] db_path` is set.
+/// Core access-controlled operations shared by REST endpoints and MCP tools.
+pub struct MemoryService {
+    pub(crate) paths: StatePaths,
+    index: Arc<dyn IndexStorage>,
+    policy: Arc<dyn PolicyStorage>,
+    pub(crate) config_store: ConfigStore,
+    pipeline: IngestPipeline,
+    notify_store: Option<Arc<dyn NotifyStorage>>,
+    router_override: Option<ModelRouter>,
+    channel_overrides: BTreeMap<String, Arc<dyn DeliveryChannel>>,
+    runtime: std::sync::RwLock<Arc<Runtime>>,
+    reconfigure_lock: tokio::sync::Mutex<()>,
+    /// The revision in force; changes wake whoever waits on it (the scheduler).
+    revision_changes: tokio::sync::watch::Sender<i64>,
+}
+
+/// Reminder state and delivery for one request or tick.
 struct NotifyRuntime {
     store: Arc<dyn NotifyStorage>,
     channels: BTreeMap<String, Arc<dyn DeliveryChannel>>,
     settings: DeliverySettings,
-    tick_period: std::time::Duration,
 }
 
 /// What one scheduler tick did.
@@ -76,15 +101,83 @@ pub struct ReminderTickReport {
     pub delivery: DeliveryReport,
 }
 
+/// Replacements for configured parts, for tests and embedded use.
+#[derive(Default)]
+pub struct ServiceOptions {
+    /// Models to use instead of the configured ones.
+    pub router: Option<ModelRouter>,
+    /// Channels that replace configured ones of the same name.
+    pub channels: BTreeMap<String, Arc<dyn DeliveryChannel>>,
+}
+
+/// How [`build_runtime`] treats parts that fail: refuse the configuration
+/// (an admin change) or log and continue without them (startup, so a bad
+/// setting can still be fixed through the admin API).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Strictness {
+    Strict,
+    Lenient,
+}
+
+const SYSTEM_ACTOR: &str = "system";
+pub(crate) const BOOTSTRAP_ADMIN_ID: &str = "admin";
+const BOOTSTRAP_TOKEN_ID: &str = "admin";
+
 impl MemoryService {
-    pub async fn from_config(config: &ServerConfig) -> Result<Self, ServerError> {
-        let router = ModelRouter::from_config(&config.llm)
-            .map_err(|error| ServerError::Config(error.to_string()))?;
-        Self::from_config_with_models(config, router).await
+    /// Opens the service in `state_dir`. Its configuration lives in the
+    /// state's databases and changes only through the admin API. On first
+    /// start, creates an admin principal and writes its token to
+    /// `admin.token`; the returned path says when that happened.
+    pub async fn open(
+        state_dir: &Path,
+        options: ServiceOptions,
+    ) -> Result<(Self, Option<PathBuf>), ServerError> {
+        std::fs::create_dir_all(state_dir).map_err(|error| {
+            ServerError::Config(format!(
+                "cannot create state directory `{}`: {error}",
+                state_dir.display()
+            ))
+        })?;
+        let service = Self::assemble(StatePaths::in_directory(state_dir), options, None).await?;
+        let admin_token = service.ensure_admin().await?;
+        Ok((service, admin_token))
     }
 
-    /// Like [`Self::from_config`], with the models supplied by the caller
-    /// instead of built from `[llm]` (tests, embedded use).
+    /// Issues a fresh admin token into `admin.token`, creating an admin
+    /// principal if none is left. For recovery while the server is stopped.
+    pub async fn reset_admin_token(state_dir: &Path) -> Result<PathBuf, ServerError> {
+        let paths = StatePaths::in_directory(state_dir);
+        let policy = TursoPolicyStore::open(&paths.policy_db).await?;
+        policy.migrate().await?;
+        let admin_id = match policy
+            .list_principals()
+            .await?
+            .into_iter()
+            .find(|principal| principal.admin && principal.kind == PrincipalKind::User)
+        {
+            Some(principal) => principal.principal_id,
+            None => {
+                policy
+                    .upsert_principal(
+                        &Principal::new(BOOTSTRAP_ADMIN_ID, "Administrator", PrincipalKind::User)
+                            .with_admin(true),
+                    )
+                    .await?;
+                BOOTSTRAP_ADMIN_ID.to_owned()
+            }
+        };
+        write_admin_token(&policy, &paths.admin_token, &admin_id).await?;
+        Ok(paths.admin_token)
+    }
+
+    /// Opens the service from a [`ServerConfig`] (tests, embedding): its
+    /// access lists are loaded into the policy database and its settings
+    /// become the configuration revision in force.
+    pub async fn from_config(config: &ServerConfig) -> Result<Self, ServerError> {
+        Self::from_config_with_options(config, ServiceOptions::default()).await
+    }
+
+    /// Like [`Self::from_config`], with the models supplied by the caller.
     pub async fn from_config_with_models(
         config: &ServerConfig,
         router: ModelRouter,
@@ -93,119 +186,256 @@ impl MemoryService {
     }
 
     /// Like [`Self::from_config_with_models`]; `channels` replace configured
-    /// delivery channels of the same name (tests, custom channels).
+    /// delivery channels of the same name.
     pub async fn from_config_with_channels(
         config: &ServerConfig,
         router: ModelRouter,
         channels: BTreeMap<String, Arc<dyn DeliveryChannel>>,
     ) -> Result<Self, ServerError> {
-        config.validate()?;
+        Self::from_config_with_options(
+            config,
+            ServiceOptions {
+                router: Some(router),
+                channels,
+            },
+        )
+        .await
+    }
 
-        let policy_store = TursoPolicyStore::open(&config.policy_db_path).await?;
+    pub async fn from_config_with_options(
+        config: &ServerConfig,
+        options: ServiceOptions,
+    ) -> Result<Self, ServerError> {
+        config.validate()?;
+        Self::assemble(StatePaths::for_server_config(config), options, Some(config)).await
+    }
+
+    async fn assemble(
+        paths: StatePaths,
+        options: ServiceOptions,
+        seed: Option<&ServerConfig>,
+    ) -> Result<Self, ServerError> {
+        let master_key = MasterKey::load_or_create(&paths.master_key)?;
+        let config_store = ConfigStore::open(&paths.config_db, master_key).await?;
+        config_store.migrate().await?;
+
+        let policy_store = TursoPolicyStore::open(&paths.policy_db).await?;
         policy_store.migrate().await?;
 
-        for principal_cfg in &config.principals {
-            policy_store
-                .upsert_principal(&principal_cfg.to_principal())
-                .await?;
-        }
-        for membership_cfg in &config.memberships {
-            policy_store
-                .set_membership(
-                    &membership_cfg.space,
-                    &membership_cfg.principal,
-                    membership_cfg.role,
-                )
-                .await?;
-        }
-        for token_cfg in &config.tokens {
-            let resolved = token_cfg.resolve_new_token()?;
-            policy_store.sync_bootstrap_token(&resolved).await?;
-        }
-
-        let index_store: Arc<dyn IndexStorage> =
-            Arc::new(TursoIndex::open(&config.index_db_path).await?);
+        let index_store: Arc<dyn IndexStorage> = Arc::new(TursoIndex::open(&paths.index_db).await?);
         index_store.migrate().await?;
-        let embedder: Option<Arc<dyn TextEmbedder>> = router
-            .embedder()
-            .map(|model| Arc::new(IndexEmbedder::new(model)) as Arc<dyn TextEmbedder>);
 
-        let committer = config.committer();
-        let mut spaces = BTreeMap::new();
-        let mut profiles = BTreeMap::new();
-        for space_cfg in &config.spaces {
-            let repository = Arc::new(SpaceRepository::init_or_open(
-                &space_cfg.path,
-                committer.clone(),
-            )?);
-            let head_revision = repository.head_revision()?;
-            let needs_rebuild = match index_store.watermark(&space_cfg.id).await? {
-                Some(watermark) => watermark.head_revision != head_revision,
-                None => true,
-            };
-            if needs_rebuild {
-                index_store
-                    .rebuild_space(&space_cfg.id, &repository, embedder.as_deref())
-                    .await?;
-            }
-            spaces.insert(space_cfg.id.clone(), repository);
-            profiles.insert(
-                space_cfg.id.clone(),
-                SpaceProfile {
-                    sensitive: space_cfg.sensitive,
-                    owner_names: space_cfg.owner_names.clone(),
-                },
-            );
-        }
-
-        let raw_archive = match &config.raw_archive_path {
-            Some(path) => Some(Arc::new(RawArchive::open(path)?)),
-            None => None,
-        };
-        let pipeline = IngestPipeline::new(
-            raw_archive,
-            router,
-            index_store.clone(),
-            config.ingest.clone(),
-        );
-        let notify = match &config.notify.db_path {
+        let notify_store: Option<Arc<dyn NotifyStorage>> = match &paths.notify_db {
             Some(path) => {
                 let store = TursoNotifyStore::open(path).await?;
                 store.migrate().await?;
+                Some(Arc::new(store))
+            }
+            None => None,
+        };
+
+        if let Some(config) = seed {
+            import_access(&policy_store, config).await?;
+            if let Some(store) = &notify_store {
                 for preference in &config.notify.preferences {
                     store
                         .seed_preference(&preference.clone().normalize()?)
                         .await?;
                 }
-                let mut all_channels = build_channels(&config.notify.channels)?;
-                all_channels.extend(channels);
-                Some(NotifyRuntime {
-                    store: Arc::new(store),
-                    channels: all_channels,
-                    settings: config.notify.delivery_settings(),
-                    tick_period: std::time::Duration::from_secs(config.notify.tick_seconds),
-                })
             }
-            None => None,
+        }
+
+        let stored = config_store.latest::<ServiceSettings>().await?;
+        let stored = match (stored, seed) {
+            (Some(stored), None) => stored,
+            (stored, seed) => {
+                let settings = match seed {
+                    Some(config) => ServiceSettings::from_server_config(config),
+                    None => ServiceSettings {
+                        spaces: existing_space_repositories(&paths.spaces_dir),
+                        ..ServiceSettings::default()
+                    },
+                };
+                let unchanged = stored.as_ref().is_some_and(|stored| {
+                    serde_json::to_value(&stored.document).ok()
+                        == serde_json::to_value(&settings).ok()
+                });
+                match stored {
+                    Some(stored) if unchanged => stored,
+                    stored => {
+                        settings.validate(&paths)?;
+                        let revision = config_store
+                            .commit(ConfigChange {
+                                based_on: stored.map(|stored| stored.revision.revision),
+                                document: &settings,
+                                secrets: &BTreeMap::new(),
+                                actor: SYSTEM_ACTOR,
+                                summary: if seed.is_some() {
+                                    "Loaded from the server configuration"
+                                } else if settings.spaces.is_empty() {
+                                    "Initial configuration"
+                                } else {
+                                    "Initial configuration, adopting the repositories in `spaces/`"
+                                },
+                            })
+                            .await?;
+                        StoredConfiguration {
+                            revision,
+                            document: settings,
+                        }
+                    }
+                }
+            }
         };
 
-        let configured_space_ids = spaces.keys().cloned().collect();
+        let secrets = config_store.secrets().await?;
+        let runtime = build_runtime(
+            RuntimeInputs {
+                index: &index_store,
+                router_override: options.router.as_ref(),
+                channel_overrides: &options.channels,
+                strictness: Strictness::Lenient,
+            },
+            stored.revision,
+            stored.document,
+            &secrets,
+            None,
+        )
+        .await?;
+        for problem in &runtime.problems {
+            eprintln!("configuration problem: {problem}");
+        }
+
+        let raw_archive = match &paths.raw_archive {
+            Some(path) => Some(Arc::new(RawArchive::open(path)?)),
+            None => None,
+        };
+        let pipeline = IngestPipeline::new(
+            raw_archive,
+            runtime.router.clone(),
+            index_store.clone(),
+            runtime.settings.ingest.clone(),
+        );
+
         Ok(Self {
-            spaces,
-            profiles,
-            configured_space_ids,
+            paths,
             index: index_store,
             policy: Arc::new(policy_store),
-            embedder,
+            config_store,
             pipeline,
-            notify,
+            notify_store,
+            router_override: options.router,
+            channel_overrides: options.channels,
+            revision_changes: tokio::sync::watch::Sender::new(runtime.revision.revision),
+            runtime: std::sync::RwLock::new(Arc::new(runtime)),
+            reconfigure_lock: tokio::sync::Mutex::new(()),
         })
     }
 
-    /// How often the reminder scheduler should tick; `None` when reminders
-    /// are not configured.
+    /// On first start (no admin user yet), creates the `admin` principal and
+    /// writes a token covering every space and operation to `admin.token`.
+    async fn ensure_admin(&self) -> Result<Option<PathBuf>, ServerError> {
+        let has_admin = self
+            .policy
+            .list_principals()
+            .await?
+            .iter()
+            .any(|principal| principal.admin && principal.kind == PrincipalKind::User);
+        if has_admin {
+            return Ok(None);
+        }
+        self.policy
+            .upsert_principal(
+                &Principal::new(BOOTSTRAP_ADMIN_ID, "Administrator", PrincipalKind::User)
+                    .with_admin(true),
+            )
+            .await?;
+        write_admin_token(
+            self.policy.as_ref(),
+            &self.paths.admin_token,
+            BOOTSTRAP_ADMIN_ID,
+        )
+        .await?;
+        Ok(Some(self.paths.admin_token.clone()))
+    }
+
+    /// The configuration snapshot in force.
+    pub(crate) fn runtime(&self) -> Arc<Runtime> {
+        self.runtime.read().expect("runtime lock poisoned").clone()
+    }
+
+    /// Applies `change` to the settings in force, checks the result, builds
+    /// the spaces, models and channels it describes, and only then commits it
+    /// (with `secret_changes`) as a new revision and puts it in force. One
+    /// change at a time; requests keep running on the previous snapshot.
+    pub(crate) async fn reconfigure(
+        &self,
+        actor: &str,
+        summary: &str,
+        secret_changes: BTreeMap<String, SecretChange>,
+        change: impl FnOnce(&mut ServiceSettings) -> Result<(), ServerError>,
+    ) -> Result<Revision, ServerError> {
+        let _guard = self.reconfigure_lock.lock().await;
+        let current = self.runtime();
+        let mut settings = current.settings.clone();
+        change(&mut settings)?;
+        settings.validate(&self.paths)?;
+
+        let mut secrets = self.config_store.secrets().await?;
+        for (name, secret_change) in &secret_changes {
+            match secret_change {
+                SecretChange::Set(value) => {
+                    secrets.insert(name.clone(), value.clone());
+                }
+                SecretChange::Remove => {
+                    secrets.remove(name);
+                }
+            }
+        }
+        let mut next = build_runtime(
+            RuntimeInputs {
+                index: &self.index,
+                router_override: self.router_override.as_ref(),
+                channel_overrides: &self.channel_overrides,
+                strictness: Strictness::Strict,
+            },
+            current.revision.clone(),
+            settings,
+            &secrets,
+            Some(&current),
+        )
+        .await?;
+
+        let revision = self
+            .config_store
+            .commit(ConfigChange {
+                based_on: Some(current.revision.revision),
+                document: &next.settings,
+                secrets: &secret_changes,
+                actor,
+                summary,
+            })
+            .await?;
+        next.revision = revision.clone();
+        self.pipeline
+            .reconfigure(next.router.clone(), next.settings.ingest.clone());
+        *self.runtime.write().expect("runtime lock poisoned") = Arc::new(next);
+        self.revision_changes.send_replace(revision.revision);
+        Ok(revision)
+    }
+
+    /// Fires whenever a new configuration revision is put in force.
+    pub fn watch_revisions(&self) -> tokio::sync::watch::Receiver<i64> {
+        self.revision_changes.subscribe()
+    }
+
+    /// How often the reminder scheduler should tick now; `None` when
+    /// reminders are not available.
     pub fn reminder_tick_period(&self) -> Option<std::time::Duration> {
-        self.notify.as_ref().map(|runtime| runtime.tick_period)
+        self.notify_store.as_ref()?;
+        Some(std::time::Duration::from_secs(
+            self.runtime().settings.reminders.tick_seconds,
+        ))
     }
 
     pub fn policy(&self) -> &Arc<dyn PolicyStorage> {
@@ -216,8 +446,64 @@ impl MemoryService {
         &self.index
     }
 
-    pub fn space_repository(&self, space_id: &SpaceId) -> Option<&Arc<SpaceRepository>> {
-        self.spaces.get(space_id)
+    pub fn space_repository(&self, space_id: &SpaceId) -> Option<Arc<SpaceRepository>> {
+        self.runtime().spaces.get(space_id).cloned()
+    }
+
+    /// Describes the caller's token: principal, spaces with their role, and
+    /// the operations both the token and the role allow. Reveals nothing
+    /// about spaces the caller is not a member of.
+    pub async fn session(&self, raw_token: Option<&str>) -> Result<SessionView, ServerError> {
+        let authenticated = self
+            .policy
+            .authenticate(raw_token, Operation::Read, None, Some("session"))
+            .await?;
+        let principal_id = &authenticated.principal.principal_id;
+        let mut spaces = Vec::new();
+        for space_id in &self.runtime().space_ids {
+            if !authenticated.covers_space(space_id) {
+                continue;
+            }
+            let Some(role) = self.policy.get_membership(space_id, principal_id).await? else {
+                continue;
+            };
+            let operations = authenticated
+                .allowed_operations
+                .iter()
+                .copied()
+                .filter(|operation| role.allows(*operation))
+                .collect();
+            spaces.push(SessionSpaceView {
+                space_id: space_id.clone(),
+                role,
+                operations,
+            });
+        }
+        let is_admin = authenticated.principal.kind == PrincipalKind::User
+            && authenticated.principal.admin
+            && authenticated
+                .allowed_operations
+                .contains(&Operation::Administer);
+        let personal_operations = if authenticated.principal.kind == PrincipalKind::User {
+            authenticated
+                .allowed_operations
+                .iter()
+                .copied()
+                .filter(|operation| !operation.is_space_scoped())
+                .filter(|operation| *operation != Operation::Administer || is_admin)
+                .collect()
+        } else {
+            Default::default()
+        };
+        Ok(SessionView {
+            principal: authenticated.principal,
+            token_id: authenticated.token_id,
+            token_operations: authenticated.allowed_operations,
+            personal_operations,
+            spaces,
+            reminders_available: self.notify_store.is_some(),
+            admin: is_admin,
+        })
     }
 
     pub async fn search(
@@ -243,7 +529,7 @@ impl MemoryService {
             .authorize_spaces(
                 &authenticated,
                 explicit_spaces,
-                &self.configured_space_ids,
+                &self.runtime().space_ids,
                 Operation::Search,
                 Some(&target_summary),
             )
@@ -258,7 +544,10 @@ impl MemoryService {
             .clamp(1, MAX_SEARCH_LIMIT);
 
         // An unavailable embedder degrades search to lexical-only.
-        let query_embedding = match (&self.embedder, request.query.trim().is_empty()) {
+        let query_embedding = match (
+            self.runtime().embedder.clone(),
+            request.query.trim().is_empty(),
+        ) {
             (Some(provider), false) => provider.embed(&request.query).await.ok(),
             _ => None,
         };
@@ -304,7 +593,7 @@ impl MemoryService {
 
         let entry_path = EntryPath::new(raw_entry_path)?;
         let repository = self.require_space(&space_id)?;
-        let document = read_entry_or_index_file(repository, &entry_path)?;
+        let document = read_entry_or_index_file(&repository, &entry_path)?;
         let neighborhood = self.index.neighborhood(&space_id, &entry_path).await?;
 
         Ok(document_to_entry_view(
@@ -368,7 +657,7 @@ impl MemoryService {
             proposal.entry_type, proposal.title
         );
         let sources = proposal.sources.clone();
-        let target = self.space_target(&space_id, repository);
+        let target = self.space_target(&space_id, &repository);
         let report = self
             .pipeline
             .propose_batch(&target, &principal_id, vec![proposal], &commit_message)
@@ -420,7 +709,12 @@ impl MemoryService {
             ));
         }
         let repository = self.require_space(&space_id)?;
-        let profile = self.profiles.get(&space_id).cloned().unwrap_or_default();
+        let profile = self
+            .runtime()
+            .profiles
+            .get(&space_id)
+            .cloned()
+            .unwrap_or_default();
         let owner_names = if request.owner_names.is_empty() {
             profile.owner_names
         } else {
@@ -437,7 +731,7 @@ impl MemoryService {
         let report = self
             .pipeline
             .ingest_source(
-                &self.space_target(&space_id, repository),
+                &self.space_target(&space_id, &repository),
                 &authenticated.principal.principal_id,
                 source,
                 &IngestOptions {
@@ -525,7 +819,7 @@ impl MemoryService {
 
         let review = InboxReview {
             space_id,
-            repository,
+            repository: &repository,
             inbox_path,
             document,
             reviewer: authenticated.principal.principal_id,
@@ -871,7 +1165,7 @@ impl MemoryService {
             .authorize_spaces(
                 &authenticated,
                 requested_spaces,
-                &self.configured_space_ids,
+                &self.runtime().space_ids,
                 Operation::ListCommitments,
                 Some("type:commitment"),
             )
@@ -1019,7 +1313,7 @@ impl MemoryService {
         raw_token: Option<&str>,
     ) -> Result<NotificationPreferenceView, ServerError> {
         let (runtime, principal_id) = self.authorize_notifications(raw_token, None).await?;
-        self.preference_view(runtime, &principal_id).await
+        self.preference_view(&runtime, &principal_id).await
     }
 
     /// Applies the given changes to the caller's reminder settings.
@@ -1082,14 +1376,14 @@ impl MemoryService {
         if let Some(unknown) = preference
             .spaces
             .iter()
-            .find(|space_id| !self.spaces.contains_key(*space_id))
+            .find(|space_id| !self.runtime().spaces.contains_key(*space_id))
         {
             return Err(ServerError::BadRequest(format!(
                 "space `{unknown}` is not configured"
             )));
         }
         runtime.store.set_preference(&preference).await?;
-        self.preference_view(runtime, &principal_id).await
+        self.preference_view(&runtime, &principal_id).await
     }
 
     /// The caller's most recent reminders, newest first, limited to spaces
@@ -1119,7 +1413,7 @@ impl MemoryService {
             let readable = match readable_spaces.get(&space_id) {
                 Some(readable) => *readable,
                 None => {
-                    let readable = authenticated.allowed_spaces.contains(&space_id)
+                    let readable = authenticated.covers_space(&space_id)
                         && self
                             .member_may_list_commitments(&space_id, principal_id)
                             .await?;
@@ -1156,7 +1450,7 @@ impl MemoryService {
             if principal.kind != PrincipalKind::User {
                 continue;
             }
-            for space_id in &self.configured_space_ids {
+            for space_id in &self.runtime().space_ids {
                 if !preference.covers_space(space_id)
                     || !self
                         .member_may_list_commitments(space_id, &principal.principal_id)
@@ -1201,9 +1495,15 @@ impl MemoryService {
         })
     }
 
-    fn notify_runtime(&self) -> Result<&NotifyRuntime, ServerError> {
-        self.notify.as_ref().ok_or_else(|| {
-            ServerError::NotConfigured("reminders need `[notify] db_path`".to_owned())
+    fn notify_runtime(&self) -> Result<NotifyRuntime, ServerError> {
+        let store = self.notify_store.clone().ok_or_else(|| {
+            ServerError::NotConfigured("reminders need a notify database".to_owned())
+        })?;
+        let runtime = self.runtime();
+        Ok(NotifyRuntime {
+            store,
+            channels: runtime.channels.clone(),
+            settings: runtime.settings.reminders.delivery_settings(),
         })
     }
 
@@ -1211,7 +1511,7 @@ impl MemoryService {
         &self,
         raw_token: Option<&str>,
         target: Option<&str>,
-    ) -> Result<(&NotifyRuntime, String), ServerError> {
+    ) -> Result<(NotifyRuntime, String), ServerError> {
         let authenticated = self
             .policy
             .authenticate(raw_token, Operation::ManageNotifications, None, target)
@@ -1317,9 +1617,11 @@ impl MemoryService {
         Ok(authenticated)
     }
 
-    fn require_space(&self, space_id: &SpaceId) -> Result<&Arc<SpaceRepository>, ServerError> {
-        self.spaces
+    fn require_space(&self, space_id: &SpaceId) -> Result<Arc<SpaceRepository>, ServerError> {
+        self.runtime()
+            .spaces
             .get(space_id)
+            .cloned()
             .ok_or_else(|| ServerError::NotFound(format!("space `{space_id}` is not configured")))
     }
 
@@ -1332,6 +1634,7 @@ impl MemoryService {
             space_id,
             repository,
             sensitive: self
+                .runtime()
                 .profiles
                 .get(space_id)
                 .is_some_and(|profile| profile.sensitive),
@@ -1341,9 +1644,10 @@ impl MemoryService {
     /// Embeds documents before a commit; a failing embedder only costs the
     /// vectors (the entries stay lexically searchable until the next rebuild).
     async fn embed_documents(&self, documents: &[(EntryPath, Document)]) -> Vec<Option<Vec<f32>>> {
+        let embedder = self.runtime().embedder.clone();
         let mut embeddings = Vec::with_capacity(documents.len());
         for (_, document) in documents {
-            let vector = match &self.embedder {
+            let vector = match &embedder {
                 Some(provider) => {
                     let input = format!(
                         "{}\n\n{}",
@@ -1579,4 +1883,229 @@ fn extract_date(frontmatter: &Frontmatter, key: &str) -> Option<NaiveDate> {
         .get(key)
         .and_then(YamlValue::as_str)
         .and_then(|raw| NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok())
+}
+
+/// Loads a [`ServerConfig`]'s principals, memberships and tokens into the
+/// policy database. Tokens keep an earlier revocation.
+async fn import_access(
+    policy: &dyn PolicyStorage,
+    config: &ServerConfig,
+) -> Result<(), ServerError> {
+    for principal in &config.principals {
+        policy.upsert_principal(&principal.to_principal()).await?;
+    }
+    for membership in &config.memberships {
+        policy
+            .set_membership(&membership.space, &membership.principal, membership.role)
+            .await?;
+    }
+    for token in &config.tokens {
+        policy
+            .sync_bootstrap_token(&token.resolve_new_token()?)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Issues the `admin` token for `principal_id` (every space, every
+/// operation) and writes its secret to `path`, readable by the owner and
+/// group only.
+async fn write_admin_token(
+    policy: &dyn PolicyStorage,
+    path: &Path,
+    principal_id: &str,
+) -> Result<(), ServerError> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let secret = generate_token_secret()?;
+    let token = NewToken::from_raw_secret(
+        BOOTSTRAP_TOKEN_ID,
+        &secret,
+        principal_id,
+        std::collections::BTreeSet::new(),
+        Operation::all(),
+    )?
+    .with_all_spaces(true)
+    .with_description("Admin token from admin.token");
+
+    let temporary = path.with_extension("token.tmp");
+    let write = || -> std::io::Result<()> {
+        let _ = std::fs::remove_file(&temporary);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o640)
+            .open(&temporary)?;
+        writeln!(file, "{secret}")?;
+        file.sync_all()?;
+        // Explicitly, as the service umask would drop the group bit.
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o640))?;
+        std::fs::rename(&temporary, path)
+    };
+    write().map_err(|error| {
+        ServerError::Config(format!(
+            "cannot write the admin token to `{}`: {error}",
+            path.display()
+        ))
+    })?;
+    policy.issue_token(&token).await?;
+    Ok(())
+}
+
+struct RuntimeInputs<'a> {
+    index: &'a Arc<dyn IndexStorage>,
+    router_override: Option<&'a ModelRouter>,
+    channel_overrides: &'a BTreeMap<String, Arc<dyn DeliveryChannel>>,
+    strictness: Strictness,
+}
+
+/// The embedding route and its provider: when they change, stored vectors
+/// no longer match new ones and every space is indexed again.
+fn embedder_signature(settings: &ServiceSettings) -> Option<(TaskRoute, Option<ProviderConfig>)> {
+    let route = settings.llm.tasks.embed.clone()?;
+    let provider = settings.llm.providers.get(&route.provider).cloned();
+    Some((route, provider))
+}
+
+/// Opens the spaces, models and channels `settings` describes, reusing
+/// repositories from `previous` that did not move, and brings the index up
+/// to date for each space.
+async fn build_runtime(
+    inputs: RuntimeInputs<'_>,
+    revision: Revision,
+    settings: ServiceSettings,
+    secrets: &BTreeMap<String, String>,
+    previous: Option<&Runtime>,
+) -> Result<Runtime, ServerError> {
+    let strict = inputs.strictness == Strictness::Strict;
+    let mut problems = Vec::new();
+    let resolved = settings.with_secrets(secrets);
+
+    let router = match inputs.router_override {
+        Some(router) => router.clone(),
+        None => match ModelRouter::from_config(&resolved.llm) {
+            Ok(router) => router,
+            Err(error) if !strict => {
+                problems.push(format!("models: {error}"));
+                ModelRouter::default()
+            }
+            Err(error) => return Err(ServerError::BadRequest(format!("models: {error}"))),
+        },
+    };
+    let embedder: Option<Arc<dyn TextEmbedder>> = router
+        .embedder()
+        .map(|model| Arc::new(IndexEmbedder::new(model)) as Arc<dyn TextEmbedder>);
+    let embedder_changed = previous.is_some_and(|previous| {
+        embedder_signature(&previous.settings) != embedder_signature(&settings)
+    });
+
+    let committer = settings.committer();
+    let mut spaces = BTreeMap::new();
+    let mut profiles = BTreeMap::new();
+    for space in &settings.spaces {
+        let reused = previous
+            .filter(|previous| {
+                previous.settings.committer_name == settings.committer_name
+                    && previous.settings.committer_email == settings.committer_email
+            })
+            .filter(|previous| {
+                previous
+                    .settings
+                    .space(space.id.as_str())
+                    .is_some_and(|old| old.path == space.path)
+            })
+            .and_then(|previous| previous.spaces.get(&space.id).cloned());
+        let repository = match reused {
+            Some(repository) => repository,
+            None => match SpaceRepository::init_or_open(&space.path, committer.clone()) {
+                Ok(repository) => Arc::new(repository),
+                Err(error) if !strict => {
+                    problems.push(format!("space `{}`: {error}", space.id));
+                    continue;
+                }
+                Err(error) => {
+                    return Err(ServerError::BadRequest(format!(
+                        "space `{}`: {error}",
+                        space.id
+                    )));
+                }
+            },
+        };
+        let head_revision = repository.head_revision()?;
+        let needs_rebuild = embedder_changed
+            || match inputs.index.watermark(&space.id).await? {
+                Some(watermark) => watermark.head_revision != head_revision,
+                None => true,
+            };
+        if needs_rebuild {
+            inputs
+                .index
+                .rebuild_space(&space.id, &repository, embedder.as_deref())
+                .await?;
+        }
+        spaces.insert(space.id.clone(), repository);
+        profiles.insert(
+            space.id.clone(),
+            SpaceProfile {
+                sensitive: space.sensitive,
+                owner_names: space.owner_names.clone(),
+            },
+        );
+    }
+
+    let mut channels = BTreeMap::new();
+    for channel in &resolved.reminders.channels {
+        match channel.build() {
+            Ok(built) => {
+                channels.insert(channel.name.clone(), built);
+            }
+            Err(error) if !strict => problems.push(format!("channel `{}`: {error}", channel.name)),
+            Err(error) => {
+                return Err(ServerError::BadRequest(format!(
+                    "channel `{}`: {error}",
+                    channel.name
+                )));
+            }
+        }
+    }
+    for (name, channel) in inputs.channel_overrides {
+        channels.insert(name.clone(), channel.clone());
+    }
+
+    Ok(Runtime {
+        revision,
+        space_ids: spaces.keys().cloned().collect(),
+        settings,
+        spaces,
+        profiles,
+        embedder,
+        router,
+        channels,
+        problems,
+    })
+}
+
+/// Git repositories already in the spaces directory, as spaces: a state
+/// directory from before configuration lived in the database keeps its
+/// spaces (their memberships are still in the policy database).
+fn existing_space_repositories(spaces_dir: &Path) -> Vec<crate::config::SpaceConfig> {
+    let Ok(entries) = fs::read_dir(spaces_dir) else {
+        return Vec::new();
+    };
+    let mut spaces: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().join(".git").exists())
+        .filter_map(|entry| {
+            let space_id = SpaceId::new(entry.file_name().to_str()?).ok()?;
+            Some(crate::config::SpaceConfig {
+                id: space_id,
+                path: entry.path(),
+                sensitive: false,
+                owner_names: Vec::new(),
+            })
+        })
+        .collect();
+    spaces.sort_by(|left, right| left.id.cmp(&right.id));
+    spaces
 }

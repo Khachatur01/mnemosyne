@@ -71,6 +71,9 @@ pub struct ProviderConfig {
     /// File holding the API key (sops-nix / agenix secrets).
     #[serde(default)]
     pub api_key_file: Option<PathBuf>,
+    /// API key from the secret store; set at runtime, never serialized.
+    #[serde(skip)]
+    pub api_key: Option<String>,
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
     /// Retries for timeouts, connection errors, HTTP 408/429 and 5xx.
@@ -90,6 +93,7 @@ impl ProviderConfig {
             base_url: None,
             api_key_env: None,
             api_key_file: None,
+            api_key: None,
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
             max_retries: DEFAULT_MAX_RETRIES,
             server_fallbacks: true,
@@ -98,6 +102,9 @@ impl ProviderConfig {
 
     /// Reads the API key from the configured source, if any.
     pub fn resolve_api_key(&self, provider_name: &str) -> Result<Option<String>, LlmError> {
+        if let Some(api_key) = &self.api_key {
+            return Ok(Some(api_key.clone()));
+        }
         match (&self.api_key_env, &self.api_key_file) {
             (Some(_), Some(_)) => Err(LlmError::Config(format!(
                 "provider `{provider_name}` sets both `api_key_env` and `api_key_file`"
@@ -144,6 +151,18 @@ impl TaskRoutes {
             LlmTask::Sensitive => self.sensitive.as_ref(),
             LlmTask::ConflictCheck => self.conflict_check.as_ref(),
         }
+    }
+
+    /// Routes `task` to `route`, or leaves it unrouted with `None`.
+    pub fn set(&mut self, task: LlmTask, route: Option<TaskRoute>) {
+        let slot = match task {
+            LlmTask::Extract => &mut self.extract,
+            LlmTask::Embed => &mut self.embed,
+            LlmTask::Summarize => &mut self.summarize,
+            LlmTask::Sensitive => &mut self.sensitive,
+            LlmTask::ConflictCheck => &mut self.conflict_check,
+        };
+        *slot = route;
     }
 }
 

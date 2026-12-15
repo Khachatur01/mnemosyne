@@ -57,6 +57,9 @@ pub struct Principal {
     pub principal_id: String,
     pub display_name: String,
     pub kind: PrincipalKind,
+    /// May change server configuration and access (users only).
+    #[serde(default)]
+    pub admin: bool,
 }
 
 impl Principal {
@@ -69,7 +72,13 @@ impl Principal {
             principal_id: principal_id.into(),
             display_name: display_name.into(),
             kind,
+            admin: false,
         }
+    }
+
+    pub fn with_admin(mut self, admin: bool) -> Self {
+        self.admin = admin;
+        self
     }
 }
 
@@ -88,6 +97,10 @@ pub enum Operation {
     /// Read and change one's own reminder settings and reminders. Not tied
     /// to a space: checked against the token scope only.
     ManageNotifications,
+    /// Change server configuration and access: spaces, models, reminder
+    /// channels, principals, memberships and tokens. Only for user
+    /// principals marked admin; not tied to a space.
+    Administer,
 }
 
 impl Operation {
@@ -101,6 +114,7 @@ impl Operation {
             Self::UpdateCommitment => "update_commitment",
             Self::ManageSpace => "manage_space",
             Self::ManageNotifications => "manage_notifications",
+            Self::Administer => "administer",
         }
     }
 
@@ -114,6 +128,7 @@ impl Operation {
             Self::UpdateCommitment,
             Self::ManageSpace,
             Self::ManageNotifications,
+            Self::Administer,
         ])
     }
 
@@ -146,6 +161,13 @@ impl Operation {
             Self::ManageNotifications,
         ])
     }
+
+    /// Whether the operation acts inside a space and so needs a membership
+    /// role; personal and server operations are checked by token scope and
+    /// principal instead.
+    pub fn is_space_scoped(self) -> bool {
+        !matches!(self, Self::ManageNotifications | Self::Administer)
+    }
 }
 
 impl fmt::Display for Operation {
@@ -167,6 +189,7 @@ impl FromStr for Operation {
             "update_commitment" => Ok(Self::UpdateCommitment),
             "manage_notifications" => Ok(Self::ManageNotifications),
             "manage_space" => Ok(Self::ManageSpace),
+            "administer" => Ok(Self::Administer),
             other => Err(PolicyError::UnknownOperation(other.to_owned())),
         }
     }
@@ -193,6 +216,9 @@ impl SpaceRole {
     }
 
     pub fn allows(self, operation: Operation) -> bool {
+        if !operation.is_space_scoped() {
+            return false;
+        }
         match self {
             Self::Owner => true,
             Self::Editor => matches!(
@@ -237,6 +263,13 @@ impl FromStr for SpaceRole {
             other => Err(PolicyError::UnknownRole(other.to_owned())),
         }
     }
+}
+
+/// A new random bearer secret: `mem_` and 64 hex digits (256 bits).
+pub fn generate_token_secret() -> Result<String, PolicyError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| PolicyError::Random(error.to_string()))?;
+    Ok(format!("mem_{}", encode_hex_lower(&bytes)))
 }
 
 /// Computes the lowercase SHA-256 hex digest of a raw bearer token secret.
@@ -290,6 +323,8 @@ pub struct NewToken {
     pub principal_id: String,
     pub description: Option<String>,
     pub allowed_spaces: BTreeSet<SpaceId>,
+    /// Covers every space the principal is a member of, including later ones.
+    pub all_spaces: bool,
     pub allowed_operations: BTreeSet<Operation>,
 }
 
@@ -312,6 +347,7 @@ impl NewToken {
             principal_id: principal_id.into(),
             description: None,
             allowed_spaces,
+            all_spaces: false,
             allowed_operations,
         })
     }
@@ -334,12 +370,18 @@ impl NewToken {
             principal_id: principal_id.into(),
             description: None,
             allowed_spaces,
+            all_spaces: false,
             allowed_operations,
         })
     }
 
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    pub fn with_all_spaces(mut self, all_spaces: bool) -> Self {
+        self.all_spaces = all_spaces;
         self
     }
 }
@@ -351,6 +393,8 @@ pub struct TokenMetadata {
     pub principal_id: String,
     pub description: Option<String>,
     pub allowed_spaces: BTreeSet<SpaceId>,
+    #[serde(default)]
+    pub all_spaces: bool,
     pub allowed_operations: BTreeSet<Operation>,
     pub created_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -368,7 +412,24 @@ pub struct AuthenticatedToken {
     pub token_id: String,
     pub principal: Principal,
     pub allowed_spaces: BTreeSet<SpaceId>,
+    pub all_spaces: bool,
     pub allowed_operations: BTreeSet<Operation>,
+}
+
+impl AuthenticatedToken {
+    /// Whether the token scope includes `space_id` (membership is checked separately).
+    pub fn covers_space(&self, space_id: &SpaceId) -> bool {
+        self.all_spaces || self.allowed_spaces.contains(space_id)
+    }
+}
+
+/// A principal's role in one space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceMembership {
+    pub space_id: SpaceId,
+    pub principal_id: String,
+    pub role: SpaceRole,
+    pub granted_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +479,7 @@ pub enum DenialReason {
     NoSpaceMembership,
     InsufficientRole,
     NotAUser,
+    NotAnAdmin,
 }
 
 impl DenialReason {
@@ -433,6 +495,7 @@ impl DenialReason {
             Self::NoSpaceMembership => "no_space_membership",
             Self::InsufficientRole => "insufficient_role",
             Self::NotAUser => "not_a_user",
+            Self::NotAnAdmin => "not_an_admin",
         }
     }
 }
@@ -554,9 +617,29 @@ pub trait PolicyStorage: Send + Sync {
 
     fn record_audit<'a>(&'a self, event: &'a NewAuditEvent) -> BoxPolicyFuture<'a, ()>;
 
+    /// Every principal, ordered by id.
+    fn list_principals(&self) -> BoxPolicyFuture<'_, Vec<Principal>>;
+
+    /// Deletes a principal with its memberships and revokes its tokens, in
+    /// one transaction. Returns `false` if it did not exist.
+    fn delete_principal<'a>(&'a self, principal_id: &'a str) -> BoxPolicyFuture<'a, bool>;
+
+    /// Memberships, optionally of one space, ordered by space then principal.
+    fn list_memberships<'a>(
+        &'a self,
+        space_id: Option<&'a SpaceId>,
+    ) -> BoxPolicyFuture<'a, Vec<SpaceMembership>>;
+
+    /// Removes every membership of a space; returns how many there were.
+    fn remove_space_memberships<'a>(&'a self, space_id: &'a SpaceId) -> BoxPolicyFuture<'a, usize>;
+
+    /// Metadata of every token, revoked ones included, ordered by id.
+    fn list_tokens(&self) -> BoxPolicyFuture<'_, Vec<TokenMetadata>>;
+
     /// Authorizes a user's operation on their own data, outside any space
     /// (such as reminder settings): the token scope must include `operation`
-    /// and the principal must be a user, not an agent. Audited either way.
+    /// and the principal must be a user, not an agent. `administer` also
+    /// needs an admin principal. Audited either way.
     fn authorize_personal<'a>(
         &'a self,
         authenticated: &'a AuthenticatedToken,
@@ -568,6 +651,8 @@ pub trait PolicyStorage: Send + Sync {
                 Some(DenialReason::OperationNotInTokenScope)
             } else if authenticated.principal.kind != PrincipalKind::User {
                 Some(DenialReason::NotAUser)
+            } else if operation == Operation::Administer && !authenticated.principal.admin {
+                Some(DenialReason::NotAnAdmin)
             } else {
                 None
             };
@@ -603,8 +688,14 @@ mod tests {
     #[test]
     fn role_capability_matrix_enforces_principle_of_least_privilege() {
         for operation in Operation::all() {
-            assert!(SpaceRole::Owner.allows(operation));
+            assert_eq!(
+                SpaceRole::Owner.allows(operation),
+                operation.is_space_scoped(),
+                "{operation}"
+            );
         }
+        assert!(!SpaceRole::Owner.allows(Operation::Administer));
+        assert!(!SpaceRole::Owner.allows(Operation::ManageNotifications));
 
         assert!(SpaceRole::Editor.allows(Operation::ReviewInbox));
         assert!(SpaceRole::Editor.allows(Operation::WriteInbox));

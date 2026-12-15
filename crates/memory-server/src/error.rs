@@ -1,6 +1,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use memory_config::ConfigError;
 use memory_core::{LifecycleError, SpaceIdError};
 use memory_index::IndexError;
 use memory_ingest::IngestError;
@@ -52,6 +53,18 @@ pub enum ServerError {
 
     #[error("{0}")]
     Notify(NotifyError),
+
+    #[error("{0}")]
+    Configuration(ConfigError),
+}
+
+impl From<ConfigError> for ServerError {
+    fn from(error: ConfigError) -> Self {
+        match error {
+            ConfigError::Conflict { .. } => Self::Conflict(error.to_string()),
+            other => Self::Configuration(other),
+        }
+    }
 }
 
 impl From<LlmError> for ServerError {
@@ -106,9 +119,11 @@ impl ServerError {
             | Self::InvalidSpaceId(_)
             | Self::BadRequest(_)
             | Self::Okf(_) => (StatusCode::BAD_REQUEST, "bad_request"),
-            Self::Store(_) | Self::Index(_) | Self::Config(_) | Self::Notify(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
-            }
+            Self::Store(_)
+            | Self::Index(_)
+            | Self::Config(_)
+            | Self::Notify(_)
+            | Self::Configuration(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
             Self::NotConfigured(_) => (StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
             Self::Llm(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
         }

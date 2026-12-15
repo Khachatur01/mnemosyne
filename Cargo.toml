@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/memory-core",
+  "crates/memory-config",
   "crates/memory-okf",
   "crates/memory-store",
   "crates/memory-index",
@@ -10,6 +11,7 @@ members = [
   "crates/memory-policy",
   "crates/memory-server",
   "crates/memory-cli",
+  "crates/memory-web",
 ]
 resolver = "3"
 
@@ -19,11 +21,13 @@ license = "MIT OR Apache-2.0"
 version = "0.1.0"
 
 [workspace.dependencies]
+aes-gcm = "0.10"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 git2 = { version = "0.20", default-features = false }
+getrandom = "0.3"
 proptest = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -38,6 +42,7 @@ toml = "0.8"
 turso = { version = "0.8.4", default-features = false }
 
 memory-core = { path = "crates/memory-core" }
+memory-config = { path = "crates/memory-config" }
 memory-okf = { path = "crates/memory-okf" }
 memory-store = { path = "crates/memory-store" }
 memory-index = { path = "crates/memory-index" }
@@ -47,3 +52,4 @@ memory-notify = { path = "crates/memory-notify" }
 memory-policy = { path = "crates/memory-policy" }
 memory-server = { path = "crates/memory-server" }
 memory-cli = { path = "crates/memory-cli" }
+memory-web = { path = "crates/memory-web" }

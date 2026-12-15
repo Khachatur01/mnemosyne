@@ -1,4 +1,5 @@
-# Production Nix package building the `memory-server` daemon and `memory-cli` client.
+# Production Nix package: the `memory-server` daemon, the `memory-cli` client
+# and the optional `memory-web` UI.
 {
   lib,
   pkgs,
@@ -37,13 +38,15 @@ rustPlatform.buildRustPackage {
     "memory-server"
     "--package"
     "memory-cli"
+    "--package"
+    "memory-web"
   ];
 
   # Formatting, clippy, and workspace tests run in `deploy/workspace-check.nix`.
   doCheck = false;
 
   meta = {
-    description = "Always-on OKF-in-git memory and knowledge-sharing service (REST + MCP)";
+    description = "Always-on OKF-in-git memory and knowledge-sharing service (REST + MCP, CLI, web UI)";
     mainProgram = "memory-server";
   };
 }

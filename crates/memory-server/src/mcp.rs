@@ -14,6 +14,7 @@ use memory_policy::Operation;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::admin::{AdminAction, AuditLogQueryParams, HistoryQueryParams};
 use crate::api_types::{
     CompleteCommitmentRequest, IngestRequest, ListCommitmentsOptions, ReviewDecision,
     ReviewInboxRequest, SearchRequest, WriteInboxRequest,
@@ -588,6 +589,38 @@ async fn handle_tool_call(
                 }
             }
         }
+        "admin_overview" => {
+            let overview = service.admin_overview(raw_token).await?;
+            Ok(serde_json::to_value(overview).expect("serializable AdminOverview"))
+        }
+        "administer" => {
+            let action: AdminAction =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
+                    McpCallFailure::InvalidParams(format!(
+                        "invalid `administer` arguments: {error}"
+                    ))
+                })?;
+            let outcome = service.administer(raw_token, action).await?;
+            Ok(serde_json::to_value(outcome).expect("serializable AdminOutcome"))
+        }
+        "admin_history" => {
+            let args: HistoryQueryParams =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
+                    McpCallFailure::InvalidParams(format!(
+                        "invalid `admin_history` arguments: {error}"
+                    ))
+                })?;
+            let revisions = service.admin_history(raw_token, args.limit).await?;
+            Ok(json!({ "revisions": revisions }))
+        }
+        "audit_log" => {
+            let args: AuditLogQueryParams =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
+                    McpCallFailure::InvalidParams(format!("invalid `audit_log` arguments: {error}"))
+                })?;
+            let events = service.admin_audit_log(raw_token, args).await?;
+            Ok(json!({ "events": events }))
+        }
         unknown => Err(McpCallFailure::UnknownTool(unknown.to_owned())),
     }
 }
@@ -710,6 +743,46 @@ fn tool_definitions() -> Value {
                     "stale_after": { "type": "string", "format": "date", "description": "Optional edited `YYYY-MM-DD` staleness date." }
                 },
                 "required": ["space", "action"]
+            }
+        },
+        {
+            "name": "admin_overview",
+            "description": "Admins only: the configuration in force (spaces, model providers and task routes, reminder channels and schedule, ingest thresholds, git identity), principals, memberships, tokens (never secrets), stored secret names and the vocabularies the `administer` tool accepts.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "administer",
+            "description": "Admins only: make one change; it takes effect at once, without a restart. `action` picks the change and the other fields are its arguments:\n- put_space {space_id, path?, sensitive?, owner_names?, owner?}: add a space (git repository, created if missing; owner defaults to you) or change one.\n- remove_space {space_id}: detach it (the repository stays on disk).\n- put_principal {principal_id, display_name, kind: user|agent, admin?}; remove_principal {principal_id}.\n- set_membership {space_id, principal_id, role: owner|editor|reader|agent-only}; remove_membership {space_id, principal_id}.\n- issue_token {principal_id, operations[], spaces[] | all_spaces: true, token_id?, description?}: the secret is returned once.\n- revoke_token {token_id}.\n- put_model_provider {name, kind: anthropic|openai-compatible|hashing, base_url?, timeout_seconds?, max_retries?, server_fallbacks?, api_key?: {\"set\": \"...\"} | \"clear\"}; remove_model_provider {name}.\n- route_task {task: extract|embed|summarize|sensitive|conflict_check, route: {provider, model, max_tokens?, effort?, dimensions?} | null}.\n- put_channel {name, kind: log|webhook, url?, timeout_seconds?, bearer_token?: {\"set\": \"...\"} | \"clear\"}; remove_channel {name}.\n- set_reminder_schedule {tick_seconds?, max_attempts?, max_delivery_age_hours?}.\n- set_ingest_settings {settings: {max_part_chars, max_parts, max_source_bytes, duplicate_similarity, related_similarity, max_neighbors, min_confidence}}.\n- set_committer {name, email}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["put_space", "remove_space", "put_principal", "remove_principal", "set_membership", "remove_membership", "issue_token", "revoke_token", "put_model_provider", "remove_model_provider", "route_task", "put_channel", "remove_channel", "set_reminder_schedule", "set_ingest_settings", "set_committer"]
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": true
+            }
+        },
+        {
+            "name": "admin_history",
+            "description": "Admins only: configuration revisions, newest first, with who made each and why.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "limit": { "type": "integer", "minimum": 1 } }
+            }
+        },
+        {
+            "name": "audit_log",
+            "description": "Admins only: the security audit log (allowed and denied requests), newest first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "space": { "type": "string" },
+                    "outcome": { "type": "string", "enum": ["allowed", "denied"] }
+                }
             }
         }
     ])

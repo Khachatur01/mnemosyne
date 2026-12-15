@@ -1,22 +1,29 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use tokio::time::MissedTickBehavior;
 
 use crate::service::MemoryService;
 
-/// Runs a reminder tick every `[notify] tick_seconds` until the task is
-/// dropped. Returns at once when reminders are not configured. A failed tick
-/// is logged and the next one tries again; delivery state lives in the notify
-/// database, so nothing is lost or sent twice across ticks or restarts.
+/// Runs reminder ticks until the task is dropped, waiting the configured
+/// `tick_seconds` between them. A configuration change cuts the wait short,
+/// so a new schedule applies at once. Returns when reminders are not
+/// available. A failed tick is logged and the next one tries again; delivery
+/// state lives in the notify database, so nothing is lost or sent twice.
 pub async fn run_reminder_scheduler(service: Arc<MemoryService>) {
-    let Some(period) = service.reminder_tick_period() else {
-        return;
-    };
-    let mut interval = tokio::time::interval(period);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut revisions = service.watch_revisions();
     loop {
-        interval.tick().await;
+        let Some(period) = service.reminder_tick_period() else {
+            return;
+        };
+        tokio::select! {
+            () = tokio::time::sleep(period) => {}
+            changed = revisions.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                continue;
+            }
+        }
         match service.run_reminder_tick(Utc::now()).await {
             Ok(report) => {
                 let delivery = &report.delivery;

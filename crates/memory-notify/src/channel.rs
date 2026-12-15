@@ -205,6 +205,9 @@ pub struct ChannelConfig {
     /// File holding a bearer token for the webhook (sops-nix / agenix).
     #[serde(default)]
     pub bearer_token_file: Option<PathBuf>,
+    /// Bearer token from the secret store; set at runtime, never serialized.
+    #[serde(skip)]
+    pub bearer_token: Option<String>,
     #[serde(default = "default_webhook_timeout_seconds")]
     pub timeout_seconds: u64,
 }
@@ -228,6 +231,9 @@ impl ChannelConfig {
     }
 
     fn resolve_bearer_token(&self) -> Result<Option<String>, NotifyError> {
+        if let Some(token) = &self.bearer_token {
+            return Ok(Some(token.clone()));
+        }
         match (&self.bearer_token_env, &self.bearer_token_file) {
             (Some(_), Some(_)) => Err(NotifyError::Config(format!(
                 "channel `{}`: set `bearer_token_env` or `bearer_token_file`, not both",

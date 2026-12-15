@@ -355,6 +355,32 @@ pub struct CliNotificationPreferenceView {
     pub available_channels: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliPrincipal {
+    pub principal_id: String,
+    pub display_name: String,
+    /// `user` or `agent`.
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliSessionSpace {
+    pub space_id: SpaceId,
+    pub role: String,
+    pub operations: Vec<String>,
+}
+
+/// Who the token belongs to and what it may do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliSessionView {
+    pub principal: CliPrincipal,
+    pub token_id: String,
+    pub token_operations: Vec<String>,
+    pub personal_operations: Vec<String>,
+    pub spaces: Vec<CliSessionSpace>,
+    pub reminders_available: bool,
+}
+
 /// Changes to reminder settings; `None` keeps the current value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliNotificationPreferenceUpdate {
@@ -579,6 +605,17 @@ impl MemoryRestClient {
         decode_json_response(response).await
     }
 
+    pub async fn session(&self) -> Result<CliSessionView, CliError> {
+        let endpoint = format!("{}/v1/session", self.base_url);
+        let response = self
+            .http
+            .get(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
     pub async fn notification_preferences(
         &self,
     ) -> Result<CliNotificationPreferenceView, CliError> {
@@ -621,6 +658,67 @@ impl MemoryRestClient {
             .get(endpoint)
             .bearer_auth(&self.bearer_token)
             .query(&query_pairs)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Admins only: configuration, principals, memberships and tokens.
+    pub async fn admin_overview(&self) -> Result<serde_json::Value, CliError> {
+        self.admin_get("/v1/admin", &[]).await
+    }
+
+    /// Admins only: one change, as `{"action": "...", ...}` (see `POST /v1/admin/actions`).
+    pub async fn administer(
+        &self,
+        action: &serde_json::Value,
+    ) -> Result<serde_json::Value, CliError> {
+        let endpoint = format!("{}/v1/admin/actions", self.base_url);
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(action)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Admins only: configuration revisions, newest first.
+    pub async fn admin_history(&self, limit: Option<usize>) -> Result<serde_json::Value, CliError> {
+        let query: Vec<(&str, String)> = limit
+            .map(|limit| ("limit", limit.to_string()))
+            .into_iter()
+            .collect();
+        self.admin_get("/v1/admin/history", &query).await
+    }
+
+    /// Admins only: the audit log, newest first; `outcome` is `allowed` or `denied`.
+    pub async fn admin_audit(
+        &self,
+        limit: Option<usize>,
+        outcome: Option<&str>,
+    ) -> Result<serde_json::Value, CliError> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(limit) = limit {
+            query.push(("limit", limit.to_string()));
+        }
+        if let Some(outcome) = outcome {
+            query.push(("outcome", outcome.to_owned()));
+        }
+        self.admin_get("/v1/admin/audit", &query).await
+    }
+
+    async fn admin_get(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<serde_json::Value, CliError> {
+        let response = self
+            .http
+            .get(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .query(query)
             .send()
             .await?;
         decode_json_response(response).await

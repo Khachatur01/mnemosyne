@@ -7,12 +7,15 @@ use axum::{Json, Router};
 use memory_core::SpaceId;
 use serde_json::json;
 
+use crate::admin::{
+    AdminAction, AdminOutcome, AdminOverview, AuditLogQueryParams, HistoryQueryParams,
+};
 use crate::api_types::{
     CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse, EntryView,
     IngestRequest, IngestResponse, ListCommitmentsResponse, ListInboxResponse,
     ListRemindersResponse, NotificationPreferenceUpdate, NotificationPreferenceView,
     ProposalOutcome, RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse, SearchRequest,
-    SearchResponse, WriteInboxRequest, WriteInboxResponse,
+    SearchResponse, SessionView, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::error::ServerError;
 use crate::service::MemoryService;
@@ -31,6 +34,7 @@ pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
 pub fn rest_routes() -> Router<Arc<MemoryService>> {
     Router::new()
         .route("/healthz", get(health_check))
+        .route("/v1/session", get(handle_session))
         .route("/v1/search", post(handle_search))
         .route(
             "/v1/spaces/{space_id}/entries/{*entry_path}",
@@ -59,10 +63,22 @@ pub fn rest_routes() -> Router<Arc<MemoryService>> {
             get(handle_get_preferences).put(handle_update_preferences),
         )
         .route("/v1/reminders", get(handle_list_reminders))
+        .route("/v1/admin", get(handle_admin_overview))
+        .route("/v1/admin/actions", post(handle_admin_action))
+        .route("/v1/admin/history", get(handle_admin_history))
+        .route("/v1/admin/audit", get(handle_admin_audit))
 }
 
 async fn health_check() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok" }))
+}
+
+async fn handle_session(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+) -> Result<Json<SessionView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.session(token).await?))
 }
 
 async fn handle_search(
@@ -219,4 +235,41 @@ async fn handle_list_reminders(
 ) -> Result<Json<ListRemindersResponse>, ServerError> {
     let token = extract_bearer_token(&headers);
     Ok(Json(service.list_reminders(token, params.limit).await?))
+}
+
+async fn handle_admin_overview(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+) -> Result<Json<AdminOverview>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.admin_overview(token).await?))
+}
+
+async fn handle_admin_action(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Json(action): Json<AdminAction>,
+) -> Result<Json<AdminOutcome>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.administer(token, action).await?))
+}
+
+async fn handle_admin_history(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Query(params): Query<HistoryQueryParams>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let revisions = service.admin_history(token, params.limit).await?;
+    Ok(Json(json!({ "revisions": revisions })))
+}
+
+async fn handle_admin_audit(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    Query(params): Query<AuditLogQueryParams>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let events = service.admin_audit_log(token, params).await?;
+    Ok(Json(json!({ "events": events })))
 }

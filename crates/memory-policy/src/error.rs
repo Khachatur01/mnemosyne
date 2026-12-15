@@ -43,6 +43,9 @@ pub enum PolicyError {
 
     #[error("policy record not found: {0}")]
     NotFound(String),
+
+    #[error("cannot generate random bytes: {0}")]
+    Random(String),
 }
 
 impl PolicyError {

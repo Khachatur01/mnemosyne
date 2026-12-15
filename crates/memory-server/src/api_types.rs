@@ -4,6 +4,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use memory_core::{ClaimAttribution, SpaceId};
 use memory_ingest::{DuplicateReason, IngestReport, SourceFormat};
 use memory_notify::{DeliveryTime, NotificationPreference, ReminderRecord};
+use memory_policy::{Operation, Principal, SpaceRole};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -341,4 +342,29 @@ pub struct RemindersQueryParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListRemindersResponse {
     pub reminders: Vec<ReminderRecord>,
+}
+
+/// Who a token belongs to and what it may do, for clients that adapt their UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionView {
+    pub principal: Principal,
+    pub token_id: String,
+    pub token_operations: BTreeSet<Operation>,
+    /// Personal operations (outside any space) this token allows.
+    pub personal_operations: BTreeSet<Operation>,
+    /// Configured spaces the token covers and the principal is a member of.
+    pub spaces: Vec<SessionSpaceView>,
+    /// Whether reminders are configured on this server.
+    pub reminders_available: bool,
+    /// Whether this token may use the admin API.
+    #[serde(default)]
+    pub admin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSpaceView {
+    pub space_id: SpaceId,
+    pub role: SpaceRole,
+    /// Allowed by both the token scope and the role.
+    pub operations: BTreeSet<Operation>,
 }

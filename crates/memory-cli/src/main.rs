@@ -156,6 +156,37 @@ enum Command {
         #[command(subcommand)]
         action: NotifyCommand,
     },
+
+    /// Show who the token belongs to, its spaces and what it may do.
+    Whoami,
+
+    /// Server configuration and access (admins only).
+    Admin {
+        #[command(subcommand)]
+        action: AdminCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AdminCommand {
+    /// Show spaces, people, tokens, models and reminder channels.
+    Show,
+    /// Make one change, given as JSON such as
+    /// `{"action": "put_space", "space_id": "family"}`; `-` reads stdin.
+    Apply { action: String },
+    /// Configuration revisions, newest first.
+    History {
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// The security audit log, newest first.
+    Audit {
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Only denied requests.
+        #[arg(long)]
+        denied: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -718,6 +749,115 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
         }
+        Command::Admin { action } => match action {
+            AdminCommand::Show => {
+                let overview = client.admin_overview().await?;
+                if output_json {
+                    println!("{}", serde_json::to_string_pretty(&overview)?);
+                } else {
+                    print_admin_overview(&overview);
+                }
+            }
+            AdminCommand::Apply { action } => {
+                let text = if action == "-" {
+                    let mut buffer = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buffer)
+                        .map_err(|error| {
+                            CliError::Config(format!("unable to read stdin: {error}"))
+                        })?;
+                    buffer
+                } else {
+                    action
+                };
+                let action: serde_json::Value = serde_json::from_str(&text)?;
+                let outcome = client.administer(&action).await?;
+                if output_json {
+                    println!("{}", serde_json::to_string_pretty(&outcome)?);
+                } else {
+                    println!("{}", outcome["summary"].as_str().unwrap_or("done"));
+                    if let Some(revision) = outcome["revision"].as_i64() {
+                        println!("configuration revision {revision}");
+                    }
+                    if let Some(token) =
+                        outcome.get("issued_token").filter(|token| !token.is_null())
+                    {
+                        println!(
+                            "token `{}` secret (shown once): {}",
+                            token["token_id"].as_str().unwrap_or_default(),
+                            token["secret"].as_str().unwrap_or_default()
+                        );
+                    }
+                }
+            }
+            AdminCommand::History { limit } => {
+                let history = client.admin_history(limit).await?;
+                if output_json {
+                    println!("{}", serde_json::to_string_pretty(&history)?);
+                } else {
+                    for revision in history["revisions"].as_array().into_iter().flatten() {
+                        println!(
+                            "#{} {} by {}: {}",
+                            revision["revision"],
+                            text_of(&revision["created_at"]),
+                            text_of(&revision["created_by"]),
+                            text_of(&revision["summary"])
+                        );
+                    }
+                }
+            }
+            AdminCommand::Audit { limit, denied } => {
+                let audit = client
+                    .admin_audit(limit, denied.then_some("denied"))
+                    .await?;
+                if output_json {
+                    println!("{}", serde_json::to_string_pretty(&audit)?);
+                } else {
+                    for event in audit["events"].as_array().into_iter().flatten() {
+                        println!(
+                            "{} {} {} {} {}{}",
+                            text_of(&event["occurred_at"]),
+                            text_of(&event["outcome"]),
+                            text_of(&event["principal_id"]),
+                            text_of(&event["operation"]),
+                            text_of(&event["space_id"]),
+                            event["reason"]
+                                .as_str()
+                                .map(|reason| format!(" ({reason})"))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+            }
+        },
+        Command::Whoami => {
+            let session = client.session().await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&session)?);
+            } else {
+                println!(
+                    "{} ({}, {}) via token `{}`",
+                    session.principal.display_name,
+                    session.principal.principal_id,
+                    session.principal.kind,
+                    session.token_id
+                );
+                if session.spaces.is_empty() {
+                    println!("No spaces.");
+                }
+                for space in &session.spaces {
+                    println!(
+                        "  {} ({}): {}",
+                        space.space_id,
+                        space.role,
+                        space.operations.join(", ")
+                    );
+                }
+                if !session.personal_operations.is_empty() {
+                    println!("  personal: {}", session.personal_operations.join(", "));
+                }
+            }
+        }
         Command::Reminders { limit } => {
             let response = client.list_reminders(limit).await?;
             if output_json {
@@ -803,6 +943,155 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+fn text_of(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => "-".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn print_admin_overview(overview: &serde_json::Value) {
+    let empty = Vec::new();
+    let list = |value: &serde_json::Value| value.as_array().unwrap_or(&empty).clone();
+    let settings = &overview["settings"];
+    println!(
+        "Configuration revision {} ({} by {})",
+        overview["revision"]["revision"],
+        text_of(&overview["revision"]["created_at"]),
+        text_of(&overview["revision"]["created_by"])
+    );
+    for problem in list(&overview["problems"]) {
+        println!("  problem: {}", text_of(&problem));
+    }
+
+    println!("\nSpaces:");
+    for space in list(&settings["spaces"]) {
+        let members: Vec<String> = list(&overview["memberships"])
+            .iter()
+            .filter(|membership| membership["space_id"] == space["id"])
+            .map(|membership| {
+                format!(
+                    "{} ({})",
+                    text_of(&membership["principal_id"]),
+                    text_of(&membership["role"])
+                )
+            })
+            .collect();
+        println!(
+            "  {} at {}{}: {}",
+            text_of(&space["id"]),
+            text_of(&space["path"]),
+            if space["sensitive"] == true {
+                ", sensitive"
+            } else {
+                ""
+            },
+            if members.is_empty() {
+                "no members".to_owned()
+            } else {
+                members.join(", ")
+            }
+        );
+    }
+
+    println!("\nPrincipals:");
+    for principal in list(&overview["principals"]) {
+        println!(
+            "  {} \"{}\" {}{}",
+            text_of(&principal["principal_id"]),
+            text_of(&principal["display_name"]),
+            text_of(&principal["kind"]),
+            if principal["admin"] == true {
+                ", admin"
+            } else {
+                ""
+            }
+        );
+    }
+
+    println!("\nTokens:");
+    for token in list(&overview["tokens"]) {
+        let scope = if token["all_spaces"] == true {
+            "all spaces".to_owned()
+        } else {
+            list(&token["allowed_spaces"])
+                .iter()
+                .map(text_of)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        println!(
+            "  {} for {} [{}] {}{}",
+            text_of(&token["token_id"]),
+            text_of(&token["principal_id"]),
+            scope,
+            list(&token["allowed_operations"])
+                .iter()
+                .map(text_of)
+                .collect::<Vec<_>>()
+                .join(", "),
+            if token["revoked_at"].is_null() {
+                ""
+            } else {
+                " (revoked)"
+            }
+        );
+    }
+
+    println!("\nModels:");
+    let stored = list(&overview["stored_secrets"]);
+    if let Some(providers) = settings["llm"]["providers"].as_object() {
+        for (name, provider) in providers {
+            let has_key = stored.contains(&serde_json::Value::String(format!(
+                "provider:{name}:api_key"
+            )));
+            println!(
+                "  provider {name}: {}{}{}",
+                text_of(&provider["kind"]),
+                provider["base_url"]
+                    .as_str()
+                    .map(|url| format!(" at {url}"))
+                    .unwrap_or_default(),
+                if has_key { ", API key stored" } else { "" }
+            );
+        }
+    }
+    if let Some(tasks) = settings["llm"]["tasks"].as_object() {
+        for (task, route) in tasks {
+            if !route.is_null() {
+                println!(
+                    "  {task} -> {} / {}",
+                    text_of(&route["provider"]),
+                    text_of(&route["model"])
+                );
+            }
+        }
+    }
+
+    let reminders = &settings["reminders"];
+    println!(
+        "\nReminders: every {} s, up to {} attempts, give up after {} h",
+        reminders["tick_seconds"], reminders["max_attempts"], reminders["max_delivery_age_hours"]
+    );
+    for channel in list(&reminders["channels"]) {
+        println!(
+            "  channel {}: {}{}",
+            text_of(&channel["name"]),
+            text_of(&channel["kind"]),
+            channel["url"]
+                .as_str()
+                .map(|url| format!(" to {url}"))
+                .unwrap_or_default()
+        );
+    }
+    println!(
+        "\nGit commits as {} <{}>",
+        text_of(&settings["committer_name"]),
+        text_of(&settings["committer_email"])
+    );
 }
 
 fn print_notification_preferences(view: &CliNotificationPreferenceView) {
@@ -1029,6 +1318,30 @@ mod tests {
         assert!(matches!(
             reminders.command,
             Command::Reminders { limit: Some(5) }
+        ));
+
+        let whoami = CliArgs::try_parse_from(["memory-cli", "whoami"]).unwrap();
+        assert!(matches!(whoami.command, Command::Whoami));
+
+        let apply = CliArgs::try_parse_from([
+            "memory-cli",
+            "admin",
+            "apply",
+            r#"{"action":"remove_space","space_id":"old"}"#,
+        ])
+        .unwrap();
+        assert!(matches!(
+            apply.command,
+            Command::Admin {
+                action: AdminCommand::Apply { .. }
+            }
+        ));
+        let audit = CliArgs::try_parse_from(["memory-cli", "admin", "audit", "--denied"]).unwrap();
+        assert!(matches!(
+            audit.command,
+            Command::Admin {
+                action: AdminCommand::Audit { denied: true, .. }
+            }
         ));
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
 use memory_core::{ClaimAttribution, SpaceId};
@@ -175,9 +175,9 @@ pub struct IngestReport {
 /// embeddings) → conflict check → one inbox commit per source.
 pub struct IngestPipeline {
     raw_archive: Option<Arc<RawArchive>>,
-    router: ModelRouter,
+    router: RwLock<ModelRouter>,
     index: Arc<dyn IndexStorage>,
-    settings: IngestSettings,
+    settings: RwLock<IngestSettings>,
     space_locks: Mutex<BTreeMap<SpaceId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -195,24 +195,34 @@ impl IngestPipeline {
     ) -> Self {
         Self {
             raw_archive,
-            router,
+            router: RwLock::new(router),
             index,
-            settings,
+            settings: RwLock::new(settings),
             space_locks: Mutex::new(BTreeMap::new()),
         }
     }
 
-    pub fn router(&self) -> &ModelRouter {
-        &self.router
+    /// The models in force; a clone, so a reconfiguration mid-request is harmless.
+    pub fn router(&self) -> ModelRouter {
+        self.router.read().expect("router lock poisoned").clone()
     }
 
-    pub fn settings(&self) -> &IngestSettings {
-        &self.settings
+    pub fn settings(&self) -> IngestSettings {
+        self.settings
+            .read()
+            .expect("settings lock poisoned")
+            .clone()
+    }
+
+    /// Swaps models and thresholds; per-space write locks stay as they are.
+    pub fn reconfigure(&self, router: ModelRouter, settings: IngestSettings) {
+        *self.router.write().expect("router lock poisoned") = router;
+        *self.settings.write().expect("settings lock poisoned") = settings;
     }
 
     /// Embeds one text with the configured embedder, if any.
     pub async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>, IngestError> {
-        let Some(embedder) = self.router.embedder() else {
+        let Some(embedder) = self.router().embedder() else {
             return Ok(None);
         };
         let mut vectors = embedder.embed_batch(&[text.to_owned()]).await?;
@@ -237,11 +247,11 @@ impl IngestPipeline {
         source: SourceInput,
         options: &IngestOptions,
     ) -> Result<IngestReport, IngestError> {
-        if source.payload.len() > self.settings.max_source_bytes {
+        if source.payload.len() > self.settings().max_source_bytes {
             return Err(IngestError::InvalidSource(format!(
                 "source is {} bytes; the limit is {}",
                 source.payload.len(),
-                self.settings.max_source_bytes
+                self.settings().max_source_bytes
             )));
         }
         let text = normalize_payload(source.format, &source.payload)?;
@@ -253,18 +263,18 @@ impl IngestPipeline {
                 "source contains what looks like a {kind}; remove it before ingesting"
             )));
         }
-        let parts = split_into_parts(&text, self.settings.max_part_chars);
-        if parts.len() > self.settings.max_parts {
+        let parts = split_into_parts(&text, self.settings().max_part_chars);
+        if parts.len() > self.settings().max_parts {
             return Err(IngestError::InvalidSource(format!(
                 "source needs {} parts; the limit is {}",
                 parts.len(),
-                self.settings.max_parts
+                self.settings().max_parts
             )));
         }
         let archive = self.raw_archive.as_ref().ok_or_else(|| {
             IngestError::NotConfigured("`raw_archive_path` is not set".to_owned())
         })?;
-        let model = self.router.chat_model(if target.sensitive {
+        let model = self.router().chat_model(if target.sensitive {
             LlmTask::Sensitive
         } else {
             LlmTask::Extract
@@ -333,7 +343,7 @@ impl IngestPipeline {
                 owner_names: &options.owner_names,
                 sources: &sources,
                 extracted_by: &extracted_by,
-                min_confidence: self.settings.min_confidence,
+                min_confidence: self.settings().min_confidence,
             };
             for item in items {
                 let title = item.title.clone();
@@ -386,7 +396,7 @@ impl IngestPipeline {
             .map(|(path, document)| (document_content_hash(document), path.clone()))
             .collect();
         let judge = self
-            .router
+            .router()
             .chat_model(if target.sensitive {
                 LlmTask::Sensitive
             } else {
@@ -428,7 +438,7 @@ impl IngestPipeline {
             let same_type_match = neighbors.iter().find(|neighbor| {
                 neighbor
                     .similarity
-                    .is_some_and(|similarity| similarity >= self.settings.duplicate_similarity)
+                    .is_some_and(|similarity| similarity >= self.settings().duplicate_similarity)
                     && existing.get(&neighbor.path).is_some_and(|document| {
                         document.frontmatter.entry_type == proposal.entry_type
                     })
@@ -450,12 +460,12 @@ impl IngestPipeline {
                 .iter()
                 .filter_map(|neighbor| {
                     existing.get_key_value(&neighbor.path).filter(|_| {
-                        neighbor
-                            .similarity
-                            .is_none_or(|similarity| similarity >= self.settings.related_similarity)
+                        neighbor.similarity.is_none_or(|similarity| {
+                            similarity >= self.settings().related_similarity
+                        })
                     })
                 })
-                .take(self.settings.max_neighbors)
+                .take(self.settings().max_neighbors)
                 .collect();
             if let (Some(judge), false) = (&judge, offered.is_empty()) {
                 match judge_proposal(judge.as_ref(), &proposal, &offered).await {
@@ -548,7 +558,7 @@ impl IngestPipeline {
     ) -> Result<Vec<Neighbor>, IngestError> {
         let mut query = SearchQuery::new(vec![space_id.clone()], "", Utc::now().date_naive());
         query.include_inbox = true;
-        query.limit = self.settings.max_neighbors.max(1) * 3;
+        query.limit = self.settings().max_neighbors.max(1) * 3;
         match embedding {
             Some(vector) => query.query_embedding = Some(vector.to_vec()),
             None => query.text = proposal.title.clone(),

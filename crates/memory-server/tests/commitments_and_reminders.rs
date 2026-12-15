@@ -174,6 +174,7 @@ async fn start() -> TestServer {
                 url: None,
                 bearer_token_env: None,
                 bearer_token_file: None,
+                bearer_token: None,
                 timeout_seconds: 5,
             }],
             preferences: vec![NotificationPreference {
@@ -558,4 +559,58 @@ async fn mcp_complete_commitment_and_unconfigured_reminders() {
         .unwrap();
     assert!(bare_service.reminder_tick_period().is_none());
     assert!(bare_service.run_reminder_tick(Utc::now()).await.is_err());
+}
+
+#[tokio::test]
+async fn session_lists_member_spaces_with_allowed_operations() {
+    let server = start().await;
+    let session = |token: &str| {
+        let client = MemoryRestClient::new(&server.base_url, token).unwrap();
+        async move { client.session().await }
+    };
+
+    let alice = session(ALICE_TOKEN).await.unwrap();
+    assert_eq!(alice.principal.principal_id, "alice");
+    assert_eq!(alice.principal.kind, "user");
+    assert_eq!(alice.token_id, "tok-alice");
+    let alice_spaces: Vec<_> = alice
+        .spaces
+        .iter()
+        .map(|space| (space.space_id.as_str(), space.role.as_str()))
+        .collect();
+    assert_eq!(alice_spaces, [("private", "owner"), ("team", "owner")]);
+    assert!(
+        alice.spaces[0]
+            .operations
+            .contains(&"review_inbox".to_owned())
+    );
+    assert_eq!(alice.personal_operations, ["manage_notifications"]);
+    assert!(alice.reminders_available);
+
+    // Bob's token names both spaces, but he is only a reader of one.
+    let bob = session(BOB_TOKEN).await.unwrap();
+    assert_eq!(bob.spaces.len(), 1);
+    assert_eq!(bob.spaces[0].role, "reader");
+    let bob_operations = &bob.spaces[0].operations;
+    assert!(bob_operations.contains(&"search".to_owned()));
+    assert!(!bob_operations.contains(&"write_inbox".to_owned()));
+    assert!(!bob_operations.contains(&"review_inbox".to_owned()));
+
+    let agent = session(AGENT_TOKEN).await.unwrap();
+    assert_eq!(agent.principal.kind, "agent");
+    assert!(agent.personal_operations.is_empty());
+    assert_eq!(agent.spaces[0].role, "agent-only");
+    assert!(
+        agent.spaces[0]
+            .operations
+            .contains(&"write_inbox".to_owned())
+    );
+    assert!(
+        !agent.spaces[0]
+            .operations
+            .contains(&"review_inbox".to_owned())
+    );
+
+    let unknown = session("mem_not_a_configured_token").await.unwrap_err();
+    assert_eq!(status_of(unknown), 401);
 }

@@ -1510,6 +1510,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "memory-config"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "chrono",
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "turso",
+]
+
+[[package]]
 name = "memory-core"
 version = "0.1.0"
 dependencies = [
@@ -1601,6 +1616,7 @@ name = "memory-policy"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "getrandom 0.3.4",
  "memory-core",
  "serde",
  "serde_json",
@@ -1620,7 +1636,9 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "getrandom 0.3.4",
  "memory-cli",
+ "memory-config",
  "memory-core",
  "memory-index",
  "memory-ingest",
@@ -1653,6 +1671,21 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "memory-web"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "memory-core",
+ "memory-policy",
+ "memory-server",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

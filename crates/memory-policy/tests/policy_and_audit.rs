@@ -310,3 +310,171 @@ async fn personal_operations_need_token_scope_and_a_user_principal() {
     assert!(outcomes.contains(&(Some("tok-alice"), AuditOutcome::Allowed, None)));
     assert!(outcomes.contains(&(Some("tok-bot"), AuditOutcome::Denied, Some("not_a_user"))));
 }
+
+#[tokio::test]
+async fn admins_all_space_tokens_and_principal_removal() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("policy.turso");
+    let store = TursoPolicyStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let space_a = SpaceId::new("space-a").unwrap();
+    let space_b = SpaceId::new("space-b").unwrap();
+
+    store
+        .upsert_principal(&Principal::new("root", "Root", PrincipalKind::User).with_admin(true))
+        .await
+        .unwrap();
+    store
+        .upsert_principal(&Principal::new("alice", "Alice", PrincipalKind::User))
+        .await
+        .unwrap();
+    store
+        .upsert_principal(&Principal::new("bot", "Bot", PrincipalKind::Agent).with_admin(true))
+        .await
+        .unwrap();
+    for (space, principal) in [(&space_a, "root"), (&space_b, "root"), (&space_a, "alice")] {
+        store
+            .set_membership(space, principal, SpaceRole::Owner)
+            .await
+            .unwrap();
+    }
+
+    let root_secret = memory_policy::generate_token_secret().unwrap();
+    assert!(root_secret.starts_with("mem_") && root_secret.len() == 68);
+    assert_ne!(root_secret, memory_policy::generate_token_secret().unwrap());
+    store
+        .issue_token(
+            &NewToken::from_raw_secret(
+                "root",
+                &root_secret,
+                "root",
+                BTreeSet::new(),
+                Operation::all(),
+            )
+            .unwrap()
+            .with_all_spaces(true),
+        )
+        .await
+        .unwrap();
+    let issue = |id: &str, secret: &str, principal: &str| {
+        NewToken::from_raw_secret(
+            id,
+            secret,
+            principal,
+            BTreeSet::from([space_a.clone()]),
+            Operation::all(),
+        )
+        .unwrap()
+    };
+    store
+        .issue_token(&issue("alice", "mem_alice_admin_test_secret_1", "alice"))
+        .await
+        .unwrap();
+    store
+        .issue_token(&issue("bot", "mem_bot_admin_test_secret_123", "bot"))
+        .await
+        .unwrap();
+
+    // The flag and the scope survive reopening the database.
+    drop(store);
+    let store = TursoPolicyStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let principals = store.list_principals().await.unwrap();
+    let admins: Vec<_> = principals
+        .iter()
+        .map(|principal| (principal.principal_id.as_str(), principal.admin))
+        .collect();
+    assert_eq!(admins, [("alice", false), ("bot", true), ("root", true)]);
+
+    // An all-spaces token covers a space it never named.
+    let root = store
+        .authenticate(Some(&root_secret), Operation::Read, None, None)
+        .await
+        .unwrap();
+    assert!(root.covers_space(&space_b));
+    store
+        .authorize_space(&root, &space_b, Operation::Read, None)
+        .await
+        .unwrap();
+    store
+        .authorize_personal(&root, Operation::Administer, None)
+        .await
+        .unwrap();
+
+    // Administering needs an admin user: not a plain user, not an agent.
+    let alice = store
+        .authenticate(
+            Some("mem_alice_admin_test_secret_1"),
+            Operation::Read,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!alice.covers_space(&space_b));
+    let denial = store
+        .authorize_personal(&alice, Operation::Administer, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        denial,
+        PolicyError::AccessDenied {
+            reason: DenialReason::NotAnAdmin,
+            ..
+        }
+    ));
+    let bot = store
+        .authenticate(
+            Some("mem_bot_admin_test_secret_123"),
+            Operation::Read,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .authorize_personal(&bot, Operation::Administer, None)
+            .await,
+        Err(PolicyError::AccessDenied {
+            reason: DenialReason::NotAUser,
+            ..
+        })
+    ));
+
+    let memberships = store.list_memberships(Some(&space_a)).await.unwrap();
+    assert_eq!(memberships.len(), 2);
+    assert_eq!(store.list_memberships(None).await.unwrap().len(), 3);
+    let tokens = store.list_tokens().await.unwrap();
+    assert_eq!(tokens.len(), 3);
+    assert!(
+        tokens
+            .iter()
+            .any(|token| token.token_id == "root" && token.all_spaces)
+    );
+
+    // Deleting a principal drops its memberships and revokes its tokens.
+    assert!(store.delete_principal("alice").await.unwrap());
+    assert!(!store.delete_principal("alice").await.unwrap());
+    assert!(store.get_principal("alice").await.unwrap().is_none());
+    assert_eq!(
+        store.list_memberships(Some(&space_a)).await.unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .get_token_metadata("alice")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_revoked()
+    );
+    assert_eq!(store.remove_space_memberships(&space_b).await.unwrap(), 1);
+    assert!(
+        store
+            .list_memberships(Some(&space_b))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
