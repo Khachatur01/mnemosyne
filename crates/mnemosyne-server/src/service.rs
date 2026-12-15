@@ -41,6 +41,8 @@ use crate::error::ServerError;
 use crate::paging::Page;
 use crate::settings::{ServiceSettings, StatePaths};
 
+mod chat_link;
+
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 
 /// Per-space settings that shape ingestion.
@@ -81,6 +83,8 @@ pub struct MnemosyneService {
     reconfigure_lock: tokio::sync::Mutex<()>,
     /// The revision in force; changes wake whoever waits on it (the scheduler).
     revision_changes: tokio::sync::watch::Sender<i64>,
+    /// When wrong link codes were last tried, to pause guessing.
+    link_failures: std::sync::Mutex<Vec<std::time::Instant>>,
 }
 
 /// Reminder state and delivery for one request or tick.
@@ -334,6 +338,7 @@ impl MnemosyneService {
             revision_changes: tokio::sync::watch::Sender::new(runtime.revision.revision),
             runtime: std::sync::RwLock::new(Arc::new(runtime)),
             reconfigure_lock: tokio::sync::Mutex::new(()),
+            link_failures: std::sync::Mutex::new(Vec::new()),
         })
     }
 

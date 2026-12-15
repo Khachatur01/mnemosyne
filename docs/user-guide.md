@@ -319,6 +319,23 @@ A failed delivery is retried on later ticks up to the admin's attempt limit; a r
 
 **Message text** looks like `Due in 3 days (2027-02-01): Renew passport [private:commitments/renew-passport.md]`.
 
+### Telegram bot
+
+`mnemosyne-telegram` runs as its own process against `mnemosyne-server`'s REST API and listens locally for reminder pushes from an ordinary `webhook` channel:
+
+```bash
+mnemosyne-telegram \
+  --url http://127.0.0.1:8080 \
+  --listen 127.0.0.1:8082 \
+  --bot-token-file /path/to/bot-token \
+  --push-secret-file /path/to/push-secret \
+  --state-file /var/lib/mnemosyne-telegram/state.json
+```
+
+To receive reminders in Telegram, an admin adds a `webhook` channel pointing at `http://127.0.0.1:8082/reminders` with the push secret as its `bearer_token`, and you enable that channel in **Settings → Reminders**.
+
+To link your Telegram account, generate a one-time link code (valid 15 minutes) in **Settings → Chat bot**, with `mnemosyne-cli link`, or via MCP `link_chat`, then send `/link CODE` to the bot in a private chat. Free text is ingested into your chosen space (`/space NAME`), `/inbox` lists proposals with **Accept** / **Reject** buttons, `/tasks` lists open commitments with **Done** buttons, `/search WORDS` searches, and `/unlink` revokes the chat's token.
+
 ---
 
 ## 10. Connecting AI agents (MCP)
@@ -696,6 +713,9 @@ All endpoints except `/healthz` need `Authorization: Bearer <token>`. Every list
 | `GET` | `/v1/notifications/preferences` | | Your reminder settings and the available channels |
 | `PUT` | `/v1/notifications/preferences` | any of `enabled`, `channels`, `lead_days`, `remind_on_due_date`, `overdue_repeat_days`, `overdue_horizon_days`, `deliver_at`, `timezone`, `spaces` | Change them |
 | `GET` | `/v1/reminders` | `limit` | Your reminders with delivery states |
+| `POST` | `/v1/notifications/link-codes` | | Make a one-time 15-minute chat link code (users only) |
+| `DELETE` | `/v1/notifications/link` | | Revoke the calling chat-link token |
+| `POST` | `/v1/link-codes/redeem` | `code`, `label?` | Exchange a link code for a scoped user token (no auth; rate-limited) |
 | `GET` | `/v1/admin` | | Admins: configuration, people, memberships, tokens, stored secret names, problems |
 | `POST` | `/v1/admin/actions` | one action (below) | Admins: make a change |
 | `GET` | `/v1/admin/providers/{provider}/models` | | Admins: the models the provider offers, asked of it with its stored key |
@@ -735,7 +755,7 @@ The answer is `{"summary": "...", "revision": 7}` (the new configuration revisio
 
 ### MCP tools
 
-`search`, `read`, `remember`, `ingest`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`; for admins `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`, `audit_log`. The endpoint is `POST /mcp` with the bearer token; `tools/list` describes each tool's arguments.
+`search`, `read`, `remember`, `ingest`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`, `link_chat`; for admins `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`, `audit_log`. The endpoint is `POST /mcp` with the bearer token; `tools/list` describes each tool's arguments.
 
 ### CLI commands
 
@@ -759,6 +779,7 @@ List commands (`search`, `inbox list`, `commitments`, `reminders`, `admin histor
 | `mnemosyne-cli reminders [--limit N]` | Your reminders |
 | `mnemosyne-cli notify show` | Your reminder settings |
 | `mnemosyne-cli notify set [--enable\|--disable] [--channel C]… [--no-channels] [--lead-days 7,1] [--remind-on-due-date true\|false] [--overdue-every N] [--overdue-horizon N] [--at HH:MM] [--timezone TZ] [--space S]… [--all-spaces]` | Change them |
+| `mnemosyne-cli link` | Make a one-time link code for a chat bot |
 | `mnemosyne-cli admin show` | Admins: the configuration and access |
 | `mnemosyne-cli admin apply '<json>'` (or `-` for stdin) | Admins: one action |
 | `mnemosyne-cli admin models PROVIDER` | Admins: the models a provider offers |
@@ -773,6 +794,7 @@ Global options: `--url` (`MNEMOSYNE_URL`), `--token` (`MNEMOSYNE_TOKEN`), `--tok
 |---|---|
 | `mnemosyne-server` | `--state-dir` (`MNEMOSYNE_STATE_DIR`), `--listen` (`MNEMOSYNE_LISTEN`, default `127.0.0.1:8080`); subcommand `reset-admin-token` |
 | `mnemosyne-web` | `--listen` (`MNEMOSYNE_WEB_LISTEN`, default `127.0.0.1:8081`), `--upstream` (`MNEMOSYNE_URL`), `--timeout-seconds` (`MNEMOSYNE_WEB_TIMEOUT_SECONDS`, 300), `--max-body-bytes` (`MNEMOSYNE_WEB_MAX_BODY_BYTES`, 8 MiB) |
+| `mnemosyne-telegram` | `--url` (`MNEMOSYNE_URL`, `http://127.0.0.1:8080`), `--listen` (`MNEMOSYNE_TELEGRAM_LISTEN`, `127.0.0.1:8082`), `--bot-token-file` (`MNEMOSYNE_TELEGRAM_BOT_TOKEN_FILE`), `--push-secret-file` (`MNEMOSYNE_TELEGRAM_PUSH_SECRET_FILE`), `--state-file` (`MNEMOSYNE_TELEGRAM_STATE_FILE`, `mnemosyne-telegram.json`), `--telegram-api-url` (`MNEMOSYNE_TELEGRAM_API_URL`, `https://api.telegram.org`) |
 
 ### NixOS options
 
@@ -788,3 +810,9 @@ Global options: `--url` (`MNEMOSYNE_URL`), `--token` (`MNEMOSYNE_TOKEN`), `--tok
 | `services.mnemosyne.web.listenAddress` | `127.0.0.1:8081` | Web UI address |
 | `services.mnemosyne.web.upstream` | `services.mnemosyne.url` | Server URL as seen by the web UI |
 | `services.mnemosyne.web.timeoutSeconds` | `300` | Longest API call the web UI waits for |
+| `services.mnemosyne.telegram.enable` | `false` | Run the Telegram bot |
+| `services.mnemosyne.telegram.listenAddress` | `127.0.0.1:8082` | Reminder push address |
+| `services.mnemosyne.telegram.upstream` | `services.mnemosyne.url` | Server URL as seen by the Telegram bot |
+| `services.mnemosyne.telegram.botTokenFile` | `null` | File holding the Telegram bot token (required when enabled) |
+| `services.mnemosyne.telegram.pushSecretFile` | `null` | File holding the reminder-push bearer secret (required when enabled) |
+| `services.mnemosyne.telegram.telegramApiUrl` | `https://api.telegram.org` | Telegram Bot API base URL |

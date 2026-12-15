@@ -4,7 +4,7 @@ use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use mnemosyne_core::{ProviderName, SpaceId};
 use serde::de::DeserializeOwned;
@@ -16,10 +16,11 @@ use crate::admin::{
 };
 use crate::api_types::{
     CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse, EntryView,
-    IngestRequest, IngestResponse, ListCommitmentsResponse, ListInboxResponse,
-    ListRemindersResponse, NotificationPreferenceUpdate, NotificationPreferenceView, PageQuery,
-    ProposalOutcome, RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse, SearchRequest,
-    SearchResponse, SessionView, WriteInboxRequest, WriteInboxResponse,
+    IngestRequest, IngestResponse, LinkCodeView, LinkedAccountView, ListCommitmentsResponse,
+    ListInboxResponse, ListRemindersResponse, NotificationPreferenceUpdate,
+    NotificationPreferenceView, PageQuery, ProposalOutcome, RedeemLinkCodeRequest,
+    RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse, SearchRequest, SearchResponse,
+    SessionView, UnlinkView, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphQueryParams, GraphView};
@@ -109,6 +110,12 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
             "/v1/notifications/preferences",
             get(handle_get_preferences).put(handle_update_preferences),
         )
+        .route(
+            "/v1/notifications/link-codes",
+            post(handle_create_link_code),
+        )
+        .route("/v1/notifications/link", delete(handle_unlink_chat))
+        .route("/v1/link-codes/redeem", post(handle_redeem_link_code))
         .route("/v1/reminders", get(handle_list_reminders))
         .route("/v1/admin", get(handle_admin_overview))
         .route("/v1/admin/actions", post(handle_admin_action))
@@ -347,4 +354,30 @@ async fn handle_admin_audit(
 ) -> Result<Json<AuditPage>, ServerError> {
     let token = extract_bearer_token(&headers);
     Ok(Json(service.admin_audit_log(token, params).await?))
+}
+
+async fn handle_create_link_code(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<LinkCodeView>), ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok((
+        StatusCode::CREATED,
+        Json(service.create_link_code(token).await?),
+    ))
+}
+
+async fn handle_redeem_link_code(
+    State(service): State<Arc<MnemosyneService>>,
+    ApiJson(request): ApiJson<RedeemLinkCodeRequest>,
+) -> Result<Json<LinkedAccountView>, ServerError> {
+    Ok(Json(service.redeem_link_code(request).await?))
+}
+
+async fn handle_unlink_chat(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+) -> Result<Json<UnlinkView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.unlink_chat(token).await?))
 }

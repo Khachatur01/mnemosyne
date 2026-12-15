@@ -19,6 +19,12 @@ pkgs.testers.runNixOSTest {
       enable = true;
       package = mnemosynePackage;
       web.enable = true;
+      telegram = {
+        enable = true;
+        botTokenFile = pkgs.writeText "bot-token" "123:vm-test-token";
+        pushSecretFile = pkgs.writeText "push-secret" "vm-push-secret";
+        telegramApiUrl = "http://127.0.0.1:18082";
+      };
     };
 
     users.users.operator = {
@@ -43,8 +49,10 @@ pkgs.testers.runNixOSTest {
 
     machine.wait_for_unit("mnemosyne.service")
     machine.wait_for_unit("mnemosyne-web.service")
+    machine.wait_for_unit("mnemosyne-telegram.service")
     machine.wait_for_open_port(8080)
     machine.wait_for_open_port(8081)
+    machine.wait_for_open_port(8082)
 
     with subtest("the first admin token is readable by the mnemosyne group only"):
         machine.wait_for_file("/var/lib/mnemosyne/admin.token")
@@ -102,6 +110,23 @@ pkgs.testers.runNixOSTest {
         assert overview["settings"]["reminders"]["tick_seconds"] == 2
         machine.fail("curl -fsS http://127.0.0.1:8081/api/v1/session")
         machine.fail("curl -fsS -X POST http://127.0.0.1:8081/api/mcp")
+
+    with subtest("the telegram bot runs hardened and enforces its push secret"):
+        health = json.loads(machine.succeed("curl -fsS http://127.0.0.1:8082/healthz"))
+        assert health["status"] == "ok", health
+        payload = json.dumps({
+            "event": {"principal_id": "alice", "space_id": "private", "entry_path": "commitments/pay-rent.md"},
+            "message": "Due today: Pay rent",
+        })
+        code = machine.succeed(
+            f"curl -s -o /dev/null -w '%{{http_code}}' -X POST -H 'Content-Type: application/json' -d {shlex.quote(payload)} http://127.0.0.1:8082/reminders"
+        ).strip()
+        assert code == "401", code
+        code = machine.succeed(
+            f"curl -s -o /dev/null -w '%{{http_code}}' -X POST -H 'Authorization: Bearer vm-push-secret' -H 'Content-Type: application/json' -d {shlex.quote(payload)} http://127.0.0.1:8082/reminders"
+        ).strip()
+        assert code == "404", code
+        assert "Link code:" in as_operator("mnemosyne-cli link", "/tmp/alice.token")
 
     with subtest("configuration and data survive a restart"):
         machine.succeed("systemctl restart mnemosyne.service")

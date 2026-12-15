@@ -19,6 +19,9 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
         &["complete_commitment"],
     ),
     ("/v1/notifications/preferences", &["reminder_settings"]),
+    ("/v1/notifications/link-codes", &["link_chat"]),
+    ("/v1/notifications/link", &[]),
+    ("/v1/link-codes/redeem", &[]),
     ("/v1/reminders", &["list_reminders"]),
     ("/v1/admin", &["admin_overview"]),
     ("/v1/admin/actions", &["administer"]),
@@ -31,7 +34,17 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
 ];
 
 /// REST paths with no MCP counterpart on purpose.
-const REST_ONLY: &[(&str, &str)] = &[("/healthz", "liveness probe for monitoring, no data")];
+const REST_ONLY: &[(&str, &str)] = &[
+    ("/healthz", "liveness probe for monitoring, no data"),
+    (
+        "/v1/notifications/link",
+        "a chat bot signs its own link out; no MCP client holds a link token",
+    ),
+    (
+        "/v1/link-codes/redeem",
+        "chat bots trade a code for a token; they have no MCP session and the code is the credential",
+    ),
+];
 
 #[cfg(test)]
 mod tests {

@@ -9,7 +9,7 @@ use axum::routing::post;
 use chrono::{NaiveDate, TimeZone, Utc};
 use mnemosyne_core::SpaceId;
 use mnemosyne_notify::{
-    ChannelConfig, CommitmentDue, DeliveryChannel, DeliverySettings, DeliveryState,
+    ChannelConfig, CommitmentDue, DeliveryChannel, DeliverySettings, DeliveryState, NewLinkCode,
     NotificationPreference, NotifyConfig, NotifyStorage, PreferenceSource, RecordingChannel,
     TursoNotifyStore, WebhookChannel, build_channels, deliver_pending, plan_reminder,
 };
@@ -338,4 +338,46 @@ fn notify_config_parses_channels_and_preferences() {
             .channels;
     assert!(build_channels(&missing_url).is_err());
     assert!(toml::from_str::<NotifyConfig>("tick = 5").is_err());
+}
+
+#[tokio::test]
+async fn a_link_code_works_once_and_only_before_it_expires() {
+    let store = open_store().await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let code = |hash: &str, lifetime_minutes: i64| NewLinkCode {
+        code_hash: hash.to_owned(),
+        principal_id: "alice".to_owned(),
+        scope_json: "{\"scope\":1}".to_owned(),
+        expires_at: now + chrono::Duration::minutes(lifetime_minutes),
+    };
+    store.create_link_code(&code("fresh", 10)).await.unwrap();
+    store.create_link_code(&code("short", 1)).await.unwrap();
+
+    assert!(
+        store
+            .redeem_link_code("unknown", now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let redeemed = store.redeem_link_code("fresh", now).await.unwrap().unwrap();
+    assert_eq!(redeemed.principal_id, "alice");
+    assert_eq!(redeemed.scope_json, "{\"scope\":1}");
+    assert!(
+        store
+            .redeem_link_code("fresh", now)
+            .await
+            .unwrap()
+            .is_none(),
+        "a code works once"
+    );
+    let later = now + chrono::Duration::minutes(2);
+    assert!(
+        store
+            .redeem_link_code("short", later)
+            .await
+            .unwrap()
+            .is_none(),
+        "an expired code does not work"
+    );
 }

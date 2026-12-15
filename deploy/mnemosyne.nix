@@ -1,5 +1,5 @@
-# NixOS module: `mnemosyne-server` as a hardened system service, and the
-# optional `mnemosyne-web` UI in front of it.
+# NixOS module: `mnemosyne-server` as a hardened system service, plus the
+# optional `mnemosyne-web` UI and `mnemosyne-telegram` bot in front of it.
 #
 # Nix only says where the service runs. Its configuration (spaces, people,
 # tokens, models, reminder channels) lives in /var/lib/mnemosyne and changes
@@ -53,7 +53,7 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      description = "Package providing `mnemosyne-server`, `mnemosyne-cli` and `mnemosyne-web`.";
+      description = "Package providing `mnemosyne-server`, `mnemosyne-cli`, `mnemosyne-web` and `mnemosyne-telegram`.";
     };
 
     listenAddress = lib.mkOption {
@@ -117,9 +117,52 @@ in
         description = "Seconds one API call may take (ingestion waits for the model).";
       };
     };
+
+    telegram = {
+      enable = lib.mkEnableOption "the Mnemosyne Telegram bot (mnemosyne-telegram)";
+
+      listenAddress = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1:8082";
+        description = "Address and port mnemosyne-telegram listens on for reminder pushes.";
+      };
+
+      upstream = lib.mkOption {
+        type = lib.types.str;
+        default = cfg.url;
+        defaultText = lib.literalExpression "config.services.mnemosyne.url";
+        description = "URL of mnemosyne-server, as seen from mnemosyne-telegram.";
+      };
+
+      botTokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = "File holding the Telegram bot token (from @BotFather).";
+      };
+
+      pushSecretFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = "File holding the shared bearer secret for reminder pushes.";
+      };
+
+      telegramApiUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "https://api.telegram.org";
+        description = "Base URL of the Telegram Bot API.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion =
+          !cfg.telegram.enable
+          || (cfg.telegram.botTokenFile != null && cfg.telegram.pushSecretFile != null);
+        message = "services.mnemosyne.telegram requires both `botTokenFile` and `pushSecretFile`.";
+      }
+    ];
     users.users.mnemosyne = {
       isSystemUser = true;
       group = "mnemosyne";
@@ -169,6 +212,38 @@ in
         Type = "simple";
         DynamicUser = true;
         ExecStart = "${cfg.package}/bin/mnemosyne-web";
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
+
+    systemd.services.mnemosyne-telegram = lib.mkIf cfg.telegram.enable {
+      description = "Mnemosyne Telegram bot";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "mnemosyne.service"
+        "network-online.target"
+      ];
+      wants = [ "network-online.target" ];
+      environment = {
+        MNEMOSYNE_URL = cfg.telegram.upstream;
+        MNEMOSYNE_TELEGRAM_LISTEN = cfg.telegram.listenAddress;
+        MNEMOSYNE_TELEGRAM_STATE_FILE = "/var/lib/mnemosyne-telegram/state.json";
+        MNEMOSYNE_TELEGRAM_API_URL = cfg.telegram.telegramApiUrl;
+        MNEMOSYNE_TELEGRAM_BOT_TOKEN_FILE = "%d/bot-token";
+        MNEMOSYNE_TELEGRAM_PUSH_SECRET_FILE = "%d/push-secret";
+      };
+      serviceConfig = hardening // {
+        Type = "simple";
+        DynamicUser = true;
+        StateDirectory = "mnemosyne-telegram";
+        StateDirectoryMode = "0700";
+        UMask = "0077";
+        LoadCredential = [
+          "bot-token:${toString cfg.telegram.botTokenFile}"
+          "push-secret:${toString cfg.telegram.pushSecretFile}"
+        ];
+        ExecStart = "${cfg.package}/bin/mnemosyne-telegram";
         Restart = "on-failure";
         RestartSec = 5;
       };

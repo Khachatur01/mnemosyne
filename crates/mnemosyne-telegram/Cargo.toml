@@ -1,0 +1,33 @@
+[package]
+name = "mnemosyne-telegram"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "mnemosyne-telegram"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+mnemosyne-cli.workspace = true
+mnemosyne-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+mnemosyne-llm.workspace = true
+mnemosyne-notify.workspace = true
+mnemosyne-okf.workspace = true
+mnemosyne-policy.workspace = true
+mnemosyne-server.workspace = true
+mnemosyne-store.workspace = true
+serde_yaml_ng.workspace = true
+tempfile.workspace = true

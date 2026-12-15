@@ -839,6 +839,7 @@ async fn mcp_over_http_exposes_all_tools_and_enforces_cross_space_isolation() {
             "whoami".to_owned(),
             "reminder_settings".to_owned(),
             "list_reminders".to_owned(),
+            "link_chat".to_owned(),
             "admin_overview".to_owned(),
             "administer".to_owned(),
             "provider_models".to_owned(),

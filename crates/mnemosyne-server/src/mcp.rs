@@ -519,6 +519,10 @@ async fn handle_tool_call(
             };
             Ok(serde_json::to_value(view).expect("serializable NotificationPreferenceView"))
         }
+        "link_chat" => {
+            let view = service.create_link_code(raw_token).await?;
+            Ok(serde_json::to_value(view).expect("serializable LinkCodeView"))
+        }
         "list_reminders" => {
             let args: RemindersQueryParams =
                 serde_json::from_value(parsed.arguments).map_err(|error| {
@@ -742,6 +746,11 @@ pub(crate) fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "link_chat",
+            "description": "Users only: a one-time code (valid 15 minutes) to link a chat account, such as Telegram, to you. Send it to the chat bot as `/link <code>`. The bot then acts for you with at most your current access, never administration.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "list_reminders",

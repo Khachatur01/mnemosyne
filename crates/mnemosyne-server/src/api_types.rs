@@ -640,3 +640,137 @@ pub struct SpaceMemberView {
     pub display_name: String,
     pub role: SpaceRole,
 }
+
+const LINK_CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/// Digits in a link code (5 bits each, 60 bits in all).
+pub const LINK_CODE_DIGITS: usize = 12;
+
+/// A one-time code linking a chat account to a user: twelve digits of
+/// Crockford base32, shown as `XXXX-XXXX-XXXX`. Parsing ignores case, dashes
+/// and spaces, and reads the look-alike letters O, I and L as 0, 1 and 1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LinkCode(String);
+
+impl LinkCode {
+    /// A fresh random code.
+    pub fn generate() -> Result<Self, getrandom::Error> {
+        let mut bytes = [0u8; LINK_CODE_DIGITS];
+        getrandom::fill(&mut bytes)?;
+        let digits = bytes
+            .iter()
+            .map(|byte| LINK_CODE_ALPHABET[usize::from(byte & 0x1f)] as char)
+            .collect();
+        Ok(Self(digits))
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let mut digits = String::with_capacity(LINK_CODE_DIGITS);
+        for character in raw.chars().filter(|c| !matches!(c, '-' | ' ')) {
+            let upper = match character.to_ascii_uppercase() {
+                'O' => '0',
+                'I' | 'L' => '1',
+                other => other,
+            };
+            if !upper.is_ascii() || !LINK_CODE_ALPHABET.contains(&(upper as u8)) {
+                return Err(format!("link code: `{character}` is not a valid digit"));
+            }
+            digits.push(upper);
+        }
+        if digits.len() != LINK_CODE_DIGITS {
+            return Err(format!(
+                "link code: expected {LINK_CODE_DIGITS} digits, got {}",
+                digits.len()
+            ));
+        }
+        Ok(Self(digits))
+    }
+
+    /// The normalized digits, for hashing.
+    pub fn digits(&self) -> &str {
+        &self.0
+    }
+
+    /// `XXXX-XXXX-XXXX`.
+    pub fn display(&self) -> String {
+        self.0
+            .as_bytes()
+            .chunks(4)
+            .map(|group| std::str::from_utf8(group).expect("ASCII digits"))
+            .collect::<Vec<_>>()
+            .join("-")
+    }
+}
+
+impl TryFrom<String> for LinkCode {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<LinkCode> for String {
+    fn from(code: LinkCode) -> Self {
+        code.display()
+    }
+}
+
+/// A fresh link code, shown once to the user who asked for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkCodeView {
+    pub code: LinkCode,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A chat bot hands in the code its user typed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedeemLinkCodeRequest {
+    pub code: LinkCode,
+    /// Names the chat in the token's description, such as `telegram 12345`.
+    #[serde(default)]
+    pub label: Option<Line>,
+}
+
+/// The token a redeemed code yields; its secret is shown only here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedAccountView {
+    pub principal: Principal,
+    pub token_id: String,
+    pub token: String,
+    pub operations: BTreeSet<Operation>,
+}
+
+/// A chat link's token was revoked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlinkView {
+    pub token_id: String,
+}
+
+#[cfg(test)]
+mod link_code_tests {
+    use super::LinkCode;
+
+    #[test]
+    fn codes_parse_leniently_and_display_in_groups() {
+        let code = LinkCode::parse("abcd-efgh 2345").unwrap();
+        assert_eq!(code.digits(), "ABCDEFGH2345");
+        assert_eq!(code.display(), "ABCD-EFGH-2345");
+        assert_eq!(
+            LinkCode::parse("OIL0-0000-0000").unwrap().digits(),
+            "011000000000"
+        );
+        assert!(LinkCode::parse("ABCD-EFGH-234").is_err());
+        assert!(LinkCode::parse("ABCD-EFGH-23456").is_err());
+        assert!(LinkCode::parse("ABCD-EFGH-234U").is_err());
+        assert!(LinkCode::parse("ABCD-EFGH-234é").is_err());
+    }
+
+    #[test]
+    fn generated_codes_are_well_formed_and_differ() {
+        let first = LinkCode::generate().unwrap();
+        assert_eq!(LinkCode::parse(&first.display()).unwrap(), first);
+        assert_ne!(first, LinkCode::generate().unwrap());
+    }
+}

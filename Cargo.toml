@@ -12,6 +12,7 @@ members = [
   "crates/mnemosyne-server",
   "crates/mnemosyne-cli",
   "crates/mnemosyne-web",
+  "crates/mnemosyne-telegram",
 ]
 resolver = "3"
 
@@ -53,3 +54,4 @@ mnemosyne-policy = { path = "crates/mnemosyne-policy" }
 mnemosyne-server = { path = "crates/mnemosyne-server" }
 mnemosyne-cli = { path = "crates/mnemosyne-cli" }
 mnemosyne-web = { path = "crates/mnemosyne-web" }
+mnemosyne-telegram = { path = "crates/mnemosyne-telegram" }

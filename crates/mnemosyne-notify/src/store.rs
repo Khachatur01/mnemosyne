@@ -7,11 +7,15 @@ use turso::{Builder, Connection, Database, Value};
 
 use crate::error::NotifyError;
 use crate::model::{
-    DeliveryState, DeliveryStatus, NotificationPreference, NotifyFuture, PendingDelivery,
-    PreferenceSource, ReminderEvent, ReminderRecord, StoredPreference,
+    DeliveryState, DeliveryStatus, NewLinkCode, NotificationPreference, NotifyFuture,
+    PendingDelivery, PreferenceSource, RedeemedLinkCode, ReminderEvent, ReminderRecord,
+    StoredPreference,
 };
 
-const MIGRATIONS: &[(i64, &str)] = &[(3, include_str!("../../../migrations/0003_reminders.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (3, include_str!("../../../migrations/0003_reminders.sql")),
+    (7, include_str!("../../../migrations/0007_link_codes.sql")),
+];
 
 /// Storage for preferences, emitted reminder events and their deliveries.
 pub trait NotifyStorage: Send + Sync {
@@ -67,6 +71,17 @@ pub trait NotifyStorage: Send + Sync {
         space_id: &'a SpaceId,
         entry_path: &'a str,
     ) -> NotifyFuture<'a, u64>;
+
+    /// Stores a one-time link code (by hash) and drops expired ones.
+    fn create_link_code<'a>(&'a self, code: &'a NewLinkCode) -> NotifyFuture<'a, ()>;
+
+    /// Uses up a link code: `Some` once if the hash is known, unused and
+    /// unexpired at `now`, otherwise `None`.
+    fn redeem_link_code<'a>(
+        &'a self,
+        code_hash: &'a str,
+        now: DateTime<Utc>,
+    ) -> NotifyFuture<'a, Option<RedeemedLinkCode>>;
 }
 
 /// Turso-backed [`NotifyStorage`] in its own database file.
@@ -481,6 +496,75 @@ impl NotifyStorage for TursoNotifyStore {
         entry_path: &'a str,
     ) -> NotifyFuture<'a, u64> {
         Box::pin(self.forget_entry_inner(space_id, entry_path))
+    }
+
+    fn create_link_code<'a>(&'a self, code: &'a NewLinkCode) -> NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            let now = Utc::now();
+            connection
+                .execute(
+                    "DELETE FROM link_codes WHERE expires_at < ?1 OR used_at IS NOT NULL",
+                    [Value::Text((now - chrono::Duration::days(1)).to_rfc3339())],
+                )
+                .await?;
+            connection
+                .execute(
+                    "INSERT INTO link_codes
+                        (code_hash, principal_id, scope_json, created_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    [
+                        Value::Text(code.code_hash.clone()),
+                        Value::Text(code.principal_id.clone()),
+                        Value::Text(code.scope_json.clone()),
+                        Value::Text(now.to_rfc3339()),
+                        Value::Text(code.expires_at.to_rfc3339()),
+                    ],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn redeem_link_code<'a>(
+        &'a self,
+        code_hash: &'a str,
+        now: DateTime<Utc>,
+    ) -> NotifyFuture<'a, Option<RedeemedLinkCode>> {
+        Box::pin(async move {
+            let connection = self.connection.lock().await;
+            let mut rows = connection
+                .query(
+                    "SELECT principal_id, scope_json, expires_at FROM link_codes
+                     WHERE code_hash = ?1 AND used_at IS NULL",
+                    [Value::Text(code_hash.to_owned())],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            let principal_id: String = row.get(0)?;
+            let scope_json: String = row.get(1)?;
+            let expires_at: String = row.get(2)?;
+            drop(rows);
+            if parse_timestamp(&expires_at)? <= now {
+                return Ok(None);
+            }
+            // The conditional update is what makes a code work once.
+            let marked = connection
+                .execute(
+                    "UPDATE link_codes SET used_at = ?2 WHERE code_hash = ?1 AND used_at IS NULL",
+                    [
+                        Value::Text(code_hash.to_owned()),
+                        Value::Text(now.to_rfc3339()),
+                    ],
+                )
+                .await?;
+            Ok((marked == 1).then_some(RedeemedLinkCode {
+                principal_id,
+                scope_json,
+            }))
+        })
     }
 }
 

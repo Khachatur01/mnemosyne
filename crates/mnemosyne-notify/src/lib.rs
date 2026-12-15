@@ -17,8 +17,8 @@ pub use dispatch::{DeliveryReport, DeliverySettings, NotifyConfig, deliver_pendi
 pub use error::NotifyError;
 pub use model::{
     CommitmentDue, DeliveryState, DeliveryStatus, DeliveryTime, LeadDays, MAX_LEAD_DAYS,
-    NotificationPreference, NotifyFuture, PendingDelivery, PreferenceSource, ReminderEvent,
-    ReminderKind, ReminderRecord, StoredPreference,
+    NewLinkCode, NotificationPreference, NotifyFuture, PendingDelivery, PreferenceSource,
+    RedeemedLinkCode, ReminderEvent, ReminderKind, ReminderRecord, StoredPreference,
 };
 pub use planner::{assignee_matches, plan_reminder};
 pub use store::{NotifyStorage, TursoNotifyStore};

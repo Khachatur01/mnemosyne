@@ -40,6 +40,8 @@ rustPlatform.buildRustPackage {
     "mnemosyne-cli"
     "--package"
     "mnemosyne-web"
+    "--package"
+    "mnemosyne-telegram"
   ];
 
   # Formatting, clippy, and workspace tests run in `deploy/workspace-check.nix`.

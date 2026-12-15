@@ -371,6 +371,24 @@ pub struct PendingDelivery {
     pub attempts: u32,
 }
 
+/// A one-time code that links a chat account to a user, as stored: only the
+/// hash of the code is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewLinkCode {
+    pub code_hash: String,
+    pub principal_id: String,
+    /// The access a token minted on redemption may have; opaque here.
+    pub scope_json: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// What redeeming a link code yields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedeemedLinkCode {
+    pub principal_id: String,
+    pub scope_json: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

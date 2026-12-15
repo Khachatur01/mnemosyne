@@ -76,3 +76,11 @@ flowchart LR
 ## 6. Deployment (NixOS)
 - Ships as a Nix package and NixOS module from this repository (same pattern as `anning` and `lamy`), imported into `hosts/ephen/apps.nix` in the `infrastructure` repo behind Caddy (`memory.ephen.net` placeholder) on a loopback port.
 - Knowledge repos, raw archive, and Turso database paths are service configuration outside this project.
+
+## 7. Telegram (M5 design)
+- **Separate binary `mnemosyne-telegram`**, a client of the REST gateway like `mnemosyne-web` and the CLI. It is an optional systemd unit; it never touches state files or space repositories, so untrusted Telegram input stays away from `master.key`, `policy.turso` and the repos.
+- **Bot token** is held only by the bot process. It is not stored in the service configuration.
+- **Reminders (outbound):** a new `DeliveryChannel` kind (loopback push) POSTs the `ReminderEvent` to a local endpoint on the bot, authenticated with a shared bearer secret (sealed in configuration, as webhook tokens are). The bot formats the message, adds inline buttons (complete, open), and calls `sendMessage`. The scheduler's membership re-check, retry and abandon rules apply unchanged. The bot is down means the delivery fails and retries on later ticks.
+- **Linking:** a user creates a one-time, short-lived link code (web UI, CLI or REST; audited, user principals only) and sends `/link <code>` to the bot. The service redeems it and stores the verified `principal_id` <-> Telegram `chat_id` pair. Unlinked chats get no access; unlinking is available from both sides.
+- **Inbound (capture and review):** the bot acts as the linked user with a scoped per-user token minted at link time (revocable, never wider than the user's own). Free text and forwarded messages go to `ingest`; `/inbox` lists proposals with accept/reject buttons through the existing review calls. Every action is audited like any other token.
+- **Polling:** only the bot calls `getUpdates` (or receives the webhook).

@@ -207,6 +207,10 @@ enum Command {
         action: NotifyCommand,
     },
 
+    /// Make a one-time code (valid 15 minutes) that links a chat account,
+    /// such as Telegram, to you: send it to the bot as `/link CODE`.
+    Link,
+
     /// Show who the token belongs to, its spaces and what it may do.
     Whoami,
 
@@ -923,6 +927,19 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
         },
+        Command::Link => {
+            let link = client.create_link_code().await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&link)?);
+            } else {
+                println!("Link code: {}", link.code);
+                println!(
+                    "Valid until {}. Send the bot: /link {}",
+                    link.expires_at.format("%Y-%m-%d %H:%M UTC"),
+                    link.code
+                );
+            }
+        }
         Command::Whoami => {
             let session = client.session().await?;
             if output_json {
