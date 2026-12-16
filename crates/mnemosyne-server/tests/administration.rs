@@ -983,8 +983,8 @@ async fn the_knowledge_graph_links_entries_in_readable_spaces() {
     assert_eq!(
         graph["edges"],
         json!([
-            { "source": "home:decisions/use-the-train.md", "target": "home:decisions/skip-the-car.md" },
-            { "source": "home:decisions/use-the-train.md", "target": "home:timetable" }
+            { "source": "home:decisions/use-the-train.md", "target": "home:decisions/skip-the-car.md", "kind": "link" },
+            { "source": "home:decisions/use-the-train.md", "target": "home:timetable", "kind": "link" }
         ])
     );
 
@@ -1153,7 +1153,7 @@ async fn links_cross_spaces_only_for_readers_of_both() {
     let (_, graph) = server.get(&admin, "/v1/graph").await;
     assert_eq!(
         graph["edges"],
-        json!([{ "source": "home:decisions/weekend-plan.md", "target": "work:decisions/use-turso.md" }])
+        json!([{ "source": "home:decisions/weekend-plan.md", "target": "work:decisions/use-turso.md", "kind": "link" }])
     );
 
     // Readers of one space see no links into or out of the other.

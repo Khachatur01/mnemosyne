@@ -112,6 +112,8 @@ pub struct GraphEntry {
     pub entry_type: String,
     pub title: Option<String>,
     pub status: String,
+    /// For a merged inbox proposal, the entry it was merged into.
+    pub merged_into: Option<String>,
 }
 
 /// A wikilink as written: from an entry to a normalized target, which may

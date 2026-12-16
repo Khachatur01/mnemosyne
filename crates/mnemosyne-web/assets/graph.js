@@ -197,7 +197,7 @@ function graphCanvas(graph, options) {
     const source = byId.get(edge.source);
     const target = byId.get(edge.target);
     if (source && target) {
-      edges.push({ source, target });
+      edges.push({ source, target, merged: edge.kind === "merged_into" });
       source.degree += 1;
       target.degree += 1;
       source.neighbours.add(target);
@@ -277,11 +277,13 @@ function graphCanvas(graph, options) {
       const highlighted = hovered && (edge.source === hovered || edge.target === hovered);
       context.globalAlpha = highlighted ? 0.9 : lit || filtered ? 0.08 : 0.35;
       context.strokeStyle = highlighted ? accent : border;
+      context.setLineDash(edge.merged ? [4 / view.scale, 4 / view.scale] : []);
       context.beginPath();
       context.moveTo(edge.source.x, edge.source.y);
       context.lineTo(edge.target.x, edge.target.y);
       context.stroke();
     }
+    context.setLineDash([]);
 
     for (const node of nodes) {
       const radius = radiusOf(node);

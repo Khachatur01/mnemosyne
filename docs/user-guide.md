@@ -115,7 +115,7 @@ Sign in with a token. Tick **Keep me signed in on this device** to remember it i
 |---|---|
 | **Search** | Find entries by words and meaning. Filter by space and type; include inbox or archived entries |
 | *Entry* (from any link) | Read an entry: rendered Markdown, metadata, sources, links to and from it. Commitments get **Mark done** / **Reopen** |
-| **Graph** | Entries as dots and their [[wikilinks]] as lines, like Obsidian: colours by type (click a type to hide it), bigger dots for more links, dashed dots for links to entries not written yet. Drag, scroll to zoom, hover to light up an entry's neighbours, click to open it. **Show in the graph** on an entry draws its neighbourhood 1 to 3 links deep |
+| **Graph** | Entries as dots and their [[wikilinks]] as lines, like Obsidian: colours by type (click a type to hide it), bigger dots for more links, dashed dots for links to entries not written yet. With **Archived** on, a merged inbox proposal is joined to the entry it went into by a dashed line. Drag, scroll to zoom, hover to light up an entry's neighbours, click to open it. **Show in the graph** on an entry draws its neighbourhood 1 to 3 links deep |
 | **Inbox** | Review proposals in a space: accept, edit, merge, reject. Shows source quotes, the model's confidence, and contradictions |
 | **Commitments** | Open commitments, soonest due first, with "in 3 days" / "2 days overdue". Mark them done |
 | **Remember** | Write an entry. It goes to the inbox |
@@ -801,7 +801,7 @@ All endpoints except `/healthz` need `Authorization: Bearer <token>`. Every list
 | `GET` | `/v1/ingest/jobs` | `space?`, `limit`, `offset` | Your ingest jobs, newest first |
 | `GET` | `/v1/ingest/jobs/{job_id}` | | One job: state, progress, report or error |
 | `DELETE` | `/v1/ingest/jobs/{job_id}` | | Cancel a queued job, or stop a running one after its part |
-| `GET` | `/v1/graph` | `spaces` (comma-separated), `include_inbox`, `include_archived` | The knowledge graph: `nodes` (`id` is `space:path`; `missing` for links to nothing), `edges`, `truncated` past 5000 nodes |
+| `GET` | `/v1/graph` | `spaces` (comma-separated), `include_inbox`, `include_archived` | The knowledge graph: `nodes` (`id` is `space:path`; `missing` for links to nothing), `edges` (`kind`: `link`, or `merged_into` from an archived proposal to the entry it was merged into), `truncated` past 5000 nodes |
 | `GET` | `/v1/commitments` | `spaces` (comma-separated), `include_inbox`, `include_archived`, `include_completed`, `limit` | List commitments |
 | `GET` | `/v1/spaces/{space}/commitments` | as above | List one space's commitments |
 | `POST` | `/v1/spaces/{space}/commitments/complete` | `path`, and `completed_on` or `reopen: true` (not both) | Complete or reopen |
@@ -877,7 +877,7 @@ List commands (`search`, `inbox list`, `commitments`, `reminders`, `admin histor
 | `mnemosyne-cli inbox merge <space> <inbox-path> --into P [--body …]` | Merge into an entry |
 | `mnemosyne-cli inbox draft-merge <space> <inbox-path> --into P` | Print the chat model's merged text; changes nothing |
 | `mnemosyne-cli inbox reject <space> <inbox-path>` | Reject |
-| `mnemosyne-cli graph [--space S]… [--include-inbox] [--include-archived]` | The knowledge graph, as `source -> target` lines (`--json` for all of it) |
+| `mnemosyne-cli graph [--space S]… [--include-inbox] [--include-archived]` | The knowledge graph, as `source -> target` lines (`=merged=>` for a merged proposal) (`--json` for all of it) |
 | `mnemosyne-cli commitments [--space S]… [--include-completed] [--include-inbox] [--include-archived] [--limit N] [--offset N]` | List commitments |
 | `mnemosyne-cli complete <space> <path> [--on D \| --reopen]` | Complete or reopen |
 | `mnemosyne-cli reminders [--limit N] [--offset N]` | Reminders sent to you |

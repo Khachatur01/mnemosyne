@@ -1139,8 +1139,13 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 println!("{nodes} nodes, {} links", edges.len());
                 for edge in edges {
                     println!(
-                        "{} -> {}",
+                        "{} {} {}",
                         text_of(&edge["source"]),
+                        if edge["kind"] == "merged_into" {
+                            "=merged=>"
+                        } else {
+                            "->"
+                        },
                         text_of(&edge["target"])
                     );
                 }
