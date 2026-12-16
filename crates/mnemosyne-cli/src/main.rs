@@ -996,13 +996,8 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 println!("{nodes} nodes, {} links", edges.len());
                 for edge in edges {
                     println!(
-                        "{} {} {}",
+                        "{} -> {}",
                         text_of(&edge["source"]),
-                        if edge["kind"] == "merged_into" {
-                            "=merged=>"
-                        } else {
-                            "->"
-                        },
                         text_of(&edge["target"])
                     );
                 }
@@ -1249,7 +1244,7 @@ fn print_admin_overview(overview: &serde_json::Value) {
             )));
             println!(
                 "  provider {name}: {}{}{}",
-                text_of(&provider["kind"]),
+                text_of(&provider["adapter"]),
                 provider["base_url"]
                     .as_str()
                     .map(|url| format!(" at {url}"))
@@ -1259,19 +1254,26 @@ fn print_admin_overview(overview: &serde_json::Value) {
         }
     }
     if let Some(tasks) = settings["llm"]["tasks"].as_object() {
-        for (task, route) in tasks {
-            if !route.is_null() {
-                println!(
-                    "  {task} -> {} / {}",
-                    text_of(&route["provider"]),
-                    text_of(&route["model"])
-                );
+        for (task, routes) in tasks {
+            // A task's models, tried in order.
+            let routes: Vec<String> = list(routes)
+                .iter()
+                .map(|route| {
+                    format!(
+                        "{} / {}",
+                        text_of(&route["provider"]),
+                        text_of(&route["model"])
+                    )
+                })
+                .collect();
+            if !routes.is_empty() {
+                println!("  {task} -> {}", routes.join(", then "));
             }
         }
     }
 
     println!();
-    print_entry_types(&list(&settings["entry_types"]));
+    print_entry_types(&list(&settings["types"]));
 
     let reminders = &settings["reminders"];
     println!(

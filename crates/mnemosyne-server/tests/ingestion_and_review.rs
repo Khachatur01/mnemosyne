@@ -348,18 +348,15 @@ async fn duplicates_contradictions_merges_and_edits() {
     let merged = owner.review_inbox(&merge).await.unwrap();
     assert_eq!(merged.final_path, "projects/atlas.md");
     assert_eq!(merged.status, "active");
-    let archived_path = &merged.updated_paths[0];
-    assert!(archived_path.starts_with("archive/inbox/"));
+    assert!(merged.updated_paths.is_empty(), "no archived copy");
 
     let atlas = owner.read_entry("projects/atlas.md").await.unwrap();
     assert!(atlas.body.contains("with the billing module."));
     assert!(atlas.body.contains("2027-03-15"));
     assert_eq!(atlas.sources, ["seed:fixture", "chat:session-9"]);
-    let archived = owner.read_entry(archived_path).await.unwrap();
-    assert_eq!(archived.status, "archived");
-    assert_eq!(
-        archived.extra.get("merged_into"),
-        Some(&json!("projects/atlas.md"))
+    assert!(
+        owner.read_entry(&refinement_path).await.is_err(),
+        "the merged proposal is gone"
     );
     assert!(
         owner

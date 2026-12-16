@@ -35,7 +35,7 @@ use crate::auth::OwnerToken;
 use crate::config::ServerConfig;
 use crate::error::ServerError;
 use crate::paging::Page;
-use crate::restructure::{LinkTargets, adopt_space_as_vault};
+use crate::restructure::{LinkTargets, adopt_space_as_vault, remove_merged_copies};
 use crate::settings::{ServiceSettings, StatePaths};
 
 mod chat_link;
@@ -221,6 +221,10 @@ impl MnemosyneService {
     ) -> Result<Self, ServerError> {
         if let Some(upgrade) = adopt_space_as_vault(&paths)? {
             eprintln!("upgrade: {upgrade}");
+        }
+        let removed = remove_merged_copies(&paths)?;
+        if removed > 0 {
+            eprintln!("upgrade: removed {removed} archived copies of merged proposals");
         }
 
         let master_key = MasterKey::load_or_create(&paths.master_key)?;
@@ -1000,7 +1004,8 @@ impl MnemosyneService {
 
     /// Folds a proposal into an existing entry: its body is appended (or the
     /// reviewer's merged `body` replaces both), sources and quotes are
-    /// combined, and the proposal is archived with a `merged_into` pointer.
+    /// combined, and the proposal is removed (git history keeps it), so the
+    /// vault holds no copy of what was merged.
     async fn merge_inbox(
         &self,
         review: InboxReview<'_>,
@@ -1010,7 +1015,7 @@ impl MnemosyneService {
         let InboxReview {
             repository,
             inbox_path,
-            mut document,
+            document,
             reviewer,
         } = review;
         let target_path = validate_promoted_path(merge_into.as_str())?;
@@ -1041,35 +1046,13 @@ impl MnemosyneService {
         }
         set_text(&mut target.frontmatter.extra, keys::REVIEWED_BY, &reviewer);
 
-        let archived_path = archived_path_for(repository, &inbox_path)?;
-        document.frontmatter.extra.remove(keys::TARGET_PATH);
-        document.frontmatter.extra.remove(keys::CONFLICT_CHECK);
-        document.frontmatter.status = Some(LifecycleStatus::Archived.as_str().to_owned());
-        set_text(
-            &mut document.frontmatter.extra,
-            keys::MERGED_INTO,
-            target_path.as_str(),
-        );
-        set_text(
-            &mut document.frontmatter.extra,
-            keys::REVIEWED_BY,
-            &reviewer,
-        );
-
-        let reindex = vec![
-            (target_path.clone(), target.clone()),
-            (archived_path.clone(), document.clone()),
-        ];
+        let reindex = vec![(target_path.clone(), target.clone())];
         let embeddings = self.embed_documents(&reindex).await;
         repository.apply_batch(
             &[
                 BatchOperation::Write {
                     path: target_path.clone(),
                     document: target.clone(),
-                },
-                BatchOperation::Write {
-                    path: archived_path.clone(),
-                    document,
                 },
                 BatchOperation::Remove {
                     path: inbox_path.clone(),
@@ -1088,7 +1071,7 @@ impl MnemosyneService {
                 .status
                 .unwrap_or_else(|| LifecycleStatus::Active.as_str().to_owned()),
             reviewed_by: reviewer,
-            updated_paths: vec![archived_path.to_string()],
+            updated_paths: Vec::new(),
         })
     }
 

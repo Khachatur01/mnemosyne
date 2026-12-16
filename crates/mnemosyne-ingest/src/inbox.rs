@@ -31,8 +31,6 @@ pub mod keys {
     pub const CONTESTED_BY: &str = "contested_by";
     /// Path of an existing entry this proposal adds to or updates.
     pub const REFINES: &str = "refines";
-    /// On a merged inbox entry: where its content went.
-    pub const MERGED_INTO: &str = "merged_into";
     /// On a commitment: the date it was done (`YYYY-MM-DD`).
     pub const COMPLETED: &str = "completed";
     /// On a commitment: principal id or display name it is assigned to;

@@ -148,3 +148,30 @@ fn drop_space_from_links(root: &Path, space_id: &str) -> Result<usize, ServerErr
     }
     Ok(rewritten)
 }
+
+/// Removes the archived copies an earlier build kept of merged inbox
+/// proposals (archived entries with `merged_into`), in one commit: a merge
+/// now removes the proposal, and the copies only cluttered tools that show
+/// every file, such as Obsidian. Git history keeps them. Safe to run again.
+pub(crate) fn remove_merged_copies(paths: &StatePaths) -> Result<usize, ServerError> {
+    if !paths.vault.join(".git").is_dir() {
+        return Ok(0);
+    }
+    let vault = Vault::init_or_open(&paths.vault, Default::default())?;
+    let operations: Vec<_> = vault
+        .read_all_entries()?
+        .into_iter()
+        .filter(|(_, document)| {
+            document.frontmatter.status.as_deref() == Some("archived")
+                && document.frontmatter.extra.contains_key("merged_into")
+        })
+        .map(|(path, _)| BatchOperation::Remove { path })
+        .collect();
+    if !operations.is_empty() {
+        vault.apply_batch(
+            &operations,
+            "Remove archived copies of merged proposals: their content lives in the entries they were merged into",
+        )?;
+    }
+    Ok(operations.len())
+}

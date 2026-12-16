@@ -38,23 +38,10 @@ pub struct GraphNode {
     pub missing: bool,
 }
 
-/// Why two entries are joined.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EdgeKind {
-    /// A wikilink in the source's text.
-    #[default]
-    Link,
-    /// The source is an archived inbox proposal merged into the target.
-    MergedInto,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GraphEdge {
     pub source: String,
     pub target: String,
-    #[serde(default)]
-    pub kind: EdgeKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,27 +134,6 @@ pub fn build_graph(graph: &VaultGraph, options: GraphOptions) -> (Vec<GraphNode>
             edges.insert(GraphEdge {
                 source: source_id,
                 target: target_id,
-                kind: EdgeKind::Link,
-            });
-        }
-    }
-    // A merged proposal points at the entry it went into; one that is hidden
-    // or gone adds nothing.
-    for entry in &graph.entries {
-        let Some(merged_into) = entry.merged_into.as_deref() else {
-            continue;
-        };
-        let source_id = entry.path.as_str().to_owned();
-        if !shown_ids.contains(&source_id) {
-            continue;
-        }
-        if let Some((target_id, true)) = index.resolve(merged_into)
-            && target_id != source_id
-        {
-            edges.insert(GraphEdge {
-                source: source_id,
-                target: target_id,
-                kind: EdgeKind::MergedInto,
             });
         }
     }
@@ -220,7 +186,6 @@ mod tests {
             entry_type: "decision".to_owned(),
             title: Some(path.to_owned()),
             status: status.to_owned(),
-            merged_into: None,
         }
     }
 
@@ -291,43 +256,5 @@ mod tests {
         let (nodes, edges) = build_graph(&graph, with_hidden);
         assert_eq!(nodes.len(), 2);
         assert_eq!(edges.len(), 1);
-    }
-
-    #[test]
-    fn a_merged_proposal_joins_the_entry_it_went_into() {
-        let merged = |path: &str, into: &str| GraphEntry {
-            merged_into: Some(into.to_owned()),
-            ..entry(path, "archived")
-        };
-        let graph = VaultGraph {
-            entries: vec![
-                merged("archive/inbox/idea.md", "projects/memory.md"),
-                merged("archive/inbox/lost.md", "projects/gone.md"),
-                entry("projects/memory.md", "active"),
-            ],
-            links: vec![],
-        };
-        let with_archived = GraphOptions {
-            include_inbox: false,
-            include_archived: true,
-        };
-        let (nodes, edges) = build_graph(&graph, with_archived);
-        assert_eq!(
-            nodes.len(),
-            3,
-            "a merge target that is gone is not a missing node"
-        );
-        assert_eq!(
-            edges,
-            [GraphEdge {
-                source: "archive/inbox/idea.md".to_owned(),
-                target: "projects/memory.md".to_owned(),
-                kind: EdgeKind::MergedInto,
-            }]
-        );
-
-        let (nodes, edges) = build_graph(&graph, GraphOptions::default());
-        assert_eq!(nodes.len(), 1);
-        assert!(edges.is_empty(), "hidden proposals add no edges");
     }
 }

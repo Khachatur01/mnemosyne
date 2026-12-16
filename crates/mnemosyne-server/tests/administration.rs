@@ -402,6 +402,14 @@ async fn the_one_space_of_an_earlier_build_becomes_the_vault() {
                 "notes/plan.md",
                 "---\ntype: decision\ntitle: Plan\n---\nAsk [[private/people/sam]] and [[private/people/sam|Sam]]; see [[ideas/later]].\n",
             ),
+            (
+                "archive/inbox/sam-again.md",
+                "---\ntype: person\ntitle: Sam again\nstatus: archived\nmerged_into: people/sam.md\n---\nAlso a neighbour.\n",
+            ),
+            (
+                "archive/inbox/rejected.md",
+                "---\ntype: person\ntitle: Nobody\nstatus: archived\n---\nRejected.\n",
+            ),
         ],
     );
 
@@ -418,6 +426,9 @@ async fn the_one_space_of_an_earlier_build_becomes_the_vault() {
     );
     let (_, sam) = server.get(owner, "/v1/entries/people/sam.md").await;
     assert_eq!(sam["backlinks"], json!(["notes/plan.md"]));
+    // Copies of merged proposals go; rejected proposals stay archived.
+    assert!(!state.join("vault/archive/inbox/sam-again.md").exists());
+    assert!(state.join("vault/archive/inbox/rejected.md").exists());
     drop(server);
 
     // A second start has nothing left to change and makes no commit.
@@ -764,8 +775,8 @@ async fn the_knowledge_graph_links_entries() {
     assert_eq!(
         graph["edges"],
         json!([
-            { "source": "decisions/use-the-train.md", "target": "decisions/skip-the-car.md", "kind": "link" },
-            { "source": "decisions/use-the-train.md", "target": "timetable", "kind": "link" }
+            { "source": "decisions/use-the-train.md", "target": "decisions/skip-the-car.md" },
+            { "source": "decisions/use-the-train.md", "target": "timetable" }
         ])
     );
     assert_eq!(
@@ -1258,20 +1269,27 @@ async fn the_inbox_says_when_a_destination_is_taken() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{merged}");
+    assert_eq!(
+        server.get(&owner, &format!("/v1/entries/{second}")).await.0,
+        StatusCode::NOT_FOUND,
+        "a merged proposal leaves no copy"
+    );
 
     // Reject is never blocked by a taken destination.
-    let third = propose("Mnemosyne again", Some("projects/mnemosyne.md")).await;
-    let (status, rejected) = server
-        .post(
-            &owner,
-            "/v1/inbox/review",
-            json!({ "inbox_path": third, "decision": "reject" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{rejected}");
+    for title in ["Mnemosyne again", "Mnemosyne once more"] {
+        let rejected_path = propose(title, Some("projects/mnemosyne.md")).await;
+        let (status, rejected) = server
+            .post(
+                &owner,
+                "/v1/inbox/review",
+                json!({ "inbox_path": rejected_path, "decision": "reject" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{rejected}");
+    }
     // Archived proposals of the same name do not collide.
     let (_, archived) = server
         .get(&owner, "/v1/entries/archive/inbox/mnemosyne-2.md")
         .await;
-    assert_eq!(archived["title"], "Mnemosyne again", "{archived}");
+    assert_eq!(archived["title"], "Mnemosyne once more", "{archived}");
 }

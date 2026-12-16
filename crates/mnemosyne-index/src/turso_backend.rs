@@ -20,13 +20,16 @@ use crate::ranking::{
 use crate::tokenizer::{build_snippet, normalize_link_target, tokenize, weighted_term_frequencies};
 
 /// Versions 1 and 11 indexed several spaces; 12 replaces them.
-const MIGRATIONS: &[(i64, &str)] = &[(
-    12,
-    include_str!("../../../migrations/0012_single_vault_index.sql"),
-)];
-
-/// The frontmatter field an archived, merged proposal names its target in.
-const MERGED_INTO_KEY: &str = "merged_into";
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        12,
+        include_str!("../../../migrations/0012_single_vault_index.sql"),
+    ),
+    (
+        15,
+        include_str!("../../../migrations/0015_no_merged_copies.sql"),
+    ),
+];
 
 const SNIPPET_MAX_CHARS: usize = 180;
 
@@ -115,10 +118,6 @@ impl TursoIndex {
             .unwrap_or_else(|| LifecycleStatus::Active.as_str());
         let stale_after = frontmatter.stale_after.map(|date| date.to_string());
         let sources_json = serde_json::to_string(&frontmatter.sources)?;
-        let merged_into = frontmatter
-            .extra
-            .get(MERGED_INTO_KEY)
-            .and_then(|value| value.as_str());
 
         let (token_count, term_frequencies) = weighted_term_frequencies(
             frontmatter.title.as_deref(),
@@ -130,8 +129,8 @@ impl TursoIndex {
             .execute(
                 "INSERT INTO entries (
                     entry_path, entry_type, title, status,
-                    stale_after, author, sources_json, body, token_count, merged_into
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    stale_after, author, sources_json, body, token_count
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 [
                     Value::Text(path.as_str().to_owned()),
                     Value::Text(frontmatter.entry_type.clone()),
@@ -142,7 +141,6 @@ impl TursoIndex {
                     Value::Text(sources_json),
                     Value::Text(document.body.clone()),
                     Value::Integer(token_count as i64),
-                    optional_text(merged_into),
                 ],
             )
             .await?;
@@ -640,7 +638,7 @@ impl IndexStorage for TursoIndex {
             let connection = self.connection.lock().await;
             let mut rows = connection
                 .query(
-                    "SELECT entry_path, entry_type, title, status, merged_into
+                    "SELECT entry_path, entry_type, title, status
                      FROM entries ORDER BY entry_path",
                     (),
                 )
@@ -652,7 +650,6 @@ impl IndexStorage for TursoIndex {
                     entry_type: row.get(1)?,
                     title: row.get(2)?,
                     status: row.get(3)?,
-                    merged_into: row.get(4)?,
                 });
             }
             let mut rows = connection

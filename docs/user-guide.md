@@ -114,7 +114,7 @@ Sign in with the owner token. Tick **Keep me signed in on this device** to remem
 |---|---|
 | **Search** | Find entries by words and meaning. Filter by type; include inbox or archived entries |
 | *Entry* (from any link) | Read an entry: rendered Markdown, metadata, sources, links to and from it. Commitments get **Mark done** / **Reopen** |
-| **Graph** | Entries as dots and their [[wikilinks]] as lines, like Obsidian: colours by type (click a type to hide it), bigger dots for more links, dashed dots for links to entries not written yet. With **Archived** on, a merged inbox proposal is joined to the entry it went into by a dashed line. Drag, scroll to zoom, hover to light up an entry's neighbours, click to open it. **Show in the graph** on an entry draws its neighbourhood 1 to 3 links deep |
+| **Graph** | Entries as dots and their [[wikilinks]] as lines, like Obsidian: colours by type (click a type to hide it), bigger dots for more links, dashed dots for links to entries not written yet. Drag, scroll to zoom, hover to light up an entry's neighbours, click to open it. **Show in the graph** on an entry draws its neighbourhood 1 to 3 links deep |
 | **Inbox** | Review proposals: accept, edit, merge, reject. Shows source quotes, the model's confidence, and contradictions |
 | **Commitments** | Open commitments, soonest due first, with "in 3 days" / "2 days overdue". Mark them done |
 | **Remember** | Write an entry. It goes to the inbox |
@@ -195,7 +195,7 @@ The decisions:
 |---|---|
 | **Accept** | The entry moves to its destination path with status `active` and `reviewed_by` set |
 | **Edit…** | Change title, type, destination, stale date or text. **Save, keep in inbox** keeps it for later; **Accept with changes** saves and accepts in one step |
-| **Merge…** | Folds the proposal into an existing entry: its text is appended (or replaced by the text you give), sources and quotes are combined, and the proposal is archived with `merged_into` pointing at the target. **Draft merged text** asks the **chat** model to combine both texts into one, saying each fact once; nothing changes until you check the draft and press **Merge** |
+| **Merge…** | Folds the proposal into an existing entry: its text is appended (or replaced by the text you give), sources and quotes are combined, and the proposal is removed, so the vault keeps no second copy for tools like Obsidian to show (git history still has it). **Draft merged text** asks the **chat** model to combine both texts into one, saying each fact once; nothing changes until you check the draft and press **Merge** |
 | **Reject** | Moves the proposal to `archive/` with status `archived`. A rejected item is remembered, so the same text is not proposed again |
 
 CLI equivalents:
@@ -615,6 +615,7 @@ Earlier builds kept one git repository per space under `spaces/` and had users, 
 - The search index is rebuilt. Recorded reminders are re-keyed, so nothing already sent fires again; the reminder settings saved by a user become the owner's. The ingest queue is made anew, which drops earlier jobs and their history.
 - `policy.turso` is no longer used; delete it when you like. Only the token in `admin.token` works (the earlier bootstrap admin token, if the file still holds it); every other earlier token stops working.
 - Telegram chats linked before must be linked once more (`/link` with a new code).
+- Archived copies of merged proposals (archived entries with `merged_into`) are removed in one commit: a merge now removes the proposal, and their content already lives in the entries they were merged into. Rejected proposals stay in `archive/`.
 
 ### Lost or leaked token
 
@@ -671,7 +672,7 @@ All endpoints except `/healthz` and `POST /v1/link-codes/redeem` need `Authoriza
 | `GET` | `/v1/ingest/jobs` | `limit`, `offset` | Ingest jobs, newest first |
 | `GET` | `/v1/ingest/jobs/{job_id}` | | One job: state, progress, report or error |
 | `DELETE` | `/v1/ingest/jobs/{job_id}` | | Cancel a queued job, or stop a running one after its part |
-| `GET` | `/v1/graph` | `include_inbox`, `include_archived` | The knowledge graph: `nodes` (`id` is the entry path; `missing` for links to nothing, named by the link target), `edges` (`kind`: `link`, or `merged_into` from an archived proposal to the entry it was merged into), `truncated` past 5000 nodes |
+| `GET` | `/v1/graph` | `include_inbox`, `include_archived` | The knowledge graph: `nodes` (`id` is the entry path; `missing` for links to nothing, named by the link target), `edges` (`source` and `target` of each link), `truncated` past 5000 nodes |
 | `GET` | `/v1/commitments` | `include_inbox`, `include_archived`, `include_completed`, `limit`, `offset` | List commitments |
 | `POST` | `/v1/commitments/complete` | `path`, and `completed_on` or `reopen: true` (not both) | Complete or reopen |
 | `GET` | `/v1/notifications/preferences` | | The reminder settings and the available channels |
@@ -733,7 +734,7 @@ List commands (`search`, `inbox list`, `commitments`, `reminders`, `upcoming`, `
 | `mnemosyne-cli inbox merge <inbox-path> --into P [--body …]` | Merge into an entry |
 | `mnemosyne-cli inbox draft-merge <inbox-path> --into P` | Print the chat model's merged text; changes nothing |
 | `mnemosyne-cli inbox reject <inbox-path>` | Reject |
-| `mnemosyne-cli graph [--include-inbox] [--include-archived]` | The knowledge graph, as `source -> target` lines (`=merged=>` for a merged proposal) (`--json` for all of it) |
+| `mnemosyne-cli graph [--include-inbox] [--include-archived]` | The knowledge graph, as `source -> target` lines (`--json` for all of it) |
 | `mnemosyne-cli commitments [--include-completed] [--include-inbox] [--include-archived] [--limit N] [--offset N]` | List commitments |
 | `mnemosyne-cli complete <path> [--on D \| --reopen]` | Complete or reopen |
 | `mnemosyne-cli reminders [--limit N] [--offset N]` | Sent reminders |
