@@ -446,6 +446,7 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
             "ingest",
             "list_commitments",
             "complete_commitment",
+            "converse",
             "review_inbox",
             "graph",
             "ingest_jobs",

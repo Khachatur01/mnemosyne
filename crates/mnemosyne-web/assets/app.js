@@ -7,6 +7,8 @@
 const TOKEN_KEY = "mnemosyne.token";
 // The most lead days a reminder setting may have (the server's limit).
 const MAX_LEAD_DAYS = 8;
+// The most turns a conversation with the assistant sends (the server's limit).
+const MAX_CONVERSATION_TURNS = 60;
 const ATTRIBUTIONS = {
   "stated-by-owner": "stated by owner",
   "stated-by-other": "stated by someone else",
@@ -18,7 +20,18 @@ const state = {
   session: null,
   flash: null,
   renderGeneration: 0,
+  conversation: newConversation(),
 };
+
+/**
+ * The conversation with the assistant, kept for this page session only: the
+ * server remembers nothing between calls. `generation` changes when a new
+ * conversation starts, so a late answer to the old one is dropped; `view` is
+ * the open Assistant view's `{ paint, input }`, if any.
+ */
+function newConversation() {
+  return { turns: [], pending: false, error: null, draft: "", generation: 0, view: null };
+}
 
 // ---------------------------------------------------------------------------
 // Storage
@@ -389,6 +402,7 @@ function signOut(message) {
   forgetToken();
   state.token = null;
   state.session = null;
+  state.conversation = newConversation();
   if (message) {
     setFlash("warning", message);
   }
@@ -797,7 +811,7 @@ function navigationItems() {
   if (VIEWS.graph) {
     items.push(["graph", "Graph"]);
   }
-  items.push(["inbox", "Inbox"], ["commitments", "Commitments"], ["remember", "Remember"], ["ingest", "Ingest"]);
+  items.push(["assistant", "Assistant"], ["inbox", "Inbox"], ["commitments", "Commitments"], ["remember", "Remember"], ["ingest", "Ingest"]);
   if (remindersAvailable()) {
     items.push(["reminders", "Reminders"]);
   }
@@ -1918,6 +1932,162 @@ function rememberView() {
 }
 
 // ---------------------------------------------------------------------------
+// Assistant
+
+/** The turns to send: the newest `MAX_CONVERSATION_TURNS`, starting with the owner's. */
+function conversationMessages(turns) {
+  const messages = turns
+    .filter((turn) => turn.text.trim())
+    .map((turn) => ({ role: turn.role, text: turn.text }))
+    .slice(-MAX_CONVERSATION_TURNS);
+  while (messages.length && messages[0].role !== "user") {
+    messages.shift();
+  }
+  return messages;
+}
+
+/** "used: search, remember", marking the tool calls that failed. */
+function toolsUsed(actions) {
+  if (!actions || !actions.length) {
+    return null;
+  }
+  return element(
+    "p",
+    { class: "turn-tools" },
+    "used: ",
+    actions.map((action, index) => [
+      index ? ", " : "",
+      action.ok
+        ? action.tool
+        : element("span", { class: "failed", title: action.error || "failed" }, `${action.tool} (failed)`),
+    ]),
+  );
+}
+
+function conversationTurn(turn) {
+  const isOwner = turn.role === "user";
+  return element(
+    "div",
+    { class: isOwner ? "turn owner" : "turn assistant" },
+    element("p", { class: "turn-who" }, isOwner ? "You" : "Assistant"),
+    // Plain text, never Markdown: line breaks are kept by CSS.
+    element("div", { class: "turn-text" }, turn.text),
+    isOwner ? null : toolsUsed(turn.actions),
+  );
+}
+
+function assistantView() {
+  const conversation = state.conversation;
+  const list = element("div", { class: "conversation", "aria-live": "polite" });
+  const input = element("textarea", {
+    class: "composer",
+    placeholder: "Ask about what you know, or tell it something to remember.",
+    value: conversation.draft,
+    autofocus: true,
+  });
+  const sendButton = element("button", { type: "submit", class: "primary" }, "Send");
+  const send = guardedButton(sendButton, () =>
+    conversation.pending ? "Waiting for the answer." : input.value.trim() ? null : "Write a message first.",
+  );
+  const restart = element("button", { type: "button" }, "New conversation");
+  const messageArea = element("div");
+
+  const paint = () => {
+    list.replaceChildren(
+      conversation.turns.length || conversation.pending
+        ? conversation.turns.map(conversationTurn)
+        : emptyState("No messages yet. The assistant searches your vault to answer, and anything it writes down goes to the inbox for review."),
+      conversation.pending ? spinnerNotice("Thinking…") : null,
+    );
+    send.sync();
+    const empty = !conversation.turns.length && !conversation.pending;
+    restart.disabled = empty;
+    restart.title = empty ? "The conversation is empty." : "";
+    messageArea.replaceChildren(...(conversation.error ? [errorNotice(conversation.error)] : []));
+    const last = list.lastElementChild;
+    if (last && list.isConnected) {
+      last.scrollIntoView({ block: "nearest" });
+    }
+  };
+  conversation.view = { paint, input };
+
+  const submit = async () => {
+    const text = input.value.trim();
+    if (!text || conversation.pending) {
+      return;
+    }
+    const generation = conversation.generation;
+    const ownerTurn = { role: "user", text };
+    conversation.pending = true;
+    conversation.error = null;
+    paint();
+    try {
+      const response = await api("POST", "/v1/converse", {
+        messages: conversationMessages([...conversation.turns, ownerTurn]),
+      });
+      if (generation === conversation.generation) {
+        conversation.turns.push(ownerTurn, { role: "assistant", text: response.reply, actions: response.actions });
+        conversation.draft = "";
+        // The view may have been opened again while waiting.
+        conversation.view.input.value = "";
+      }
+    } catch (error) {
+      // The failed turn is not kept; the owner's text stays in the box.
+      if (generation === conversation.generation) {
+        conversation.error = error;
+      }
+    } finally {
+      if (generation === conversation.generation) {
+        conversation.pending = false;
+        conversation.view.paint();
+      }
+    }
+  };
+
+  input.addEventListener("input", () => {
+    conversation.draft = input.value;
+    send.sync();
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      submit();
+    }
+  });
+  restart.addEventListener("click", () => {
+    // A late answer to the old conversation is dropped.
+    conversation.generation += 1;
+    conversation.turns = [];
+    conversation.pending = false;
+    conversation.error = null;
+    paint();
+    input.focus();
+  });
+
+  const form = element(
+    "form",
+    {
+      class: "card stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        submit();
+      },
+    },
+    labelled("Message", input, "Enter sends; Shift+Enter starts a new line."),
+    element("div", { class: "actions" }, send.element, restart),
+  );
+  paint();
+  return element(
+    "div",
+    null,
+    viewHeader("Assistant", "Talk with a model that searches your vault and proposes entries. The conversation lasts until you reload the page."),
+    list,
+    form,
+    messageArea,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Ingest
 
 function ingestReport(report) {
@@ -2700,6 +2870,7 @@ const VIEWS = {
   inbox: inboxView,
   commitments: commitmentsView,
   remember: rememberView,
+  assistant: assistantView,
   ingest: ingestView,
   reminders: remindersView,
   account: accountView,

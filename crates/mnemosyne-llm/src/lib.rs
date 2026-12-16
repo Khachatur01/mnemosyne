@@ -28,7 +28,10 @@ pub use config::{AdapterId, LlmConfig, ProviderConfig, ReasoningEffort, TaskRout
 pub use error::LlmError;
 pub use hashing::{DEFAULT_HASHING_DIMENSIONS, HashingEmbedder};
 pub use http::CONNECT_TIMEOUT_SECONDS;
-pub use model::{ChatModel, ChatRequest, ChatResponse, EmbeddingModel, LlmFuture, LlmTask};
+pub use model::{
+    ChatModel, ChatRequest, ChatResponse, ConversationMessage, ConversationReply,
+    ConversationRequest, EmbeddingModel, LlmFuture, LlmTask, ToolCall, ToolResult, ToolSpec,
+};
 pub use openai_compatible::{OpenAiCompatibleChatModel, OpenAiCompatibleEmbedder};
 pub use router::ModelRouter;
 pub use scripted::{ScriptedChatModel, ScriptedReaderAndJudge};

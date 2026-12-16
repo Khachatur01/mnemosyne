@@ -15,14 +15,15 @@ use crate::admin::{
     AdminAction, AdminOutcome, AdminOverview, HistoryPage, HistoryQueryParams, ProviderModels,
 };
 use crate::api_types::{
-    CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse,
-    DeleteEntryResponse, EntryView, IngestJobView, IngestJobsQuery, IngestJobsResponse,
-    IngestRequest, LinkCodeView, LinkedAccountView, ListCommitmentsResponse, ListInboxResponse,
-    ListRemindersResponse, MergeDraftRequest, MergeDraftResponse, NotificationPreferenceUpdate,
-    NotificationPreferenceView, PageQuery, ProposalOutcome, RedeemLinkCodeRequest,
-    RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse, SearchRequest, SearchResponse,
-    SessionView, SetReminderRequest, SetReminderView, SnoozeRequest, UpcomingRemindersResponse,
-    UpdateEntryRequest, UpdateEntryResponse, WriteInboxRequest, WriteInboxResponse,
+    CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse, ConverseRequest,
+    ConverseResponse, DeleteEntryResponse, EntryView, IngestJobView, IngestJobsQuery,
+    IngestJobsResponse, IngestRequest, LinkCodeView, LinkedAccountView, ListCommitmentsResponse,
+    ListInboxResponse, ListRemindersResponse, MergeDraftRequest, MergeDraftResponse,
+    NotificationPreferenceUpdate, NotificationPreferenceView, PageQuery, ProposalOutcome,
+    RedeemLinkCodeRequest, RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse,
+    SearchRequest, SearchResponse, SessionView, SetReminderRequest, SetReminderView, SnoozeRequest,
+    UpcomingRemindersResponse, UpdateEntryRequest, UpdateEntryResponse, WriteInboxRequest,
+    WriteInboxResponse,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphOptions, GraphView};
@@ -84,6 +85,7 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
     Router::new()
         .route("/healthz", get(health_check))
         .route("/v1/session", get(handle_session))
+        .route("/v1/converse", post(handle_converse))
         .route("/v1/search", post(handle_search))
         .route(
             "/v1/entries/{*entry_path}",
@@ -145,6 +147,15 @@ async fn handle_session(
 ) -> Result<Json<SessionView>, ServerError> {
     let token = extract_bearer_token(&headers);
     Ok(Json(service.session(token).await?))
+}
+
+async fn handle_converse(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Json(request): Json<ConverseRequest>,
+) -> Result<Json<ConverseResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.converse(token, request).await?))
 }
 
 async fn handle_search(

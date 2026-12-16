@@ -40,6 +40,7 @@ use crate::settings::{ServiceSettings, StatePaths};
 
 mod chat_link;
 mod conflict_checks;
+mod converse;
 mod entries;
 pub use conflict_checks::run_conflict_checker;
 mod ingest_jobs;

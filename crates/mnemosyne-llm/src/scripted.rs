@@ -2,7 +2,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::error::LlmError;
-use crate::model::{ChatModel, ChatRequest, ChatResponse, LlmFuture};
+use crate::model::{
+    ChatModel, ChatRequest, ChatResponse, ConversationReply, ConversationRequest, LlmFuture,
+    ToolCall,
+};
 
 /// A chat model that returns pre-written answers in order and records every
 /// request, for tests and offline development.
@@ -10,6 +13,8 @@ pub struct ScriptedChatModel {
     name: String,
     answers: Mutex<VecDeque<String>>,
     requests: Mutex<Vec<ChatRequest>>,
+    turns: Mutex<VecDeque<(String, Vec<ToolCall>)>>,
+    conversations: Mutex<Vec<ConversationRequest>>,
 }
 
 impl ScriptedChatModel {
@@ -18,7 +23,25 @@ impl ScriptedChatModel {
             name: name.into(),
             answers: Mutex::new(answers.into_iter().collect()),
             requests: Mutex::new(Vec::new()),
+            turns: Mutex::new(VecDeque::new()),
+            conversations: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Scripts the next conversation turn: its text and the tools it calls.
+    pub fn push_turn(&self, text: impl Into<String>, tool_calls: Vec<ToolCall>) {
+        self.turns
+            .lock()
+            .expect("turns lock poisoned")
+            .push_back((text.into(), tool_calls));
+    }
+
+    /// Every conversation request so far, in order.
+    pub fn conversations(&self) -> Vec<ConversationRequest> {
+        self.conversations
+            .lock()
+            .expect("conversations lock poisoned")
+            .clone()
     }
 
     pub fn push_answer(&self, answer: impl Into<String>) {
@@ -58,6 +81,33 @@ impl ChatModel for ScriptedChatModel {
                 })?;
             Ok(ChatResponse {
                 text: answer,
+                provider: self.name.clone(),
+                model: self.name.clone(),
+            })
+        })
+    }
+
+    fn converse<'a>(
+        &'a self,
+        request: &'a ConversationRequest,
+    ) -> LlmFuture<'a, ConversationReply> {
+        Box::pin(async move {
+            self.conversations
+                .lock()
+                .expect("conversations lock poisoned")
+                .push(request.clone());
+            let (text, tool_calls) = self
+                .turns
+                .lock()
+                .expect("turns lock poisoned")
+                .pop_front()
+                .ok_or_else(|| LlmError::Transport {
+                    provider: self.name.clone(),
+                    message: "no scripted turn left".to_owned(),
+                })?;
+            Ok(ConversationReply {
+                text,
+                tool_calls,
                 provider: self.name.clone(),
                 model: self.name.clone(),
             })

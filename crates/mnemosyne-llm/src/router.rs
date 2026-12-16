@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use crate::config::LlmConfig;
 use crate::error::LlmError;
-use crate::model::{ChatModel, ChatRequest, ChatResponse, EmbeddingModel, LlmFuture, LlmTask};
+use crate::model::{
+    ChatModel, ChatRequest, ChatResponse, ConversationReply, ConversationRequest, EmbeddingModel,
+    LlmFuture, LlmTask,
+};
 
 /// A task's models in order: each failure (an outage, an error status, a
 /// refusal, an answer cut short or malformed) passes the request to the next
@@ -22,26 +25,40 @@ impl ChatModel for FallbackChain {
     }
 
     fn complete<'a>(&'a self, request: &'a ChatRequest) -> LlmFuture<'a, ChatResponse> {
-        Box::pin(async move {
-            let mut failure = None;
-            for (index, model) in self.models.iter().enumerate() {
-                match model.complete(request).await {
-                    Ok(response) => return Ok(response),
-                    Err(error) => {
-                        if let Some(next) = self.models.get(index + 1) {
-                            eprintln!(
-                                "task `{}`: {} failed ({error}); trying {}",
-                                self.task,
-                                model.describe(),
-                                next.describe()
-                            );
-                        }
-                        failure = Some(error);
+        Box::pin(self.first_answer(move |model| model.complete(request)))
+    }
+
+    fn converse<'a>(
+        &'a self,
+        request: &'a ConversationRequest,
+    ) -> LlmFuture<'a, ConversationReply> {
+        Box::pin(self.first_answer(move |model| model.converse(request)))
+    }
+}
+
+impl FallbackChain {
+    async fn first_answer<'a, T>(
+        &'a self,
+        ask: impl Fn(&'a Arc<dyn ChatModel>) -> LlmFuture<'a, T>,
+    ) -> Result<T, LlmError> {
+        let mut failure = None;
+        for (index, model) in self.models.iter().enumerate() {
+            match ask(model).await {
+                Ok(answer) => return Ok(answer),
+                Err(error) => {
+                    if let Some(next) = self.models.get(index + 1) {
+                        eprintln!(
+                            "task `{}`: {} failed ({error}); trying {}",
+                            self.task,
+                            model.describe(),
+                            next.describe()
+                        );
                     }
+                    failure = Some(error);
                 }
             }
-            Err(failure.unwrap_or(LlmError::Unrouted(self.task)))
-        })
+        }
+        Err(failure.unwrap_or(LlmError::Unrouted(self.task)))
     }
 }
 
@@ -49,6 +66,7 @@ impl ChatModel for FallbackChain {
 #[derive(Default, Clone)]
 pub struct ModelRouter {
     chat_model: Option<Arc<dyn ChatModel>>,
+    agent_model: Option<Arc<dyn ChatModel>>,
     embedder: Option<Arc<dyn EmbeddingModel>>,
 }
 
@@ -60,23 +78,25 @@ impl ModelRouter {
                 LlmError::Config(format!("route `{task}` uses unknown provider `{name}`"))
             })
         };
-        let task = LlmTask::Chat;
-        let routes = config.tasks.routes(task);
-        let mut models = Vec::with_capacity(routes.len());
-        for route in routes {
-            let provider = provider_for(task, &route.provider)?;
-            models.push(
-                provider
-                    .adapter
-                    .adapter()
-                    .chat_model(&route.provider, provider, route)?,
-            );
-        }
-        router.chat_model = match models.len() {
-            0 => None,
-            1 => Some(models.remove(0)),
-            _ => Some(Arc::new(FallbackChain { task, models })),
+        let chat_models = |task: LlmTask| -> Result<Option<Arc<dyn ChatModel>>, LlmError> {
+            let routes = config.tasks.routes(task);
+            let mut models = Vec::with_capacity(routes.len());
+            for route in routes {
+                let provider = provider_for(task, &route.provider)?;
+                models.push(provider.adapter.adapter().chat_model(
+                    &route.provider,
+                    provider,
+                    route,
+                )?);
+            }
+            Ok(match models.len() {
+                0 => None,
+                1 => Some(models.remove(0)),
+                _ => Some(Arc::new(FallbackChain { task, models })),
+            })
         };
+        router.chat_model = chat_models(LlmTask::Chat)?;
+        router.agent_model = chat_models(LlmTask::Agent)?;
         if let Some(route) = config.tasks.routes(LlmTask::Embed).first() {
             let provider = provider_for(LlmTask::Embed, &route.provider)?;
             router.embedder = Some(provider.adapter.adapter().embedding_model(
@@ -93,6 +113,11 @@ impl ModelRouter {
         self
     }
 
+    pub fn with_agent_model(mut self, model: Arc<dyn ChatModel>) -> Self {
+        self.agent_model = Some(model);
+        self
+    }
+
     pub fn with_embedder(mut self, embedder: Arc<dyn EmbeddingModel>) -> Self {
         self.embedder = Some(embedder);
         self
@@ -103,6 +128,14 @@ impl ModelRouter {
         self.chat_model
             .clone()
             .ok_or(LlmError::Unrouted(LlmTask::Chat))
+    }
+
+    /// The models that hold conversations: the `agent` route, else `chat`.
+    pub fn agent_model(&self) -> Result<Arc<dyn ChatModel>, LlmError> {
+        self.agent_model
+            .clone()
+            .or_else(|| self.chat_model.clone())
+            .ok_or(LlmError::Unrouted(LlmTask::Agent))
     }
 
     /// The embedding model, if any.

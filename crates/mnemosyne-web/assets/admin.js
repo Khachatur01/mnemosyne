@@ -19,6 +19,7 @@ const ADMIN_TABS = [
 
 const TASK_HINTS = {
   chat: "Reads text: extracts entries from ingested sources, checks proposals for duplicates and contradictions, and drafts merged text.",
+  agent: "Conversations with tools: the assistant in the web app and the Telegram bot. Leave empty to use the chat models.",
   embed: "Vectors for search by meaning and near-duplicate detection. Changing it re-indexes the vault.",
 };
 
@@ -441,7 +442,7 @@ function routeRow(overview, task) {
     null,
     task,
     " ",
-    routed.length ? badge(routed[0], "accent") : badge("not routed"),
+    routed.length ? badge(routed[0], "accent") : badge(task === "agent" ? "uses the chat models" : "not routed"),
     routed.length > 1 ? badge(`+${routed.length - 1} fallback${routed.length > 2 ? "s" : ""}`) : null,
   );
   const hint = element("p", { class: "hint" }, TASK_HINTS[task] || "");
@@ -505,7 +506,7 @@ function routeRow(overview, task) {
       { class: "hint" },
       isEmbed
         ? "One model: vectors from different models cannot be compared, so there is no fallback."
-        : "Models are tried in order: when one fails (down, an error, a refusal, an answer cut short), the next one answers. No models leaves the task unavailable.",
+        : `Models are tried in order: when one fails (down, an error, a refusal, an answer cut short), the next one answers. ${task === "agent" ? "No models: the chat models answer." : "No models leaves the task unavailable."}`,
     ),
     actionForm(
       { class: "stack" },

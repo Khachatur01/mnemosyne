@@ -1,14 +1,16 @@
 //! What the bot does with a Telegram update: the commands of a linked chat,
-//! capturing plain messages, button presses, and reminders pushed by the
-//! service. A linked chat holds the owner token; a chat that is not linked
-//! reaches nothing.
+//! conversation with the service's assistant for plain messages, button
+//! presses, and reminders pushed by the service. A linked chat holds the
+//! owner token; a chat that is not linked reaches nothing.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use mnemosyne_cli::{
-    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliError, CliIngestRequest, CliPage,
-    CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliSourceFormat,
-    MnemosyneRestClient,
+    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliConverseTurn, CliError,
+    CliIngestRequest, CliPage, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest,
+    CliSourceFormat, MnemosyneRestClient,
 };
 
 use crate::api::{Button, CallbackQuery, Message, TelegramApi, TelegramError, Update};
@@ -19,14 +21,23 @@ const MAX_MESSAGE_CHARS: usize = 3500;
 const EXCERPT_CHARS: usize = 600;
 const ITEMS_PER_LIST: usize = 5;
 const CALLBACK_PREFIX: &str = "a:";
+/// Turns of a conversation the assistant is sent; older ones are dropped.
+const CONVERSATION_TURNS: usize = 30;
+/// A conversation left alone this long starts over.
+const CONVERSATION_IDLE: Duration = Duration::from_secs(6 * 60 * 60);
+/// Telegram shows "typing…" for about five seconds.
+const TYPING_REFRESH: Duration = Duration::from_secs(4);
 
 const HELP: &str = "I keep your notes and reminders in Mnemosyne.\n\
 \n\
 Link this chat first: make a code in the web app or with `mnemosyne-cli link`, then send\n\
 /link CODE\n\
 \n\
-After that:\n\
-• send any message to capture it for review\n\
+After that, just talk to me: ask about your people, projects and plans, tell me what \
+to remember, ask me to remind you of something or to go through your inbox.\n\
+\n\
+• /new — start a new conversation\n\
+• /capture TEXT — extract entries from a note, without conversation\n\
 • /inbox — review what was captured\n\
 • /tasks — open commitments\n\
 • /search WORDS — find entries\n\
@@ -71,10 +82,18 @@ impl PushedEvent {
     }
 }
 
+/// What a chat has said to the assistant lately. Kept in memory only: a
+/// restart starts every conversation over.
+struct Conversation {
+    turns: Vec<CliConverseTurn>,
+    last_used: Instant,
+}
+
 pub struct Bot {
     telegram: Arc<dyn TelegramApi>,
     state: Arc<BotState>,
     server_url: String,
+    conversations: Mutex<HashMap<i64, Conversation>>,
 }
 
 impl Bot {
@@ -87,6 +106,7 @@ impl Bot {
             telegram,
             state,
             server_url: server_url.into(),
+            conversations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -264,12 +284,26 @@ impl Bot {
             Some("inbox") => self.inbox(chat_id).await,
             Some("tasks" | "commitments") => self.tasks(chat_id).await,
             Some("search") => self.search(chat_id, argument).await,
+            Some("new" | "reset") => {
+                self.forget_conversation(chat_id);
+                self.reply(chat_id, "Starting over. What is on your mind?")
+                    .await;
+            }
+            Some("capture") if argument.is_empty() => {
+                self.reply(chat_id, "Send /capture followed by the note.")
+                    .await;
+            }
+            Some("capture") => {
+                if let Some(chat) = self.state.chat(chat_id) {
+                    self.capture(chat_id, &chat, message, argument).await;
+                }
+            }
             Some(_) => {
                 self.reply(chat_id, "I do not know that command. Try /help.")
                     .await
             }
             None => match self.state.chat(chat_id) {
-                Some(chat) => self.capture(chat_id, &chat, message, text).await,
+                Some(chat) => self.converse(chat_id, &chat, text).await,
                 None => self.reply_not_linked(chat_id).await,
             },
         }
@@ -317,7 +351,7 @@ impl Bot {
                 .await;
             return;
         }
-        self.reply(chat_id, "Linked. Send me anything to capture it, or /help.")
+        self.reply(chat_id, "Linked. Talk to me about anything, or see /help.")
             .await;
     }
 
@@ -379,6 +413,79 @@ impl Bot {
             }
             Err(error) => self.report_failure(chat_id, &error).await,
         }
+    }
+
+    /// Sends the conversation so far and this message to the assistant and
+    /// passes on its answer. A failed answer leaves the conversation as it was.
+    async fn converse(&self, chat_id: i64, chat: &LinkedChat, text: &str) {
+        let client = match self.client_of(chat) {
+            Ok(client) => client,
+            Err(error) => return self.report_failure(chat_id, &error).await,
+        };
+        let mut turns = self.conversation(chat_id);
+        turns.push(CliConverseTurn::owner(text));
+        let telegram = self.telegram.clone();
+        let typing = tokio::spawn(async move {
+            loop {
+                let _ = telegram.send_typing(chat_id).await;
+                tokio::time::sleep(TYPING_REFRESH).await;
+            }
+        });
+        let answer = client.converse(&turns).await;
+        typing.abort();
+        match answer {
+            Ok(answer) => {
+                turns.push(CliConverseTurn::assistant(answer.reply.clone()));
+                self.keep_conversation(chat_id, turns);
+                for part in split_message(&answer.reply, MAX_MESSAGE_CHARS) {
+                    self.reply(chat_id, &part).await;
+                }
+            }
+            Err(error) if matches!(error.http_status(), Some(502..=504)) => {
+                self.reply(
+                    chat_id,
+                    &format!(
+                        "{}\nThe assistant's model is not available. /capture TEXT still saves a note for later.",
+                        explain(&error)
+                    ),
+                )
+                .await;
+            }
+            Err(error) => self.report_failure(chat_id, &error).await,
+        }
+    }
+
+    /// The chat's recent turns; none when it has been idle too long.
+    fn conversation(&self, chat_id: i64) -> Vec<CliConverseTurn> {
+        let conversations = self.conversations.lock().expect("conversations lock");
+        conversations
+            .get(&chat_id)
+            .filter(|conversation| conversation.last_used.elapsed() < CONVERSATION_IDLE)
+            .map(|conversation| conversation.turns.clone())
+            .unwrap_or_default()
+    }
+
+    fn keep_conversation(&self, chat_id: i64, mut turns: Vec<CliConverseTurn>) {
+        if turns.len() > CONVERSATION_TURNS {
+            turns.drain(..turns.len() - CONVERSATION_TURNS);
+        }
+        self.conversations
+            .lock()
+            .expect("conversations lock")
+            .insert(
+                chat_id,
+                Conversation {
+                    turns,
+                    last_used: Instant::now(),
+                },
+            );
+    }
+
+    fn forget_conversation(&self, chat_id: i64) {
+        self.conversations
+            .lock()
+            .expect("conversations lock")
+            .remove(&chat_id);
     }
 
     async fn capture(&self, chat_id: i64, chat: &LinkedChat, message: &Message, text: &str) {
@@ -689,6 +796,31 @@ fn explain(error: &CliError) -> String {
     }
 }
 
+/// Splits a long answer into messages Telegram accepts, at line breaks
+/// where it can.
+fn split_message(text: &str, limit: usize) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    for line in text.split_inclusive('\n') {
+        if current.chars().count() + line.chars().count() > limit && !current.is_empty() {
+            parts.push(std::mem::take(&mut current).trim_end().to_owned());
+        }
+        if line.chars().count() > limit {
+            let characters: Vec<char> = line.chars().collect();
+            for piece in characters.chunks(limit) {
+                parts.push(piece.iter().collect::<String>().trim_end().to_owned());
+            }
+        } else {
+            current.push_str(line);
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(current.trim_end().to_owned());
+    }
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
 fn clip(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();
@@ -699,7 +831,18 @@ fn clip(text: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip, split_command};
+    use super::{clip, split_command, split_message};
+
+    #[test]
+    fn long_answers_split_at_line_breaks() {
+        assert_eq!(split_message("short", 10), ["short"]);
+        assert_eq!(
+            split_message("first line\nsecond line\nthird", 12),
+            ["first line", "second line", "third"]
+        );
+        assert_eq!(split_message("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert!(split_message("  \n", 10).is_empty());
+    }
 
     #[test]
     fn commands_split_from_their_arguments_and_bot_names() {

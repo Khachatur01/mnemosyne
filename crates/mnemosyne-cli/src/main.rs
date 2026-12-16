@@ -6,10 +6,11 @@ use std::process::ExitCode;
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use mnemosyne_cli::{
-    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliError, CliIngestJob, CliIngestRequest,
-    CliMergeDraftRequest, CliNotificationPreferenceUpdate, CliNotificationPreferenceView, CliPage,
-    CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest,
-    CliSourceFormat, CliUpdateEntryResponse, CliWriteInboxRequest, MnemosyneRestClient,
+    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliConverseTurn, CliError, CliIngestJob,
+    CliIngestRequest, CliMergeDraftRequest, CliNotificationPreferenceUpdate,
+    CliNotificationPreferenceView, CliPage, CliProposalOutcome, CliReviewDecision,
+    CliReviewInboxRequest, CliSearchRequest, CliSourceFormat, CliUpdateEntryResponse,
+    CliWriteInboxRequest, MnemosyneRestClient,
 };
 use mnemosyne_core::ClaimAttribution;
 
@@ -148,6 +149,10 @@ enum Command {
 
     /// Read a full OKF entry (or `index.md`) and its link neighborhood.
     Read { path: String },
+
+    /// Talk with the assistant: one question, or with none a conversation
+    /// read line by line from the terminal (an empty line or Ctrl-D ends it).
+    Chat { message: Vec<String> },
 
     /// Change an entry: any field or its status. Fields not given stay;
     /// `--clear-*` removes an optional one. Not for inbox proposals (review them).
@@ -513,6 +518,54 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     );
                 }
                 print_next_page(response.page.and_then(|page| page.next_offset));
+            }
+        }
+        Command::Chat { message } => {
+            let mut turns = Vec::new();
+            let one_question = !message.is_empty();
+            let mut pending = (!message.is_empty()).then(|| message.join(" "));
+            loop {
+                let text = match pending.take() {
+                    Some(text) => text,
+                    None if one_question => break,
+                    None => {
+                        eprint!("> ");
+                        let mut line = String::new();
+                        if std::io::stdin().read_line(&mut line).map_err(|error| {
+                            CliError::Config(format!("cannot read the terminal: {error}"))
+                        })? == 0
+                            || line.trim().is_empty()
+                        {
+                            break;
+                        }
+                        line.trim().to_owned()
+                    }
+                };
+                turns.push(CliConverseTurn::owner(text));
+                let answer = client.converse(&turns).await?;
+                if output_json {
+                    println!("{}", serde_json::to_string_pretty(&answer)?);
+                } else {
+                    println!("{}", answer.reply);
+                    if !answer.actions.is_empty() {
+                        let used: Vec<String> = answer
+                            .actions
+                            .iter()
+                            .map(|action| {
+                                if action.ok {
+                                    action.tool.clone()
+                                } else {
+                                    format!("{} (failed)", action.tool)
+                                }
+                            })
+                            .collect();
+                        eprintln!("[used: {}]", used.join(", "));
+                    }
+                }
+                turns.push(CliConverseTurn::assistant(answer.reply));
+                if turns.len() > 60 {
+                    turns.drain(..2);
+                }
             }
         }
         Command::Edit { path, changes } => {
@@ -1808,6 +1861,10 @@ mod tests {
         );
         assert!(CliArgs::try_parse_from(["mnemosyne-cli", "mv", "a.md", "b.md"]).is_ok());
         assert!(CliArgs::try_parse_from(["mnemosyne-cli", "rm", "a.md"]).is_ok());
+        let chat = CliArgs::try_parse_from(["mnemosyne-cli", "chat", "who", "is", "Sam?"]).unwrap();
+        assert!(
+            matches!(chat.command, Command::Chat { message } if message.join(" ") == "who is Sam?")
+        );
     }
 
     #[test]

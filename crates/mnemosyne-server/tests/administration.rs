@@ -166,7 +166,10 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     let (_, overview) = server.get(&owner, "/v1/admin").await;
     assert_eq!(overview["revision"]["revision"], 1);
     assert_eq!(overview["settings"]["owner_names"], json!([]));
-    assert_eq!(overview["catalog"]["tasks"], json!(["chat", "embed"]));
+    assert_eq!(
+        overview["catalog"]["tasks"],
+        json!(["chat", "agent", "embed"])
+    );
 
     // The owner's names.
     let outcome = server

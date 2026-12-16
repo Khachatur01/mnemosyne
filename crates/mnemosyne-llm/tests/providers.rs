@@ -8,7 +8,10 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
-use mnemosyne_llm::{ChatRequest, LlmConfig, LlmError, ModelRouter};
+use mnemosyne_llm::{
+    ChatRequest, ConversationMessage, ConversationRequest, LlmConfig, LlmError, ModelRouter,
+    ToolCall, ToolResult, ToolSpec,
+};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -367,4 +370,144 @@ async fn without_a_timeout_a_slow_answer_is_awaited() {
         .await
         .unwrap();
     assert_eq!(response.text, "{\"items\": []}");
+}
+
+fn conversation_so_far() -> ConversationRequest {
+    ConversationRequest {
+        system: "be brief".to_owned(),
+        messages: vec![
+            ConversationMessage::User("who is Sam?".to_owned()),
+            ConversationMessage::Assistant {
+                text: "Looking.".to_owned(),
+                tool_calls: vec![ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "search".to_owned(),
+                    input: json!({ "query": "Sam" }),
+                }],
+            },
+            ConversationMessage::ToolResults(vec![ToolResult {
+                call_id: "call-1".to_owned(),
+                content: "{\"results\":[]}".to_owned(),
+                is_error: false,
+            }]),
+        ],
+        tools: vec![ToolSpec {
+            name: "search".to_owned(),
+            description: "Search entries".to_owned(),
+            input_schema: json!({ "type": "object", "properties": { "query": { "type": "string" } } }),
+        }],
+        max_tokens: None,
+    }
+}
+
+#[tokio::test]
+async fn both_adapters_hold_conversations_with_tools() {
+    let (base_url, server) = start(vec![
+        (
+            200,
+            json!({
+                "model": "claude-opus-5-5",
+                "stop_reason": "tool_use",
+                "content": [
+                    { "type": "text", "text": "Reading." },
+                    { "type": "tool_use", "id": "toolu_2", "name": "read", "input": { "path": "people/sam.md" } }
+                ]
+            }),
+        ),
+        (
+            200,
+            json!({
+                "model": "qwen3",
+                "choices": [{ "finish_reason": "tool_calls", "message": {
+                    "content": null,
+                    "tool_calls": [
+                        { "id": "c2", "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"people/sam.md\"}" } },
+                        { "type": "function", "function": { "name": "search", "arguments": "not json" } }
+                    ]
+                } }]
+            }),
+        ),
+        (
+            200,
+            json!({
+                "model": "qwen3",
+                "choices": [{ "finish_reason": "stop", "message": { "content": "Sam is a colleague." } }]
+            }),
+        ),
+    ])
+    .await;
+    // SAFETY: tests in this binary do not read this variable concurrently.
+    unsafe { std::env::set_var("MNEMOSYNE_TEST_AGENT_KEY", "sk-test") };
+    let router = ModelRouter::from_config(&config(&format!(
+        r#"
+[providers.claude]
+adapter = "anthropic"
+base_url = "{base_url}"
+api_key_env = "MNEMOSYNE_TEST_AGENT_KEY"
+options = {{ server_fallbacks = false }}
+
+[providers.local]
+adapter = "openai-compatible"
+base_url = "{base_url}/v1"
+
+[tasks]
+agent = [{{ provider = "claude", model = "claude-opus-5-5" }}]
+chat = [{{ provider = "local", model = "qwen3" }}]
+"#
+    )))
+    .unwrap();
+    let request = conversation_so_far();
+
+    let claude = router.agent_model().unwrap();
+    assert_eq!(claude.describe(), "claude/claude-opus-5-5");
+    let turn = claude.converse(&request).await.unwrap();
+    assert_eq!(turn.text, "Reading.");
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].id, "toolu_2");
+    assert_eq!(turn.tool_calls[0].input, json!({ "path": "people/sam.md" }));
+
+    let local = router.chat_model().unwrap();
+    let turn = local.converse(&request).await.unwrap();
+    assert_eq!(turn.text, "");
+    assert_eq!(turn.tool_calls[0].input, json!({ "path": "people/sam.md" }));
+    assert_eq!(
+        (turn.tool_calls[1].id.as_str(), &turn.tool_calls[1].input),
+        ("call_1", &json!("not json")),
+        "unparsable arguments reach the tool, which refuses them"
+    );
+    let turn = local.converse(&request).await.unwrap();
+    assert!(turn.tool_calls.is_empty());
+    assert_eq!(turn.text, "Sam is a colleague.");
+
+    let requests = server.requests.lock().unwrap();
+    let anthropic = &requests[0].2;
+    assert_eq!(anthropic["tools"][0]["input_schema"]["type"], "object");
+    assert_eq!(anthropic["messages"][1]["content"][1]["type"], "tool_use");
+    assert_eq!(anthropic["messages"][1]["content"][1]["id"], "call-1");
+    assert_eq!(
+        anthropic["messages"][2]["content"][0],
+        json!({ "type": "tool_result", "tool_use_id": "call-1", "content": "{\"results\":[]}", "is_error": false })
+    );
+    let openai = &requests[1].2;
+    assert_eq!(openai["tools"][0]["function"]["name"], "search");
+    assert_eq!(openai["messages"][0]["role"], "system");
+    assert_eq!(
+        openai["messages"][2]["tool_calls"][0]["function"]["arguments"],
+        "{\"query\":\"Sam\"}"
+    );
+    assert_eq!(
+        openai["messages"][3],
+        json!({ "role": "tool", "tool_call_id": "call-1", "content": "{\"results\":[]}" })
+    );
+}
+
+#[tokio::test]
+async fn an_unrouted_agent_uses_the_chat_route() {
+    let router = ModelRouter::default()
+        .with_chat_model(Arc::new(mnemosyne_llm::ScriptedChatModel::new("chat", [])));
+    assert_eq!(router.agent_model().unwrap().describe(), "chat");
+    assert!(matches!(
+        ModelRouter::default().agent_model(),
+        Err(LlmError::Unrouted(mnemosyne_llm::LlmTask::Agent))
+    ));
 }

@@ -51,7 +51,8 @@ flowchart LR
 | Ingestion pipeline | normalize → extract (LLM) → dedupe → conflict-check → inbox |
 | Index | Full-text, embeddings, backlink graph, rebuilt from the repos at any time |
 | Scheduler | Pollers, commitment reminders, `stale_after` sweeps, digests |
-| LLM router | Config maps two routes (`chat` and `embed`) to local or cloud models |
+| LLM router | Config maps three routes (`chat`, `agent` and `embed`) to local or cloud models; chat models also hold conversations with tool calls |
+| Assistant | `POST /v1/converse`: a stateless tool loop on the `agent` model over a read-and-propose subset of the MCP tools (no direct edits or administration); clients send the conversation |
 
 ## 3. Storage & hybrid model
 - **Canonical storage:** OKF in git (one repository, the vault at `<state-dir>/vault`, outside this project), with a Turso (embedded, SQLite-compatible) index alongside.

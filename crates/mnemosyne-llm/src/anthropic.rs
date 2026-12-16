@@ -7,7 +7,10 @@ use crate::adapter::{Adapter, AdapterDescriptor, AdapterOption, Requirement};
 use crate::config::{ProviderConfig, ReasoningEffort, TaskRoute};
 use crate::error::LlmError;
 use crate::http::{JsonTransport, join_url};
-use crate::model::{ChatModel, ChatRequest, ChatResponse, LlmFuture};
+use crate::model::{
+    ChatModel, ChatRequest, ChatResponse, ConversationMessage, ConversationReply,
+    ConversationRequest, LlmFuture, ToolCall,
+};
 
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2026-10-21";
@@ -168,8 +171,14 @@ impl AnthropicChatModel {
             "system": request.system,
             "messages": [{ "role": "user", "content": request.user }],
         });
+        self.add_options(&mut body, request.json_schema.as_ref());
+        body
+    }
+
+    /// Output format, reasoning effort and server-side fallback.
+    fn add_options(&self, body: &mut Value, json_schema: Option<&Value>) {
         let mut output_config = Map::new();
-        if let Some(schema) = &request.json_schema {
+        if let Some(schema) = json_schema {
             output_config.insert(
                 "format".to_owned(),
                 json!({ "type": "json_schema", "schema": schema }),
@@ -187,34 +196,129 @@ impl AnthropicChatModel {
         if self.server_fallbacks {
             body["fallbacks"] = Value::String("default".to_owned());
         }
+    }
+
+    fn conversation_body(&self, request: &ConversationRequest) -> Value {
+        let messages: Vec<Value> = request
+            .messages
+            .iter()
+            .map(|message| match message {
+                ConversationMessage::User(text) => json!({ "role": "user", "content": text }),
+                ConversationMessage::Assistant { text, tool_calls } => {
+                    let mut content = Vec::new();
+                    if !text.is_empty() {
+                        content.push(json!({ "type": "text", "text": text }));
+                    }
+                    content.extend(tool_calls.iter().map(|call| {
+                        json!({ "type": "tool_use", "id": call.id, "name": call.name, "input": call.input })
+                    }));
+                    json!({ "role": "assistant", "content": content })
+                }
+                ConversationMessage::ToolResults(results) => {
+                    let content: Vec<Value> = results
+                        .iter()
+                        .map(|result| {
+                            json!({
+                                "type": "tool_result",
+                                "tool_use_id": result.call_id,
+                                "content": result.content,
+                                "is_error": result.is_error,
+                            })
+                        })
+                        .collect();
+                    json!({ "role": "user", "content": content })
+                }
+            })
+            .collect();
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": request.max_tokens.unwrap_or(self.max_tokens),
+            "system": request.system,
+            "messages": messages,
+        });
+        if !request.tools.is_empty() {
+            body["tools"] = request
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.input_schema,
+                    })
+                })
+                .collect();
+        }
+        self.add_options(&mut body, None);
         body
     }
 
-    fn parse_response(&self, response: &Value) -> Result<ChatResponse, LlmError> {
+    /// The content blocks of an answer that finished normally.
+    fn checked_content<'a>(&self, response: &'a Value) -> Result<&'a [Value], LlmError> {
         let provider = self.transport.provider_name.clone();
         match response.get("stop_reason").and_then(Value::as_str) {
             Some("refusal") => return Err(LlmError::Refusal { provider }),
             Some("max_tokens") => return Err(LlmError::Truncated { provider }),
             _ => {}
         }
-        let content = response
+        response
             .get("content")
             .and_then(Value::as_array)
-            .ok_or_else(|| self.transport.invalid_response("missing `content` array"))?;
-        let text: String = content
+            .map(Vec::as_slice)
+            .ok_or_else(|| self.transport.invalid_response("missing `content` array"))
+    }
+
+    fn answer_text(content: &[Value]) -> String {
+        content
             .iter()
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
             .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect();
-        let model = response
+            .collect()
+    }
+
+    fn answer_model(&self, response: &Value) -> String {
+        response
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or(&self.model)
-            .to_owned();
+            .to_owned()
+    }
+
+    fn parse_response(&self, response: &Value) -> Result<ChatResponse, LlmError> {
+        let content = self.checked_content(response)?;
         Ok(ChatResponse {
-            text,
+            text: Self::answer_text(content),
             provider: self.transport.provider_name.clone(),
-            model,
+            model: self.answer_model(response),
+        })
+    }
+
+    fn parse_turn(&self, response: &Value) -> Result<ConversationReply, LlmError> {
+        let content = self.checked_content(response)?;
+        let mut tool_calls = Vec::new();
+        for block in content {
+            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                continue;
+            }
+            let (Some(id), Some(name)) = (
+                block.get("id").and_then(Value::as_str),
+                block.get("name").and_then(Value::as_str),
+            ) else {
+                return Err(self
+                    .transport
+                    .invalid_response("`tool_use` without id or name"));
+            };
+            tool_calls.push(ToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                input: block.get("input").cloned().unwrap_or_else(|| json!({})),
+            });
+        }
+        Ok(ConversationReply {
+            text: Self::answer_text(content),
+            tool_calls,
+            provider: self.transport.provider_name.clone(),
+            model: self.answer_model(response),
         })
     }
 }
@@ -232,6 +336,20 @@ impl ChatModel for AnthropicChatModel {
                 .post_json(&self.url, &self.headers, &body)
                 .await?;
             self.parse_response(&response)
+        })
+    }
+
+    fn converse<'a>(
+        &'a self,
+        request: &'a ConversationRequest,
+    ) -> LlmFuture<'a, ConversationReply> {
+        Box::pin(async move {
+            let body = self.conversation_body(request);
+            let response = self
+                .transport
+                .post_json(&self.url, &self.headers, &body)
+                .await?;
+            self.parse_turn(&response)
         })
     }
 }

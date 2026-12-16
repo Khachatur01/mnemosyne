@@ -145,6 +145,7 @@ struct Harness {
     bot: Arc<Bot>,
     state: Arc<BotState>,
     extractor: Arc<ScriptedChatModel>,
+    agent: Arc<ScriptedChatModel>,
     _directory: tempfile::TempDir,
 }
 
@@ -211,7 +212,9 @@ impl Harness {
             },
         };
         let extractor = Arc::new(ScriptedChatModel::new("scripted", []));
+        let agent = Arc::new(ScriptedChatModel::new("agent", []));
         let router = ModelRouter::default()
+            .with_agent_model(agent.clone())
             .with_chat_model(Arc::new(ScriptedReaderAndJudge::new(
                 extractor.clone(),
                 Arc::new(ScriptedChatModel::new("judge", [])),
@@ -258,6 +261,7 @@ impl Harness {
             bot,
             state,
             extractor,
+            agent,
             _directory: directory,
         }
     }
@@ -328,7 +332,7 @@ async fn a_linked_chat_captures_reviews_and_completes() {
     let harness = Harness::start().await;
     harness.link(OWNER_CHAT).await;
 
-    // Capture: a plain message goes to the inbox.
+    // Capture: a note goes through extraction to the inbox.
     harness.extractor.push_answer(
         json!({ "items": [{
             "entry_type": "preference",
@@ -344,7 +348,7 @@ async fn a_linked_chat_captures_reviews_and_completes() {
         .to_string(),
     );
     let answers = harness
-        .say(OWNER_CHAT, "I always want a window seat.")
+        .say(OWNER_CHAT, "/capture I always want a window seat.")
         .await;
     assert!(answers[0].text.starts_with("Reading it"), "{answers:?}");
     // The server's worker reads it; the bot's next pass tells the chat.
@@ -414,6 +418,58 @@ async fn a_linked_chat_captures_reviews_and_completes() {
     let answers = harness.say(OWNER_CHAT, "/status").await;
     assert!(answers[0].text.contains("is linked"), "{answers:?}");
     assert!(answers[0].text.contains("Reminders are on"), "{answers:?}");
+}
+
+#[tokio::test]
+async fn plain_messages_are_a_conversation_with_the_assistant() {
+    let harness = Harness::start().await;
+    harness.link(OWNER_CHAT).await;
+
+    harness.agent.push_turn(
+        "",
+        vec![mnemosyne_llm::ToolCall {
+            id: "c1".to_owned(),
+            name: "list_commitments".to_owned(),
+            input: json!({}),
+        }],
+    );
+    harness
+        .agent
+        .push_turn("You have two: file taxes and renew your visa.", vec![]);
+    let answers = harness.say(OWNER_CHAT, "What do I have to do?").await;
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(
+        answers[0].text,
+        "You have two: file taxes and renew your visa."
+    );
+
+    // The next message carries the conversation so far.
+    harness.agent.push_turn("Taxes are due 2027-03-10.", vec![]);
+    let answers = harness.say(OWNER_CHAT, "Which comes first?").await;
+    assert_eq!(answers[0].text, "Taxes are due 2027-03-10.");
+    let conversations = harness.agent.conversations();
+    let last = conversations.last().unwrap();
+    assert_eq!(last.messages.len(), 3, "{:?}", last.messages);
+    assert_eq!(
+        last.messages[2],
+        mnemosyne_llm::ConversationMessage::User("Which comes first?".to_owned())
+    );
+
+    // /new starts over; a long answer arrives in several messages.
+    let answers = harness.say(OWNER_CHAT, "/new").await;
+    assert!(answers[0].text.starts_with("Starting over"), "{answers:?}");
+    let long_answer = format!("{}\n{}", "a".repeat(3000), "b".repeat(3000));
+    harness.agent.push_turn(long_answer, vec![]);
+    let answers = harness.say(OWNER_CHAT, "Tell me everything.").await;
+    assert_eq!(answers.len(), 2, "split at the line break");
+    assert_eq!(
+        harness.agent.conversations().last().unwrap().messages.len(),
+        1
+    );
+
+    // When the model fails, the chat hears why and how to save a note.
+    let answers = harness.say(OWNER_CHAT, "Are you there?").await;
+    assert!(answers[0].text.contains("/capture"), "{answers:?}");
 }
 
 #[tokio::test]

@@ -115,6 +115,7 @@ Sign in with the owner token. Tick **Keep me signed in on this device** to remem
 | **Search** | Find entries by words and meaning. Filter by type; include inbox or archived entries |
 | *Entry* (from any link) | Read an entry: rendered Markdown, metadata, sources, links to and from it. Commitments get **Mark done** / **Reopen** |
 | **Graph** | Entries as dots and their [[wikilinks]] as lines, like Obsidian: colours by type (click a type to hide it), bigger dots for more links, dashed dots for links to entries not written yet. Drag, scroll to zoom, hover to light up an entry's neighbours, click to open it. **Show in the graph** on an entry draws its neighbourhood 1 to 3 links deep |
+| **Assistant** | Talk with a model that searches your vault and writes things down for you (see below) |
 | **Inbox** | Review proposals: accept, edit, merge, reject. Shows source quotes, the model's confidence, and contradictions |
 | **Commitments** | Open commitments, soonest due first, with "in 3 days" / "2 days overdue". Mark them done |
 | **Remember** | Write an entry. It goes to the inbox |
@@ -126,6 +127,8 @@ Sign in with the owner token. Tick **Keep me signed in on this device** to remem
 Forms offer choices instead of free text wherever the set is known (entry types, time zones, reminder days), and actions that would be refused are disabled with the reason beside them. The server checks everything again.
 
 **Changing an entry.** Below an entry, **Edit** changes its title, type, text, status, stale-after date, attribution, author and sources, plus the due date or schedule when its type has them; only what you changed is saved, and an emptied field is removed. Status offers only the allowed next steps: archiving moves the entry under `archive/`, making an archived entry active moves it back. **Move or rename** gives it a new path; links to it in other entries are rewritten and its reminders follow it. **Delete** removes it after you confirm (git history keeps it) and lists the entries whose links now lead nowhere. Inbox proposals are changed through review instead, and the vault's `index.md` offers none of these.
+
+**The Assistant.** Ask questions and tell it things in plain language; it searches and reads your vault to answer, and what you ask it to keep goes to the inbox for review (see [The assistant](#the-assistant)). Enter sends, Shift+Enter starts a new line. A reply can take a while, since the model may look several things up first; under each reply a muted line lists the tools it used, marking any that failed. The conversation lives only in the open page: it is gone after a reload or sign-out, and **New conversation** starts over. If the reply fails, the error shows under the box and your message stays there to send again. It needs a model on the `agent` route, or on `chat` when `agent` is empty.
 
 ---
 
@@ -373,7 +376,13 @@ mnemosyne-telegram \
 
 To receive reminders in Telegram, add a `webhook` channel pointing at `http://127.0.0.1:8082/reminders` with the push secret as its `bearer_token`, and enable that channel in **Settings → Reminders**. The bot sends each reminder to every linked chat.
 
-To link a chat, make a one-time link code (valid 15 minutes) in **Settings → Chat bot**, with `mnemosyne-cli link`, or via MCP `link_chat`, then send `/link CODE` to the bot in a private chat. Redeeming the code gives the bot the owner token, which it keeps for that chat. Then free text is ingested into the inbox, `/inbox` lists proposals with **Accept** / **Reject** buttons, `/tasks` lists open commitments with **Done** buttons, `/search WORDS` searches, `/status` (or `/whoami`) says whether the chat is linked and reminders are on, and `/unlink` makes the bot forget the chat. A new owner token (see [Lost or leaked token](#lost-or-leaked-token)) ends every link; link the chats again.
+To link a chat, make a one-time link code (valid 15 minutes) in **Settings → Chat bot**, with `mnemosyne-cli link`, or via MCP `link_chat`, then send `/link CODE` to the bot in a private chat. Redeeming the code gives the bot the owner token, which it keeps for that chat. Then plain messages are a conversation with the assistant (see [The assistant](#the-assistant)); `/new` starts a new one, `/capture TEXT` sends a note straight to extraction, `/inbox` lists proposals with **Accept** / **Reject** buttons, `/tasks` lists open commitments with **Done** buttons, `/search WORDS` searches, `/status` (or `/whoami`) says whether the chat is linked and reminders are on, and `/unlink` makes the bot forget the chat. A new owner token (see [Lost or leaked token](#lost-or-leaked-token)) ends every link; link the chats again.
+
+### The assistant
+
+The assistant talks with you in plain language in the Telegram bot, the web UI's **Assistant** view and `mnemosyne-cli chat`, using the `agent` model route (or `chat` when `agent` is empty). It searches and reads the vault before answering about your people, projects and plans, and says so when the vault has nothing. What you tell it to keep it proposes with `remember`, attributed as stated by you, so it waits in the inbox for your review. It reviews the inbox (accept, edit, merge, reject) only when you ask it to, and sets, lists, snoozes and cancels reminders, lists and completes commitments, and sends long pasted notes to `ingest`. It has no tools that change, move or delete entries directly, and none for administration.
+
+The server keeps no conversation: each client sends the turns so far (the bot keeps the last 30 per chat in memory, for six idle hours or until `/new`). Each answer may use up to 12 model turns; the reply lists the tools used.
 
 ---
 
@@ -466,16 +475,17 @@ mnemosyne-cli admin apply '{"action": "remove_entry_type", "name": "concept"}'
 
 ### Models
 
-The service uses models through two **routes**: reading text with a chat model, and turning text into vectors with an embedding model. Each route is set to the **provider** and **model** that serve it; a route with no model is unavailable.
+The service uses models through three **routes**: reading text with a chat model, holding conversations with tools (the assistant), and turning text into vectors with an embedding model. Each route is set to the **provider** and **model** that serve it; a route with no model is unavailable.
 
 | Route | Used for | Without it |
 |---|---|---|
 | `chat` | Extracting entries from ingested sources, judging whether a new entry (written or ingested) refines or contradicts existing ones, and drafting merged text on request | Ingest is unavailable; new entries are not checked for contradictions (exact duplicates are still caught) |
+| `agent` | The assistant: conversations in the web UI, the Telegram bot, `mnemosyne-cli chat` and `POST /v1/converse`. The model must support tool calling (Claude does; for llama.cpp start `llama-server` with `--jinja`) | The assistant uses the `chat` models |
 | `embed` | Vectors: search by meaning, near-duplicate detection | Search matches words only; only exact duplicates are caught |
 
-All of the vault's text goes to these models. For notes you would not send to a hosted service, route both to local models.
+All of the vault's text goes to these models. For notes you would not send to a hosted service, route them all to local models.
 
-A chat route takes an ordered list: the first model is tried, and when it fails (down, an error status, a refusal, an answer cut short or malformed) the next one answers, and so on; the server log says when it falls back, and extracted entries record the model that actually answered. An embedding route takes exactly one model, because vectors from different models cannot be compared.
+A chat or agent route takes an ordered list: the first model is tried, and when it fails (down, an error status, a refusal, an answer cut short or malformed) the next one answers, and so on; the server log says when it falls back, and extracted entries record the model that actually answered. An embedding route takes exactly one model, because vectors from different models cannot be compared.
 
 Extraction asks a lot of a model: strict JSON and exact quotes from the source. Small local models (around 1–3B parameters) mostly paraphrase their quotes, so their items are dropped; use a 7B model or larger, or a hosted one. Local servers often default to a short context (2,048–4,096 tokens) and silently cut longer input: a part is up to 12,000 characters, so give the model at least 8,192 tokens (`num_ctx` in Ollama, `-c` in llama.cpp).
 
@@ -665,6 +675,7 @@ All endpoints except `/healthz` and `POST /v1/link-codes/redeem` need `Authoriza
 |---|---|---|---|
 | `GET` | `/healthz` | | Liveness |
 | `GET` | `/v1/session` | | Checks the token: `reminders_available` and the `entry_types` |
+| `POST` | `/v1/converse` | `messages`: `[{role: user\|assistant, text}]`, oldest first, the last the owner's, at most 60 | The assistant's answer: `reply`, and the `actions` (tools) it used. The server keeps no conversation between calls |
 | `POST` | `/v1/search` | `query`, `entry_types`, `include_inbox`, `include_archived`, `as_of_date`, `limit`, `offset` | Search |
 | `GET` | `/v1/entries/{path}` | | Read an entry and its links (`links` maps each link as written to the entry path it leads to) |
 | `PATCH` | `/v1/entries/{path}` | `path`, `title`, `entry_type`, `body`, `status`, `stale_after`, `due`, `remind`, `remind_until`, `attribution`, `author`, `sources`, `extra` | Change an entry (not an inbox proposal, not `index.md`): fields left out stay, `null` removes an optional one, `extra` values set your own fields and `null` removes them. A new `path` renames or moves it: every link and path reference to it is rewritten and its reminders follow, in one commit. `status: archived` moves it under `archive/`, `active` brings it back. Answers `previous_path`, `path`, `status`, `relinked`, `reminders_moved` |
@@ -703,7 +714,7 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 |---|---|
 | `put_model_provider` | `name`, `adapter`, and what that adapter takes: `base_url?`, `api_key?`, `timeout_seconds?` or `no_timeout?: true`, `max_retries?`, `options?` (`{key: true/false}`) |
 | `remove_model_provider` | `name` |
-| `route_task` | `task` (`chat`, `embed`), `routes`: a list of `{provider, model, max_output_tokens?, reasoning_effort?, dimensions?}` in the order to try them (at most one for `embed`; none to unroute) |
+| `route_task` | `task` (`chat`, `agent`, `embed`), `routes`: a list of `{provider, model, max_output_tokens?, reasoning_effort?, dimensions?}` in the order to try them (at most one for `embed`; none to unroute) |
 | `put_channel` | `name`, `kind`: `log` (nothing else) or `webhook` with `url`, `timeout_seconds?`, `bearer_token?` |
 | `remove_channel` | `name` |
 | `set_reminder_schedule` | at least one of `tick_seconds`, `max_attempts`, `max_delivery_age_hours` (each 1 or more) |
@@ -719,7 +730,7 @@ The answer is `{"summary": "...", "revision": 7}` (the new configuration revisio
 
 ### MCP tools
 
-`search`, `read`, `update_entry` (the entry is `path`, a rename is `new_path`), `delete_entry`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `link_chat`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`. The endpoint is `POST /mcp` with the owner token; `tools/list` describes each tool's arguments.
+`converse` (the assistant), `search`, `read`, `update_entry` (the entry is `path`, a rename is `new_path`), `delete_entry`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `link_chat`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`. The endpoint is `POST /mcp` with the owner token; `tools/list` describes each tool's arguments.
 
 ### CLI commands
 
@@ -728,6 +739,7 @@ List commands (`search`, `inbox list`, `commitments`, `reminders`, `upcoming`, `
 | Command | Purpose |
 |---|---|
 | `mnemosyne-cli whoami` | Check the token; whether reminders are available, and the entry types |
+| `mnemosyne-cli chat [MESSAGE…]` | Ask the assistant one question, or without one talk line by line (an empty line ends) |
 | `mnemosyne-cli search <query> [--type T]… [--include-inbox] [--include-archived] [--as-of D] [--limit N]` | Search |
 | `mnemosyne-cli read <path>` | Read an entry |
 | `mnemosyne-cli edit <path> [--title …] [--type …] [--body …\|--body-file …] [--status …] [--stale-after …] [--due …] [--remind …] [--attribution …] [--author …] [--source …]… [--extra KEY=VALUE]… [--unset KEY]…` | Change an entry; `--clear-<field>` removes an optional field |

@@ -14,10 +14,10 @@ use serde_json::{Value, json};
 
 use crate::admin::{AdminAction, HistoryQueryParams};
 use crate::api_types::{
-    CompleteCommitmentRequest, DEFAULT_PAGE_SIZE, IngestRequest, ListCommitmentsOptions,
-    MergeDraftRequest, NotificationPreferenceUpdate, PageQuery, RemindersQueryParams,
-    ReviewInboxRequest, SearchRequest, SetReminderRequest, SnoozeRequest, UpdateEntryRequest,
-    WriteInboxRequest,
+    CompleteCommitmentRequest, ConverseRequest, DEFAULT_PAGE_SIZE, IngestRequest,
+    ListCommitmentsOptions, MergeDraftRequest, NotificationPreferenceUpdate, PageQuery,
+    RemindersQueryParams, ReviewInboxRequest, SearchRequest, SetReminderRequest, SnoozeRequest,
+    UpdateEntryRequest, WriteInboxRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
@@ -319,6 +319,25 @@ fn take_path(tool: &str, arguments: &mut Value) -> Result<EntryPath, McpCallFail
     EntryPath::new(&raw).map_err(|error| McpCallFailure::InvalidParams(format!("`path`: {error}")))
 }
 
+/// Runs one tool for the assistant; a failure is a message it can read.
+pub(crate) fn call_tool<'a>(
+    service: &'a MnemosyneService,
+    raw_token: Option<&'a str>,
+    name: &'a str,
+    arguments: Value,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let params = json!({ "name": name, "arguments": arguments });
+        handle_tool_call(service, raw_token, params)
+            .await
+            .map_err(|failure| match failure {
+                McpCallFailure::InvalidParams(reason) => reason,
+                McpCallFailure::UnknownTool(name) => format!("unknown tool `{name}`"),
+                McpCallFailure::Server(error) => error.to_string(),
+            })
+    })
+}
+
 fn body<T: DeserializeOwned>(tool: &str, arguments: Value) -> Result<T, McpCallFailure> {
     serde_json::from_value(arguments).map_err(|error| {
         McpCallFailure::InvalidParams(format!("invalid `{tool}` arguments: {error}"))
@@ -511,6 +530,11 @@ async fn handle_tool_call(
             let request: ReviewInboxRequest = body("review_inbox", arguments)?;
             let response = service.review_inbox(raw_token, request).await?;
             Ok(serde_json::to_value(response).expect("serializable ReviewInboxResponse"))
+        }
+        "converse" => {
+            let request: ConverseRequest = body("converse", parsed.arguments)?;
+            let response = Box::pin(service.converse(raw_token, request)).await?;
+            Ok(serde_json::to_value(response).expect("serializable ConverseResponse"))
         }
         "whoami" => {
             let session = service.session(raw_token).await?;
@@ -853,6 +877,28 @@ pub(crate) fn tool_definitions() -> Value {
                     "stale_after": { "type": "string", "format": "date", "description": "Optional edited `YYYY-MM-DD` staleness date." }
                 },
                 "required": ["action"]
+            }
+        },
+        {
+            "name": "converse",
+            "description": "Talk with Mnemosyne's own assistant, which answers from the vault, proposes new knowledge to the inbox, sets reminders and reviews the inbox when asked. It keeps no memory between calls: send the conversation so far, ending with the owner's message.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "messages": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "role": { "type": "string", "enum": ["user", "assistant"] },
+                                "text": { "type": "string" }
+                            },
+                            "required": ["role", "text"]
+                        },
+                        "description": "Oldest first; the last is the owner's (`user`)."
+                    }
+                },
+                "required": ["messages"]
             }
         },
         {

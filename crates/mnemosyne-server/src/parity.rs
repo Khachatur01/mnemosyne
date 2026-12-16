@@ -6,6 +6,7 @@
 const REST_TO_MCP: &[(&str, &[&str])] = &[
     ("/healthz", &[]),
     ("/v1/session", &["whoami"]),
+    ("/v1/converse", &["converse"]),
     ("/v1/search", &["search"]),
     (
         "/v1/entries/{*entry_path}",

@@ -1212,6 +1212,86 @@ pub struct DeleteEntryResponse {
     pub dangling_links_from: Vec<String>,
 }
 
+/// Who said a turn of a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConverseRole {
+    User,
+    Assistant,
+}
+
+/// One turn of a conversation with the assistant, as text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConverseTurn {
+    pub role: ConverseRole,
+    pub text: Text,
+}
+
+/// The most turns a conversation sends at once; clients drop older ones.
+pub const MAX_CONVERSE_TURNS: usize = 60;
+
+/// A conversation so far, ending with what the owner just said. The
+/// assistant keeps no memory of earlier calls: clients send the turns
+/// they want it to remember.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "ConverseFields")]
+pub struct ConverseRequest {
+    messages: Vec<ConverseTurn>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConverseFields {
+    messages: Vec<ConverseTurn>,
+}
+
+impl TryFrom<ConverseFields> for ConverseRequest {
+    type Error = String;
+
+    fn try_from(fields: ConverseFields) -> Result<Self, Self::Error> {
+        match fields.messages.last() {
+            None => return Err("`messages` is empty".to_owned()),
+            Some(last) if last.role != ConverseRole::User => {
+                return Err("the last message must be the owner's (`role: user`)".to_owned());
+            }
+            Some(_) => {}
+        }
+        if fields.messages.len() > MAX_CONVERSE_TURNS {
+            return Err(format!(
+                "at most {MAX_CONVERSE_TURNS} messages; drop the oldest"
+            ));
+        }
+        Ok(Self {
+            messages: fields.messages,
+        })
+    }
+}
+
+impl ConverseRequest {
+    pub fn messages(&self) -> &[ConverseTurn] {
+        &self.messages
+    }
+}
+
+/// What the assistant did with one tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentActionView {
+    pub tool: String,
+    pub ok: bool,
+    /// Why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConverseResponse {
+    /// The assistant's answer.
+    pub reply: String,
+    /// The tools it used, in order.
+    pub actions: Vec<AgentActionView>,
+}
+
 /// A field of the caller's own: a well-formed name the service does not use.
 fn check_extra_key(key: &str) -> Result<(), String> {
     if SERVICE_KEYS.contains(&key) {

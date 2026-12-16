@@ -190,6 +190,9 @@ impl ProviderConfig {
 pub struct TaskRoutes {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub chat: Vec<TaskRoute>,
+    /// Conversations with tools; empty means they use `chat`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agent: Vec<TaskRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embed: Option<TaskRoute>,
 }
@@ -205,6 +208,8 @@ struct StoredTaskRoutes {
     chat: Vec<TaskRoute>,
     #[serde(default, deserialize_with = "one_or_many")]
     private_chat: Vec<TaskRoute>,
+    #[serde(default)]
+    agent: Vec<TaskRoute>,
     #[serde(default)]
     embed: Option<TaskRoute>,
     #[serde(default)]
@@ -230,6 +235,7 @@ impl From<StoredTaskRoutes> for TaskRoutes {
         let ordinary_chat = first_set([stored.chat, stored.extract, stored.conflict_check]);
         Self {
             chat: first_set([stored.private_chat, stored.sensitive, ordinary_chat]),
+            agent: stored.agent,
             embed: stored.private_embed.or(stored.embed),
         }
     }
@@ -258,6 +264,7 @@ impl TaskRoutes {
     pub fn routes(&self, task: LlmTask) -> &[TaskRoute] {
         match task {
             LlmTask::Chat => &self.chat,
+            LlmTask::Agent => &self.agent,
             LlmTask::Embed => self.embed.as_slice(),
         }
     }
@@ -275,6 +282,7 @@ impl TaskRoutes {
                 self.embed = routes.into_iter().next();
             }
             LlmTask::Chat => self.chat = routes,
+            LlmTask::Agent => self.agent = routes,
         }
         Ok(())
     }

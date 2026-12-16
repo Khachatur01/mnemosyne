@@ -1022,3 +1022,63 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 }
+
+/// One turn of a conversation with the assistant: `user` (the owner) or `assistant`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliConverseTurn {
+    pub role: String,
+    pub text: String,
+}
+
+impl CliConverseTurn {
+    pub fn owner(text: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_owned(),
+            text: text.into(),
+        }
+    }
+
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_owned(),
+            text: text.into(),
+        }
+    }
+}
+
+/// A tool the assistant used while answering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliAgentAction {
+    pub tool: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// What `POST /v1/converse` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliConverseResponse {
+    pub reply: String,
+    #[serde(default)]
+    pub actions: Vec<CliAgentAction>,
+}
+
+impl MnemosyneRestClient {
+    /// The assistant's answer to the conversation so far (oldest turn
+    /// first, the owner's last). It may take a while: the model may use
+    /// several tools before it answers.
+    pub async fn converse(
+        &self,
+        messages: &[CliConverseTurn],
+    ) -> Result<CliConverseResponse, CliError> {
+        let endpoint = format!("{}/v1/converse", self.base_url);
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({ "messages": messages }))
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+}

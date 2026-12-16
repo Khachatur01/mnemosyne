@@ -77,6 +77,11 @@ pub trait TelegramApi: Send + Sync {
     /// Answers a button press, showing `text` briefly.
     fn answer_callback<'a>(&'a self, callback_id: &'a str, text: &'a str)
     -> TelegramFuture<'a, ()>;
+
+    /// Shows "typing…" in the chat for a few seconds.
+    fn send_typing(&self, _chat_id: i64) -> TelegramFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,6 +183,17 @@ impl TelegramApi for HttpTelegram {
             self.call::<bool>(
                 "answerCallbackQuery",
                 json!({ "callback_query_id": callback_id, "text": text }),
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn send_typing(&self, chat_id: i64) -> TelegramFuture<'_, ()> {
+        Box::pin(async move {
+            self.call::<bool>(
+                "sendChatAction",
+                json!({ "chat_id": chat_id, "action": "typing" }),
             )
             .await
             .map(|_| ())

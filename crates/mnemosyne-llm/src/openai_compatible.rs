@@ -7,7 +7,10 @@ use crate::adapter::{Adapter, AdapterDescriptor, Requirement};
 use crate::config::{ProviderConfig, ReasoningEffort, TaskRoute};
 use crate::error::LlmError;
 use crate::http::{JsonTransport, join_url};
-use crate::model::{ChatModel, ChatRequest, ChatResponse, EmbeddingModel, LlmFuture};
+use crate::model::{
+    ChatModel, ChatRequest, ChatResponse, ConversationMessage, ConversationReply,
+    ConversationRequest, EmbeddingModel, LlmFuture, ToolCall,
+};
 
 const DEFAULT_MAX_TOKENS: u32 = 8_000;
 const EMBEDDING_BATCH_SIZE: usize = 32;
@@ -156,6 +159,120 @@ impl OpenAiCompatibleChatModel {
     }
 }
 
+impl OpenAiCompatibleChatModel {
+    fn base_body(&self, max_tokens: Option<u32>, messages: Vec<Value>) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": max_tokens.unwrap_or(self.max_tokens),
+            "messages": messages,
+        });
+        if let Some(effort) = self.reasoning_effort {
+            body["reasoning_effort"] = Value::String(wire_effort(effort).to_owned());
+        }
+        body
+    }
+
+    /// Sends the request; gives the answer's `message` and the model name.
+    async fn ask(&self, body: &Value) -> Result<(Value, String), LlmError> {
+        let response = self.endpoint.post("chat/completions", body).await?;
+        let transport = &self.endpoint.transport;
+        let choice = response
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+            .ok_or_else(|| transport.invalid_response("missing `choices[0]`"))?;
+        if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
+            return Err(LlmError::Truncated {
+                provider: transport.provider_name.clone(),
+            });
+        }
+        let message = choice
+            .get("message")
+            .ok_or_else(|| transport.invalid_response("missing `message`"))?;
+        if let Some(refusal) = message.get("refusal").and_then(Value::as_str)
+            && !refusal.is_empty()
+        {
+            return Err(LlmError::Refusal {
+                provider: transport.provider_name.clone(),
+            });
+        }
+        let model = response
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(&self.model)
+            .to_owned();
+        Ok((message.clone(), model))
+    }
+}
+
+/// A conversation in the chat-completions shape.
+fn wire_messages(request: &ConversationRequest) -> Vec<Value> {
+    let mut messages = vec![json!({ "role": "system", "content": request.system })];
+    for message in &request.messages {
+        match message {
+            ConversationMessage::User(text) => {
+                messages.push(json!({ "role": "user", "content": text }));
+            }
+            ConversationMessage::Assistant { text, tool_calls } => {
+                let mut wire = json!({ "role": "assistant", "content": text });
+                if !tool_calls.is_empty() {
+                    wire["tool_calls"] = tool_calls
+                        .iter()
+                        .map(|call| {
+                            json!({
+                                "id": call.id,
+                                "type": "function",
+                                "function": { "name": call.name, "arguments": call.input.to_string() },
+                            })
+                        })
+                        .collect();
+                }
+                messages.push(wire);
+            }
+            ConversationMessage::ToolResults(results) => {
+                messages.extend(results.iter().map(|result| {
+                    json!({ "role": "tool", "tool_call_id": result.call_id, "content": result.content })
+                }));
+            }
+        }
+    }
+    messages
+}
+
+/// The tool calls of an answer. Arguments that are not JSON are passed on
+/// as a string, so the call fails at the tool and the model can try again.
+fn tool_calls_of(message: &Value) -> Vec<ToolCall> {
+    let Some(calls) = message.get("tool_calls").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    calls
+        .iter()
+        .enumerate()
+        .filter_map(|(index, call)| {
+            let function = call.get("function")?;
+            let name = function.get("name")?.as_str()?.to_owned();
+            let arguments = match function.get("arguments") {
+                Some(Value::String(raw)) if raw.trim().is_empty() => json!({}),
+                Some(Value::String(raw)) => {
+                    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.clone()))
+                }
+                Some(object @ Value::Object(_)) => object.clone(),
+                _ => json!({}),
+            };
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map_or_else(|| format!("call_{index}"), str::to_owned);
+            Some(ToolCall {
+                id,
+                name,
+                input: arguments,
+            })
+        })
+        .collect()
+}
+
 impl ChatModel for OpenAiCompatibleChatModel {
     fn describe(&self) -> String {
         format!("{}/{}", self.endpoint.transport.provider_name, self.model)
@@ -163,57 +280,62 @@ impl ChatModel for OpenAiCompatibleChatModel {
 
     fn complete<'a>(&'a self, request: &'a ChatRequest) -> LlmFuture<'a, ChatResponse> {
         Box::pin(async move {
-            let mut body = json!({
-                "model": self.model,
-                "max_tokens": request.max_tokens.unwrap_or(self.max_tokens),
-                "messages": [
-                    { "role": "system", "content": request.system },
-                    { "role": "user", "content": request.user },
+            let mut body = self.base_body(
+                request.max_tokens,
+                vec![
+                    json!({ "role": "system", "content": request.system }),
+                    json!({ "role": "user", "content": request.user }),
                 ],
-            });
-            if let Some(effort) = self.reasoning_effort {
-                body["reasoning_effort"] = Value::String(wire_effort(effort).to_owned());
-            }
+            );
             if let Some(schema) = &request.json_schema {
                 body["response_format"] = json!({
                     "type": "json_schema",
                     "json_schema": { "name": "answer", "schema": schema, "strict": true },
                 });
             }
-            let response = self.endpoint.post("chat/completions", &body).await?;
-            let transport = &self.endpoint.transport;
-            let choice = response
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|choices| choices.first())
-                .ok_or_else(|| transport.invalid_response("missing `choices[0]`"))?;
-            if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
-                return Err(LlmError::Truncated {
-                    provider: transport.provider_name.clone(),
-                });
-            }
-            let message = choice
-                .get("message")
-                .ok_or_else(|| transport.invalid_response("missing `message`"))?;
-            if let Some(refusal) = message.get("refusal").and_then(Value::as_str)
-                && !refusal.is_empty()
-            {
-                return Err(LlmError::Refusal {
-                    provider: transport.provider_name.clone(),
-                });
-            }
-            let text = message
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let model = response
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or(&self.model)
-                .to_owned();
+            let (message, model) = self.ask(&body).await?;
             Ok(ChatResponse {
-                text,
+                text: message
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                provider: self.endpoint.transport.provider_name.clone(),
+                model,
+            })
+        })
+    }
+
+    fn converse<'a>(
+        &'a self,
+        request: &'a ConversationRequest,
+    ) -> LlmFuture<'a, ConversationReply> {
+        Box::pin(async move {
+            let mut body = self.base_body(request.max_tokens, wire_messages(request));
+            if !request.tools.is_empty() {
+                body["tools"] = request
+                    .tools
+                    .iter()
+                    .map(|tool| {
+                        json!({
+                            "type": "function",
+                            "function": {
+                                "name": tool.name,
+                                "description": tool.description,
+                                "parameters": tool.input_schema,
+                            },
+                        })
+                    })
+                    .collect();
+            }
+            let (message, model) = self.ask(&body).await?;
+            Ok(ConversationReply {
+                text: message
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                tool_calls: tool_calls_of(&message),
                 provider: self.endpoint.transport.provider_name.clone(),
                 model,
             })
