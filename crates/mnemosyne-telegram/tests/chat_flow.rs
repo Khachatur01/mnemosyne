@@ -991,6 +991,55 @@ async fn the_bot_answers_with_its_own_model_set_on_its_page() {
         "the prompt comes first"
     );
 
+    // Instructions: the service's assistant ones, unless the bot has its own.
+    harness
+        .owner()
+        .administer(
+            &json!({ "action": "set_instructions", "task": "assistant", "text": "Be brief." }),
+        )
+        .await
+        .unwrap();
+    let system_prompt = || {
+        model.requests.lock().unwrap().last().unwrap()["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    harness.say(OWNER_CHAT, "Hi").await;
+    assert!(system_prompt().ends_with("always hold:\nBe brief."));
+    let too_long = send(
+        reqwest::Method::PUT,
+        "instructions",
+        json!({ "instructions": "x".repeat(8001) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(too_long.status(), 400);
+    let saved: serde_json::Value = send(
+        reqwest::Method::PUT,
+        "instructions",
+        json!({ "instructions": " Speak like a pirate. " }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(saved["instructions"], "Speak like a pirate.", "{saved}");
+    assert_eq!(saved["server_instructions"], "Be brief.");
+    assert!(
+        saved["builtin_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Mnemosyne")
+    );
+    harness.say(OWNER_CHAT, "Hi").await;
+    let prompt = system_prompt();
+    assert!(
+        prompt.ends_with("always hold:\nSpeak like a pirate."),
+        "{prompt}"
+    );
+
     // Without routes the service's assistant answers again.
     let cleared: serde_json::Value = send(
         reqwest::Method::PUT,

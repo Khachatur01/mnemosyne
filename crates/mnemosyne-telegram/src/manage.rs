@@ -70,6 +70,10 @@ pub fn manage_router(bot: Arc<Bot>, push_url: String) -> Router {
         )
         .route("/api/v1/model/routes", put(set_routes))
         .route("/api/v1/model/test", post(test_model))
+        .route(
+            "/api/v1/instructions",
+            get(instructions).put(set_instructions),
+        )
         .with_state(Arc::new(Manage { bot, push_url }))
 }
 
@@ -499,4 +503,49 @@ async fn test_model(
         "reply": answer.text.trim(),
         "model": format!("{}/{}", answer.provider, answer.model),
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstructionsRequest {
+    instructions: Option<String>,
+}
+
+/// The bot's instructions, the service's assistant instructions it uses
+/// when it has none, and the built-in prompt both are added to.
+async fn instructions(
+    State(manage): State<Arc<Manage>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&manage, &headers).await?;
+    let overview = match manage.bot.client() {
+        Ok(client) => client.admin_overview().await.ok(),
+        Err(_) => None,
+    };
+    let pick = |path: &[&str]| {
+        let mut value = overview.as_ref()?;
+        for key in path {
+            value = value.get(*key)?;
+        }
+        value.as_str().map(str::to_owned)
+    };
+    Ok(Json(json!({
+        "instructions": manage.bot.state().instructions(),
+        "server_instructions": pick(&["settings", "instructions", "assistant"]),
+        "builtin_prompt": pick(&["catalog", "builtin_prompts", "assistant"]),
+        "max_chars": crate::state::MAX_INSTRUCTION_CHARS,
+    })))
+}
+
+async fn set_instructions(
+    State(manage): State<Arc<Manage>>,
+    headers: HeaderMap,
+    Json(request): Json<InstructionsRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&manage, &headers).await?;
+    manage
+        .bot
+        .state()
+        .set_instructions(request.instructions.as_deref())?;
+    instructions(State(manage), headers).await
 }

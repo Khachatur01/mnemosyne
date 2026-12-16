@@ -32,6 +32,9 @@ const state = {
   // `GET /model`: adapters, providers, routes and which assistant answers.
   model: null,
   modelError: null,
+  // `GET /instructions`: the bot's own, the server's and the built-in prompt.
+  instructions: null,
+  instructionsError: null,
   // Provider name -> promise of the models it offers, asked once per paint.
   providerModelLists: new Map(),
   // `{ code, expiresAt, botUsername, knownChatIds, linked, expired }` while a code is in play.
@@ -295,6 +298,8 @@ function signOut(message) {
     settingsError: null,
     model: null,
     modelError: null,
+    instructions: null,
+    instructionsError: null,
     pairing: null,
     replacingToken: false,
     cards: null,
@@ -420,6 +425,18 @@ async function loadModel() {
   }
 }
 
+async function loadInstructions() {
+  try {
+    state.instructions = await api("GET", "/instructions");
+    state.instructionsError = null;
+  } catch (error) {
+    if (isSignedOutError(error)) {
+      throw error;
+    }
+    state.instructionsError = error;
+  }
+}
+
 /** Fetches the status and the chat list again and repaints what depends on them. */
 async function refreshStatusAndChats() {
   await Promise.all([loadStatus(), loadChats()]);
@@ -458,11 +475,12 @@ function dashboardView() {
     chats: card("Chats"),
     settings: card("Conversation"),
     model: card("Model"),
+    instructions: card("Instructions"),
     reminders: card("Reminders"),
     tokenKey: null,
   };
   const cards = state.cards;
-  for (const name of ["status", "token", "chats", "settings", "model", "reminders"]) {
+  for (const name of ["status", "token", "chats", "settings", "model", "instructions", "reminders"]) {
     cards[name].body.replaceChildren(spinnerNotice("Loading…"));
   }
 
@@ -475,14 +493,16 @@ function dashboardView() {
     cards.chats.node,
     cards.settings.node,
     cards.model.node,
+    cards.instructions.node,
     cards.reminders.node,
   );
 
-  Promise.all([state.status ? Promise.resolve() : loadStatus(), loadChats(), loadSettings(), loadModel()])
+  Promise.all([state.status ? Promise.resolve() : loadStatus(), loadChats(), loadSettings(), loadModel(), loadInstructions()])
     .then(() => {
       paintStatusDependents();
       paintSettings();
       paintModel();
+      paintInstructions();
     })
     .catch(() => {
       // A 401 has already gone back to the sign-in form.
@@ -1067,6 +1087,8 @@ async function modelChanged(model, message) {
   await loadStatus();
   paintStatus();
   paintModel(message);
+  // Which instructions apply follows which assistant answers.
+  paintInstructions();
 }
 
 async function reloadModel(message) {
@@ -1074,6 +1096,7 @@ async function reloadModel(message) {
   await loadStatus();
   paintStatus();
   paintModel(message);
+  paintInstructions();
 }
 
 function paintModel(message) {
@@ -1722,6 +1745,132 @@ function routesEditor(model) {
   form.addEventListener("change", syncAll);
   render();
   return form;
+}
+
+// Instructions ---------------------------------------------------------------
+
+/** Characters as the bot counts them (code points, not UTF-16 units). */
+function characterCount(text) {
+  return [...text].length;
+}
+
+function paintInstructions(message) {
+  if (!state.cards) {
+    return;
+  }
+  const body = state.cards.instructions.body;
+  const loaded = state.instructions;
+  if (!loaded) {
+    body.replaceChildren(state.instructionsError ? errorNotice(state.instructionsError) : spinnerNotice("Loading…"));
+    return;
+  }
+  const stored = typeof loaded.instructions === "string" ? loaded.instructions : "";
+  const limit = Number(loaded.max_chars) || 8000;
+  const usesOwnModel = Boolean(state.model && state.model.uses === "own");
+  const messageArea = element("div");
+  const textArea = element("textarea", {
+    value: stored,
+    "aria-label": "The bot's instructions",
+    placeholder: "None: the server's assistant instructions apply.",
+  });
+  const count = element("span", { class: "char-count hint", "aria-live": "polite" });
+
+  const saveButton = element("button", { type: "submit", class: "primary" }, "Save");
+  const saveReason = () => {
+    const text = textArea.value;
+    if (characterCount(text) > limit) {
+      return `Too long: at most ${limit} characters.`;
+    }
+    if (text === stored) {
+      return "Nothing changed.";
+    }
+    if (!text.trim()) {
+      return stored ? "Empty: use Clear to remove the instructions." : "Write some instructions first.";
+    }
+    return "";
+  };
+  const save = guardedButton(saveButton, saveReason);
+  const clearButton = element("button", { type: "button", class: "danger" }, "Clear");
+  const clear = guardedButton(clearButton, () => (stored ? "" : "None set."));
+  const sync = () => {
+    const length = characterCount(textArea.value);
+    count.textContent = `${length} / ${limit} characters`;
+    count.classList.toggle("over", length > limit);
+    save.sync();
+    clear.sync();
+  };
+  textArea.addEventListener("input", sync);
+  sync();
+
+  const store = async (instructions, done) => {
+    state.instructions = await api("PUT", "/instructions", { instructions });
+    state.instructionsError = null;
+    paintInstructions(done);
+  };
+  clearButton.addEventListener("click", () => {
+    if (!confirm("Clear the bot's instructions? The server's assistant instructions will apply instead.")) {
+      return;
+    }
+    busy(clearButton, messageArea, () => store(null, "Cleared.")).finally(sync);
+  });
+
+  const serverInstructions = typeof loaded.server_instructions === "string" && loaded.server_instructions
+    ? loaded.server_instructions
+    : null;
+  body.replaceChildren(
+    element(
+      "p",
+      { class: "row-inline" },
+      usesOwnModel ? badge("own model", "success") : badge("server's assistant"),
+      element(
+        "span",
+        null,
+        usesOwnModel
+          ? "The bot runs its own model, so the instructions below apply."
+          : "The bot uses the server's assistant, so the server's instructions apply (set them in Mnemosyne's Administration, under General). The instructions below take effect once the bot has a model of its own.",
+      ),
+    ),
+    element(
+      "p",
+      { class: "hint" },
+      "Your text is added after the built-in prompt; the built-in rules always hold. When this is empty, the bot uses the server's assistant instructions.",
+    ),
+    message ? notice("success", message) : null,
+    element(
+      "form",
+      {
+        class: "stack",
+        onsubmit: (event) => {
+          event.preventDefault();
+          if (saveReason()) {
+            return;
+          }
+          busy(saveButton, messageArea, () => store(textArea.value, "Saved.")).finally(sync);
+        },
+      },
+      labelled("The bot's instructions", textArea),
+      count,
+      element("div", { class: "actions" }, save.element, clear.element),
+      messageArea,
+    ),
+    element(
+      "details",
+      // Open while the bot has none of its own: then these are the ones that apply.
+      { class: "editor", open: !stored && Boolean(serverInstructions) },
+      element("summary", null, "Server's assistant instructions"),
+      serverInstructions
+        ? element("pre", { class: "prompt-text" }, serverInstructions)
+        : element("p", { class: "hint" }, "None: the server's assistant uses only its built-in prompt."),
+    ),
+    element(
+      "details",
+      { class: "editor" },
+      element("summary", null, "Built-in prompt"),
+      typeof loaded.builtin_prompt === "string" && loaded.builtin_prompt
+        ? element("pre", { class: "prompt-text" }, loaded.builtin_prompt)
+        : element("p", { class: "hint" }, "The server could not be reached, so its built-in prompt is not shown."),
+    ),
+  );
 }
 
 // Reminders ------------------------------------------------------------------

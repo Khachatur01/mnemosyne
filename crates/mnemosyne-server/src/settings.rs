@@ -170,6 +170,9 @@ pub struct ServiceSettings {
     /// Names the owner goes by in sources, used to attribute statements.
     #[serde(default)]
     pub owner_names: Vec<String>,
+    /// The owner's own instructions to the models.
+    #[serde(default)]
+    pub instructions: ModelInstructions,
     /// Every entry type on offer, in order.
     #[serde(rename = "types")]
     pub entry_types: Vec<EntryType>,
@@ -179,6 +182,18 @@ pub struct ServiceSettings {
     pub ingest: IngestSettings,
     #[serde(default)]
     pub reminders: ReminderSettings,
+}
+
+/// The owner's own instructions, added after the built-in prompts' rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelInstructions {
+    /// For the assistant's conversations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant: Option<String>,
+    /// For extraction from ingested sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction: Option<String>,
 }
 
 /// The stored document as read. Revisions before entry types became data
@@ -194,6 +209,8 @@ struct StoredSettings {
     committer_email: EmailAddress,
     #[serde(default)]
     owner_names: Vec<String>,
+    #[serde(default)]
+    instructions: ModelInstructions,
     #[serde(default, rename = "spaces")]
     earlier_spaces: Vec<EarlierSpace>,
     types: Option<Vec<EntryType>>,
@@ -243,6 +260,7 @@ impl TryFrom<StoredSettings> for ServiceSettings {
             committer_name: stored.committer_name,
             committer_email: stored.committer_email,
             owner_names,
+            instructions: stored.instructions,
             entry_types,
             llm,
             ingest: stored.ingest,
@@ -288,6 +306,7 @@ impl Default for ServiceSettings {
             committer_name: default_committer_name(),
             committer_email: default_committer_email(),
             owner_names: Vec::new(),
+            instructions: ModelInstructions::default(),
             entry_types: seed_types(),
             llm: LlmConfig::default(),
             ingest: IngestSettings::default(),
@@ -310,6 +329,7 @@ impl ServiceSettings {
             committer_email: EmailAddress::new(&config.committer_email)
                 .map_err(|error| checked("committer_email", error))?,
             owner_names: config.owner_names.clone(),
+            instructions: ModelInstructions::default(),
             entry_types: seed_types(),
             llm: config.llm.clone(),
             ingest: config.ingest.clone(),

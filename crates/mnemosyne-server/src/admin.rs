@@ -439,6 +439,13 @@ pub enum AdminAction {
     SetOwnerNames {
         names: Vec<Line>,
     },
+    /// The owner's own instructions for one use of the models; none clears
+    /// them.
+    SetInstructions {
+        task: InstructionTask,
+        #[serde(default)]
+        text: Option<Instructions>,
+    },
     /// Adds an entry type, or changes the one with that name.
     PutEntryType(EntryType),
     /// Removes an entry type (not the last one). Existing entries keep it,
@@ -466,6 +473,61 @@ pub struct AdminCatalog {
     pub adapters: Vec<&'static AdapterDescriptor>,
     pub channel_kinds: Vec<ChannelKind>,
     pub reasoning_efforts: Vec<ReasoningEffort>,
+    pub builtin_prompts: BuiltinPrompts,
+    pub max_instruction_chars: usize,
+}
+
+/// What the owner's instructions are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionTask {
+    Assistant,
+    Extraction,
+}
+
+/// Instructions to a model: not blank, at most [`Instructions::MAX_CHARS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Instructions(String);
+
+impl Instructions {
+    pub const MAX_CHARS: usize = 8000;
+
+    pub fn new(raw: &str) -> Result<Self, String> {
+        let text = raw.trim();
+        if text.is_empty() {
+            return Err("instructions are not blank; leave `text` out to clear them".to_owned());
+        }
+        if text.chars().count() > Self::MAX_CHARS {
+            return Err(format!(
+                "instructions are at most {} characters",
+                Self::MAX_CHARS
+            ));
+        }
+        Ok(Self(text.to_owned()))
+    }
+}
+
+impl TryFrom<String> for Instructions {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<Instructions> for String {
+    fn from(instructions: Instructions) -> Self {
+        instructions.0
+    }
+}
+
+/// The built-in prompts the owner's instructions are added to, as they
+/// read now.
+#[derive(Debug, Clone, Serialize)]
+pub struct BuiltinPrompts {
+    pub assistant: String,
+    pub extraction: String,
 }
 
 /// What a provider says it offers.
@@ -531,6 +593,8 @@ impl MnemosyneService {
                     ReasoningEffort::High,
                     ReasoningEffort::Max,
                 ],
+                builtin_prompts: self.builtin_prompts(&runtime).await,
+                max_instruction_chars: Instructions::MAX_CHARS,
             },
         })
     }
@@ -824,6 +888,28 @@ impl MnemosyneService {
                 Ok(config_outcome(summary, revision))
             }
 
+            AdminAction::SetInstructions { task, text } => {
+                let text = text.map(String::from);
+                let what = match task {
+                    InstructionTask::Assistant => "the assistant",
+                    InstructionTask::Extraction => "extraction",
+                };
+                let summary = match &text {
+                    Some(_) => format!("Set the owner's instructions for {what}"),
+                    None => format!("Clear the owner's instructions for {what}"),
+                };
+                let revision = self
+                    .reconfigure(actor_id, &summary, BTreeMap::new(), |settings| {
+                        match task {
+                            InstructionTask::Assistant => settings.instructions.assistant = text,
+                            InstructionTask::Extraction => settings.instructions.extraction = text,
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                Ok(config_outcome(summary, revision))
+            }
+
             AdminAction::PutEntryType(entry_type) => {
                 let summary = format!(
                     "Set entry type `{}` (folder `{}`)",
@@ -971,6 +1057,20 @@ mod tests {
             !format!("{bearer_token:?}").contains("t0k"),
             "secrets never print"
         );
+        for refused in [
+            json!({"action": "set_instructions", "task": "assistant", "text": "  "}),
+            json!({"action": "set_instructions", "task": "persona", "text": "Hi"}),
+            json!({"action": "set_instructions", "task": "assistant", "text": "x".repeat(Instructions::MAX_CHARS + 1)}),
+        ] {
+            assert!(parse(refused).is_err());
+        }
+        assert!(matches!(
+            parse(json!({"action": "set_instructions", "task": "extraction"})).unwrap(),
+            AdminAction::SetInstructions {
+                task: InstructionTask::Extraction,
+                text: None
+            }
+        ));
         let names =
             parse(json!({"action": "set_owner_names", "names": ["Sam", "Samuel"]})).unwrap();
         assert!(matches!(names, AdminAction::SetOwnerNames { names } if names.len() == 2));

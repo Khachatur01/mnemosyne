@@ -62,6 +62,27 @@ impl MnemosyneService {
         })
     }
 
+    /// The built-in prompts as they read now, for the owner to see what
+    /// their instructions are added to.
+    pub(crate) async fn builtin_prompts(&self, runtime: &Runtime) -> crate::admin::BuiltinPrompts {
+        let context = self.assistant_context(runtime).await;
+        let catalog = &runtime.catalog;
+        let extractable: Vec<mnemosyne_llm::prompts::ExtractableType<'_>> = catalog
+            .types()
+            .iter()
+            .filter(|entry_type| entry_type.extractable)
+            .map(|entry_type| mnemosyne_llm::prompts::ExtractableType {
+                name: entry_type.name.as_str(),
+                description: entry_type.description.as_str(),
+                due_dates: entry_type.due_dates,
+            })
+            .collect();
+        crate::admin::BuiltinPrompts {
+            assistant: mnemosyne_llm::agent::builtin_assistant_prompt(&context),
+            extraction: mnemosyne_llm::prompts::extraction_system_prompt(&extractable),
+        }
+    }
+
     async fn assistant_context(&self, runtime: &Runtime) -> AssistantContext {
         let timezone = match &self.notify_store {
             Some(store) => store
@@ -75,6 +96,7 @@ impl MnemosyneService {
         .unwrap_or(chrono_tz::Tz::UTC);
         AssistantContext {
             owner_names: runtime.settings.owner_names.clone(),
+            instructions: runtime.settings.instructions.assistant.clone(),
             now: Utc::now()
                 .with_timezone(&timezone)
                 .format("%A %Y-%m-%d %H:%M")

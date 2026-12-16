@@ -379,7 +379,8 @@ Everything else is set on its page, `http://127.0.0.1:8082/` (with the NixOS mod
 3. **Pair a chat.** **Pair a chat** shows a one-time code (15 minutes); send `/link CODE` to the bot in a private chat. The page lists paired chats with **Unlink**. Five wrong codes make a chat wait 15 minutes.
 4. **Conversation.** How many recent messages the assistant is sent (2–60, default 30) and after how many idle hours a conversation starts over (1–168, default 6).
 5. **Model.** The model the bot talks with: add a provider (an OpenAI-compatible server such as llama.cpp or Ollama, with its base URL including `/v1`, or Anthropic, with an API key, sealed like the bot's other secrets) and list one or more of its models; the first answers and the next only when it fails. **Test** checks they answer. The bot then runs the assistant itself, with the same prompt and the same tools, called over MCP with the owner token. Without a model of its own the bot asks the service's assistant (`agent` route). The model must support tool calling (Claude does; for llama.cpp start `llama-server --jinja`), and everything said in the chat, and what the assistant reads from the vault, goes to its provider.
-6. **Reminders.** **Send reminders here** creates (or updates) the service's `webhook` channel `telegram`, pointing at the bot's `/reminders` with its push secret, and adds it to your reminder channels. Each reminder goes to every paired chat.
+6. **Instructions.** Your own instructions for the bot's model, added after the built-in prompt (shown under **Built-in prompt**). Without them it uses the service's assistant instructions (see [Instructions](#instructions)). They apply only to the bot's own model; when the service's assistant answers, the service's instructions do. `GET` / `PUT /api/v1/instructions` (`{"instructions": … or null}`).
+7. **Reminders.** **Send reminders here** creates (or updates) the service's `webhook` channel `telegram`, pointing at the bot's `/reminders` with its push secret, and adds it to your reminder channels. Each reminder goes to every paired chat.
 
 The bot keeps its state in its state directory: `state.json`, with its Telegram token, the owner token and the push secret sealed (AES-256-GCM) under `master.key` next to it; both files are readable by the bot's user only. A state file from an earlier version is read as it is: its chats stay paired and the owner token they held becomes the bot's. `--bot-token-file` and `--push-secret-file` are optional and only taken over when the bot has none of its own yet, so a deployment that passed them keeps working.
 
@@ -547,6 +548,15 @@ mnemosyne-cli admin apply '{"action": "remove_model_provider", "name": "local"}'
 Changing **embed** re-indexes the vault with the new model, since old and new vectors cannot be compared. Routes saved under earlier task names are read as the new ones: `extract` as `chat` (or `conflict_check`, if only that was set); `summarize` was never used and is dropped. Earlier versions had a built-in `hashing` embedder; a server updated from one drops that provider and its route on start, so search matches words until you route `embed` to a real model. A provider cannot be removed while a route uses it.
 
 <a id="reminders-1"></a>
+### Instructions
+
+You can add your own instructions to the models' prompts, one text for the **assistant** and one for **extraction** (Admin → Instructions, or the action `set_instructions`). They are added after the built-in prompt, which always holds: instructions cannot turn off the fenced source text, the verbatim quotes, the inbox review or the assistant's tool set. Use them for what the built-in prompt cannot know:
+
+- Assistant: the language and tone to answer in, how to call you, what to look up first, habits ("when I mention a meeting, ask whether to set a reminder").
+- Extraction: what to leave out ("skip small talk and links"), how to spell names ("write Armenian names in Latin letters"), what matters to you.
+
+The page shows the built-in prompts as they read now, under **Built-in prompt**. At most 8000 characters each. The Telegram bot, when it has a model of its own, may have its own assistant instructions (set on its page); without them it uses these.
+
 ### Reminders
 
 **Schedule:** how often the scheduler ticks (default 300 seconds), how many delivery attempts a reminder gets per channel (5), and after how many hours an undelivered reminder is abandoned (24). A new interval applies at once.
@@ -741,6 +751,7 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 | `set_ingest_settings` | `settings`: `{max_part_chars, max_parts, max_source_bytes, duplicate_similarity, related_similarity, max_neighbors, min_confidence}` |
 | `set_committer` | `name`, `email` |
 | `set_owner_names` | `names`: the names the owner goes by in sources |
+| `set_instructions` | `task`: `assistant` or `extraction`, `text?` (at most 8000 characters; left out, the instructions are cleared) |
 | `put_entry_type` | `name`, `folder`, `description`, `due_dates?` (default false), `extractable?` (default true), `schedules?` (default false) |
 | `remove_entry_type` | `name` (not the last type) |
 

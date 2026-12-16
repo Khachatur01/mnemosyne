@@ -769,6 +769,20 @@ details.editor[open] > summary {
   margin-bottom: 0.75rem;
 }
 
+/* Instructions: a live character count and the built-in prompt, read-only. */
+.char-count.over {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+pre.prompt-text {
+  margin: 0;
+  max-height: 24rem;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
 ol.history {
   display: grid;
   gap: 0.5rem;

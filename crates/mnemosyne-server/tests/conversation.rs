@@ -210,6 +210,59 @@ async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
     assert!(answer.reply.contains("too many steps"));
     assert_eq!(answer.actions.len(), 12);
 
+    // The owner's instructions follow the built-in prompt, which the
+    // overview shows as it reads.
+    client
+        .administer(&json!({
+            "action": "set_instructions",
+            "task": "assistant",
+            "text": "Answer in Armenian.\n"
+        }))
+        .await
+        .unwrap();
+    agent.push_turn("Բարև", vec![]);
+    client
+        .converse(&[CliConverseTurn::owner("Hi")])
+        .await
+        .unwrap();
+    let system = agent.conversations().last().unwrap().system.clone();
+    assert!(
+        system.ends_with("always hold:\nAnswer in Armenian."),
+        "{system}"
+    );
+    let overview = client.admin_overview().await.unwrap();
+    assert_eq!(
+        overview["settings"]["instructions"]["assistant"],
+        "Answer in Armenian."
+    );
+    let builtin = overview["catalog"]["builtin_prompts"]["assistant"]
+        .as_str()
+        .unwrap();
+    assert!(builtin.contains("Khachatur") && !builtin.contains("Armenian"));
+    assert!(
+        overview["catalog"]["builtin_prompts"]["extraction"]
+            .as_str()
+            .unwrap()
+            .contains("verbatim")
+    );
+    client
+        .administer(&json!({ "action": "set_instructions", "task": "assistant" }))
+        .await
+        .unwrap();
+    agent.push_turn("Hello.", vec![]);
+    client
+        .converse(&[CliConverseTurn::owner("Hi")])
+        .await
+        .unwrap();
+    assert!(
+        !agent
+            .conversations()
+            .last()
+            .unwrap()
+            .system
+            .contains("Armenian")
+    );
+
     // Without a model, the assistant is not configured.
     let unconfigured = Arc::new(
         MnemosyneService::from_config_with_models(&config, ModelRouter::default())

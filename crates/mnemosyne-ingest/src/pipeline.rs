@@ -93,6 +93,8 @@ impl Default for IngestSettings {
 pub struct IngestOptions {
     /// Names the owner goes by in the source, to attribute statements.
     pub owner_names: Vec<String>,
+    /// The owner's own instructions for extraction.
+    pub instructions: Option<String>,
     /// Extract again even if entries already cite this raw payload.
     pub force: bool,
     /// Told before each part how many are done; answering `false` stops the
@@ -409,6 +411,7 @@ impl IngestPipeline {
             let request = extraction_request(&ExtractionContext {
                 entry_types: &extractable,
                 owner_names: &options.owner_names,
+                instructions: options.instructions.as_deref(),
                 source_label: &source_label,
                 captured_on: source.captured_at.date_naive(),
                 part_number: part_index + 1,

@@ -673,7 +673,94 @@ function remindersAdminTab(overview) {
 }
 
 // ---------------------------------------------------------------------------
-// General: owner names, git identity and ingestion thresholds
+// General: owner names, instructions, git identity and ingestion thresholds
+
+// [task, heading, what the instructions steer]
+const INSTRUCTION_TASKS = [
+  [
+    "assistant",
+    "Assistant",
+    "Conversations: the Assistant in this web app, mnemosyne-cli chat, MCP converse, and the Telegram bot when it has no model or instructions of its own.",
+  ],
+  [
+    "extraction",
+    "Extraction",
+    "Proposals made from ingested sources: for example what to skip, or how to spell names.",
+  ],
+];
+
+/** Characters as the server counts them (code points, not UTF-16 units). */
+function characterCount(text) {
+  return [...text].length;
+}
+
+/** One task's instructions: a text area with a live count, Save and Clear, and the built-in prompt. */
+function instructionsEditor(overview, task, heading, scope) {
+  const stored = (overview.settings.instructions || {})[task] || "";
+  const limit = overview.catalog.max_instruction_chars;
+  const builtin = (overview.catalog.builtin_prompts || {})[task];
+  const messageArea = element("div");
+  const textArea = element("textarea", { value: stored, "aria-label": `${heading} instructions`, placeholder: "None: only the built-in prompt applies." });
+  const count = element("span", { class: "char-count hint", "aria-live": "polite" });
+  const saveButton = element("button", { type: "button", class: "primary" }, "Save");
+  const save = guardedButton(saveButton, () => {
+    const text = textArea.value;
+    if (characterCount(text) > limit) {
+      return `Too long: at most ${limit} characters.`;
+    }
+    if (text === stored) {
+      return "Nothing changed.";
+    }
+    if (!text.trim()) {
+      return stored ? "Empty: use Clear to remove the instructions." : "Write some instructions first.";
+    }
+    return null;
+  });
+  const sync = () => {
+    const length = characterCount(textArea.value);
+    count.textContent = `${length} / ${limit} characters`;
+    count.classList.toggle("over", length > limit);
+    save.sync();
+  };
+  textArea.addEventListener("input", sync);
+  sync();
+  saveButton.addEventListener("click", () => {
+    busy(saveButton, messageArea, () => administer({ action: "set_instructions", task, text: textArea.value })).finally(sync);
+  });
+  return element(
+    "div",
+    { class: "stack" },
+    element("h4", null, heading),
+    element("p", { class: "hint" }, scope),
+    labelled("Your instructions", textArea),
+    count,
+    element(
+      "div",
+      { class: "actions" },
+      save.element,
+      actionButton("Clear", { action: "set_instructions", task }, {
+        tone: "danger",
+        messageArea,
+        blockedBecause: stored ? null : "None set.",
+        confirm: `Clear the ${heading.toLowerCase()} instructions? Only the built-in prompt will apply.`,
+      }),
+    ),
+    messageArea,
+    details(
+      "Built-in prompt",
+      false,
+      builtin ? element("pre", { class: "prompt-text" }, builtin) : element("p", { class: "hint" }, "The server did not send its built-in prompt."),
+    ),
+  );
+}
+
+function instructionsCard(overview) {
+  return sectionCard(
+    "Instructions",
+    "Your own text for the model, added after the built-in prompt. The built-in rules always hold: instructions can steer the model, not lift them.",
+    INSTRUCTION_TASKS.map(([task, heading, scope]) => instructionsEditor(overview, task, heading, scope)),
+  );
+}
 
 function generalTab(overview) {
   const settings = overview.settings;
@@ -705,6 +792,7 @@ function generalTab(overview) {
         labelled("Names", ownerNames.element),
       ),
     ),
+    instructionsCard(overview),
     sectionCard(
       "Git identity",
       "Author of the commits the service makes in the vault repository.",

@@ -572,7 +572,9 @@ impl Bot {
             }
         });
         let answer = match self.own_model() {
-            Some(model) => answer_with(&client, model.as_ref(), &turns).await,
+            Some(model) => {
+                answer_with(&client, model.as_ref(), self.state.instructions(), &turns).await
+            }
             None => client
                 .converse(&turns)
                 .await
@@ -928,9 +930,10 @@ impl ToolRunner for McpTools<'_> {
 async fn answer_with(
     client: &MnemosyneRestClient,
     model: &dyn ChatModel,
+    instructions: Option<String>,
     turns: &[CliConverseTurn],
 ) -> Result<String, AnswerError> {
-    let context = assistant_context(client)
+    let context = assistant_context(client, instructions)
         .await
         .map_err(AnswerError::Service)?;
     let tools = assistant_tools(&client.mcp_tools().await.map_err(AnswerError::Service)?);
@@ -947,12 +950,15 @@ async fn answer_with(
 }
 
 /// Who the owner is, their time and the entry types, from the service.
-async fn assistant_context(client: &MnemosyneRestClient) -> Result<AssistantContext, CliError> {
+/// The bot's own instructions win over the service's assistant ones.
+async fn assistant_context(
+    client: &MnemosyneRestClient,
+    instructions: Option<String>,
+) -> Result<AssistantContext, CliError> {
     let session = client.session().await?;
-    let owner_names = client
-        .admin_overview()
-        .await
-        .ok()
+    let overview = client.admin_overview().await.ok();
+    let owner_names = overview
+        .as_ref()
         .and_then(|overview| {
             overview["settings"]["owner_names"].as_array().map(|names| {
                 names
@@ -962,6 +968,13 @@ async fn assistant_context(client: &MnemosyneRestClient) -> Result<AssistantCont
             })
         })
         .unwrap_or_default();
+    let instructions = instructions.or_else(|| {
+        overview.as_ref().and_then(|overview| {
+            overview["settings"]["instructions"]["assistant"]
+                .as_str()
+                .map(str::to_owned)
+        })
+    });
     let timezone = client
         .notification_preferences()
         .await
@@ -977,6 +990,7 @@ async fn assistant_context(client: &MnemosyneRestClient) -> Result<AssistantCont
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
     Ok(AssistantContext {
         owner_names,
+        instructions,
         now: chrono::Utc::now()
             .with_timezone(&timezone)
             .format("%A %Y-%m-%d %H:%M")

@@ -1451,6 +1451,17 @@ fn print_admin_overview(overview: &serde_json::Value) {
             owner_names.join(", ")
         }
     );
+    for (task, label) in [("assistant", "Assistant"), ("extraction", "Extraction")] {
+        if let Some(text) = settings["instructions"][task].as_str() {
+            let first_line = text.lines().next().unwrap_or_default();
+            let more = if text.lines().nth(1).is_some() {
+                " …"
+            } else {
+                ""
+            };
+            println!("{label} instructions: {first_line}{more}");
+        }
+    }
 
     println!("\nModels:");
     let stored = list(&overview["stored_secrets"]);

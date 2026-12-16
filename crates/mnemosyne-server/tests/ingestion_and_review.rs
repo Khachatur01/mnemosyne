@@ -131,6 +131,14 @@ const NOTES: &str = "Call with Aram, 14 Dec.\n\nAram: I'll send the pitch deck b
 async fn ingest_extracts_quoted_proposals_once() {
     let server = start().await;
     let owner = MnemosyneRestClient::new(&server.base_url, OWNER_TOKEN).unwrap();
+    owner
+        .administer(&json!({
+            "action": "set_instructions",
+            "task": "extraction",
+            "text": "Skip small talk."
+        }))
+        .await
+        .unwrap();
     server.extractor.push_answer(
         json!({ "items": [
             {
@@ -187,6 +195,11 @@ async fn ingest_extracts_quoted_proposals_once() {
         server.extractor.requests()[0]
             .user
             .contains("Owner: Khachatur")
+    );
+    assert!(
+        server.extractor.requests()[0]
+            .system
+            .ends_with("always hold:\nSkip small talk.")
     );
 
     assert_eq!(

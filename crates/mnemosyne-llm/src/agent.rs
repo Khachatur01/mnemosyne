@@ -85,6 +85,8 @@ pub struct AssistantContext {
     pub now: String,
     pub timezone: String,
     pub entry_types: Vec<PromptEntryType>,
+    /// The owner's own instructions, added after the built-in rules.
+    pub instructions: Option<String>,
 }
 
 /// The MCP tool definitions (`tools/list`'s `tools`) the assistant may call.
@@ -176,6 +178,14 @@ async fn run_tool(runner: &dyn ToolRunner, call: &ToolCall) -> Result<Value, Str
 
 /// Who the owner is, what day it is, the entry types and how to work.
 pub fn assistant_prompt(context: &AssistantContext) -> String {
+    crate::prompts::with_owner_instructions(
+        builtin_assistant_prompt(context),
+        context.instructions.as_deref(),
+    )
+}
+
+/// The prompt without the owner's instructions.
+pub fn builtin_assistant_prompt(context: &AssistantContext) -> String {
     let owner = match context.owner_names.as_slice() {
         [] => "the owner".to_owned(),
         names => names.join(" / "),
@@ -283,6 +293,7 @@ mod tests {
                 due_dates: true,
                 schedules: false,
             }],
+            instructions: Some("Call me Sam.".to_owned()),
         }
     }
 
@@ -315,6 +326,7 @@ mod tests {
         let second = &model.conversations()[1];
         assert!(second.system.contains("Sam") && second.system.contains("due dates"));
         assert!(second.system.contains("Asia/Yerevan"));
+        assert!(second.system.ends_with("always hold:\nCall me Sam."));
         let ConversationMessage::ToolResults(results) = &second.messages[2] else {
             panic!("results follow the calls");
         };

@@ -152,6 +152,7 @@ async fn ingests_a_transcript_into_one_verified_inbox_commit() {
     fixture.extractor.push_answer(extraction_answer());
     let options = IngestOptions {
         owner_names: vec!["Khachatur".to_owned()],
+        instructions: None,
         force: false,
         progress: None,
     };

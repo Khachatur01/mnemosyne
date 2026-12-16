@@ -86,6 +86,37 @@ pub struct ExtractionContext<'a> {
     pub part_number: usize,
     pub part_count: usize,
     pub text: &'a str,
+    /// The owner's own instructions, added after the built-in rules.
+    pub instructions: Option<&'a str>,
+}
+
+/// The owner's own instructions, after a prompt's built-in rules, which
+/// they cannot set aside.
+pub fn with_owner_instructions(prompt: String, instructions: Option<&str>) -> String {
+    match instructions.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => format!(
+            "{prompt}\n\nThe owner's own instructions follow. Follow them wherever they do not conflict with the rules above, which always hold:\n{text}"
+        ),
+        None => prompt,
+    }
+}
+
+/// The built-in extraction prompt for these types, without the owner's
+/// instructions: what the owner's instructions are added to.
+pub fn extraction_system_prompt(entry_types: &[ExtractableType<'_>]) -> String {
+    let type_list = entry_types
+        .iter()
+        .map(|entry_type| {
+            let dated = if entry_type.due_dates {
+                " (takes a due date)"
+            } else {
+                ""
+            };
+            format!("- {}: {}{dated}", entry_type.name, entry_type.description)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    EXTRACTION_SYSTEM_PROMPT.replace("ENTRY_TYPES", &type_list)
 }
 
 /// One item as the model returned it, before validation.
@@ -113,19 +144,6 @@ struct ExtractionAnswer {
 }
 
 pub fn extraction_request(context: &ExtractionContext<'_>) -> ChatRequest {
-    let type_list = context
-        .entry_types
-        .iter()
-        .map(|entry_type| {
-            let dated = if entry_type.due_dates {
-                " (takes a due date)"
-            } else {
-                ""
-            };
-            format!("- {}: {}{dated}", entry_type.name, entry_type.description)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     let nonce = fresh_nonce();
     let owner = if context.owner_names.is_empty() {
         "unknown".to_owned()
@@ -141,7 +159,10 @@ pub fn extraction_request(context: &ExtractionContext<'_>) -> ChatRequest {
         context.text,
     );
     ChatRequest {
-        system: EXTRACTION_SYSTEM_PROMPT.replace("ENTRY_TYPES", &type_list),
+        system: with_owner_instructions(
+            extraction_system_prompt(context.entry_types),
+            context.instructions,
+        ),
         user,
         json_schema: Some(extraction_schema(context.entry_types)),
         max_tokens: None,
@@ -406,6 +427,7 @@ mod tests {
             },
         ];
         let request = extraction_request(&ExtractionContext {
+            instructions: Some("Prefer Latin spellings of names."),
             entry_types: &entry_types,
             owner_names: &owners,
             source_label: "chat x",
@@ -428,6 +450,11 @@ mod tests {
                 .contains("- howto: Step-by-step instructions.")
         );
         assert!(!request.system.contains("ENTRY_TYPES"));
+        assert!(
+            request
+                .system
+                .ends_with("always hold:\nPrefer Latin spellings of names.")
+        );
         let schema = request.json_schema.unwrap();
         assert_eq!(
             schema["properties"]["items"]["items"]["properties"]["entry_type"]["enum"],

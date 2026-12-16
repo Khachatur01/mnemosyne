@@ -145,6 +145,9 @@ impl ChatSettings {
     }
 }
 
+/// The longest instructions for the bot's model, as the service allows.
+pub const MAX_INSTRUCTION_CHARS: usize = 8000;
+
 /// A model provider of the bot's own; its API key is sealed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredProvider {
@@ -199,6 +202,10 @@ struct StateData {
     model_providers: BTreeMap<String, StoredProvider>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     model_routes: Vec<TaskRoute>,
+    /// The owner's instructions for the bot's own model; none uses the
+    /// service's assistant instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
 }
 
 /// A message being read in the background; its chat hears the result.
@@ -465,6 +472,30 @@ impl BotState {
 
     pub fn settings(&self) -> ChatSettings {
         self.lock().settings
+    }
+
+    pub fn instructions(&self) -> Option<String> {
+        self.lock().instructions.clone()
+    }
+
+    /// Sets (trimmed, at most [`MAX_INSTRUCTION_CHARS`]) or clears the
+    /// instructions for the bot's own model.
+    pub fn set_instructions(&self, instructions: Option<&str>) -> Result<(), StateError> {
+        let instructions = instructions
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+        if instructions
+            .as_ref()
+            .is_some_and(|text| text.chars().count() > MAX_INSTRUCTION_CHARS)
+        {
+            return Err(StateError::Invalid(format!(
+                "instructions are at most {MAX_INSTRUCTION_CHARS} characters"
+            )));
+        }
+        let mut data = self.lock();
+        data.instructions = instructions;
+        self.save(&data)
     }
 
     pub fn set_settings(&self, settings: ChatSettings) -> Result<(), StateError> {

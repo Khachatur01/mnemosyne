@@ -182,6 +182,7 @@ impl MnemosyneService {
         };
         let options = IngestOptions {
             owner_names,
+            instructions: self.runtime().settings.instructions.extraction.clone(),
             force: job.force,
             progress: Some(progress_recorder(self.jobs.clone(), job.job_id.clone())),
         };
