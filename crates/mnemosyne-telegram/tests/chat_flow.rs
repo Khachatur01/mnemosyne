@@ -800,3 +800,218 @@ async fn the_bot_page_manages_its_token_chats_settings_and_reminders() {
     assert!(!harness.bot.has_telegram());
     assert_eq!(harness.bot.poll_once(0).await.unwrap(), 0);
 }
+
+/// An OpenAI-compatible model server on loopback: answers in turn from a
+/// queue and records each request.
+#[derive(Clone, Default)]
+struct FakeModel {
+    answers: Arc<Mutex<std::collections::VecDeque<serde_json::Value>>>,
+    requests: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+impl FakeModel {
+    async fn serve(&self) -> String {
+        use axum::routing::{get, post};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let completions = self.clone();
+        let app =
+            axum::Router::new()
+                .route(
+                    "/v1/models",
+                    get(|| async { axum::Json(json!({ "data": [{ "id": "local-model" }] })) }),
+                )
+                .route(
+                    "/v1/chat/completions",
+                    post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                        let fake = completions.clone();
+                        async move {
+                            fake.requests.lock().unwrap().push(request);
+                            let message =
+                                fake.answers.lock().unwrap().pop_front().unwrap_or_else(
+                                    || json!({ "role": "assistant", "content": "OK" }),
+                                );
+                            axum::Json(json!({
+                                "model": "local-model",
+                                "choices": [{ "message": message, "finish_reason": "stop" }],
+                            }))
+                        }
+                    }),
+                );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    fn answer(&self, message: serde_json::Value) {
+        self.answers.lock().unwrap().push_back(message);
+    }
+}
+
+#[tokio::test]
+async fn the_bot_answers_with_its_own_model_set_on_its_page() {
+    let harness = Harness::start().await;
+    harness.link(OWNER_CHAT).await;
+    let model = FakeModel::default();
+    let base_url = model.serve().await;
+    let send = |method: reqwest::Method, path: &str, body: serde_json::Value| {
+        harness.manage(method, path).json(&body).send()
+    };
+
+    // A provider: the adapter's rules hold, the key is sealed.
+    let missing_url = send(
+        reqwest::Method::PUT,
+        "model/providers/local",
+        json!({ "adapter": "openai-compatible" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing_url.status(), 400);
+    let saved: serde_json::Value = send(
+        reqwest::Method::PUT,
+        "model/providers/local",
+        json!({
+            "adapter": "openai-compatible",
+            "base_url": base_url,
+            "api_key": { "set": "sk-local-secret" },
+            "timeout_seconds": null
+        }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(saved["providers"][0]["has_api_key"], true, "{saved}");
+    assert_eq!(saved["providers"][0]["timeout_seconds"], json!(null));
+    assert_eq!(saved["uses"], "server");
+    let stored = std::fs::read_to_string(harness._directory.path().join("bot/state.json")).unwrap();
+    assert!(!stored.contains("sk-local-secret"));
+    let models: serde_json::Value = harness
+        .manage(reqwest::Method::GET, "model/providers/local/models")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models["models"], json!(["local-model"]));
+
+    // No model yet: testing says so; routes must name a known provider.
+    let untested = harness
+        .manage(reqwest::Method::POST, "model/test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(untested.status(), 409);
+    let unknown = send(
+        reqwest::Method::PUT,
+        "model/routes",
+        json!({ "routes": [{ "provider": "elsewhere", "model": "m" }] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown.status(), 400);
+    let routed: serde_json::Value = send(
+        reqwest::Method::PUT,
+        "model/routes",
+        json!({ "routes": [{ "provider": "local", "model": "local-model" }] }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(routed["uses"], "own", "{routed}");
+    let tested: serde_json::Value = harness
+        .manage(reqwest::Method::POST, "model/test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tested["reply"], "OK");
+    let in_use = harness
+        .manage(reqwest::Method::DELETE, "model/providers/local")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(in_use.status(), 409);
+    let status: serde_json::Value = harness
+        .manage(reqwest::Method::GET, "status")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["assistant"]["uses"], "own", "{status}");
+
+    // The bot's model answers, calling Mnemosyne's tools over MCP.
+    model.answer(json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": "call-1",
+            "type": "function",
+            "function": { "name": "list_commitments", "arguments": "{}" }
+        }]
+    }));
+    model.answer(json!({ "role": "assistant", "content": "Taxes, then the visa." }));
+    let answers = harness.say(OWNER_CHAT, "What is due?").await;
+    assert_eq!(answers[0].text, "Taxes, then the visa.", "{answers:?}");
+    assert!(
+        harness.agent.conversations().is_empty(),
+        "the service's assistant was not asked"
+    );
+    let requests = model.requests.lock().unwrap().clone();
+    let last = requests.last().unwrap();
+    let tool_result = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("the tool result went back to the model");
+    assert!(
+        tool_result["content"]
+            .as_str()
+            .unwrap()
+            .contains("File taxes"),
+        "{tool_result}"
+    );
+    let tools: Vec<&str> = last["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(tools.contains(&"remember") && !tools.contains(&"administer"));
+    assert_eq!(
+        last["messages"][0]["role"], "system",
+        "the prompt comes first"
+    );
+
+    // Without routes the service's assistant answers again.
+    let cleared: serde_json::Value = send(
+        reqwest::Method::PUT,
+        "model/routes",
+        json!({ "routes": [] }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(cleared["uses"], "server");
+    harness.agent.push_turn("From the server.", vec![]);
+    let answers = harness.say(OWNER_CHAT, "/new").await;
+    assert!(answers[0].text.starts_with("Starting over"));
+    let answers = harness.say(OWNER_CHAT, "Hello?").await;
+    assert_eq!(answers[0].text, "From the server.");
+    let removed = harness
+        .manage(reqwest::Method::DELETE, "model/providers/local")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 204);
+}

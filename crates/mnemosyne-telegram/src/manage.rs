@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::TelegramError;
+use mnemosyne_llm::{ChatRequest, TaskRoute};
+
 use crate::bot::{Bot, SetTokenError};
+use crate::model::{ModelError, ModelView, ProviderRequest};
 use crate::state::{ChatSettings, StateError};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -56,6 +59,17 @@ pub fn manage_router(bot: Arc<Bot>, push_url: String) -> Router {
         .route("/api/v1/pairing-codes", post(new_pairing_code))
         .route("/api/v1/settings", get(settings).put(set_settings))
         .route("/api/v1/reminders/connect", post(connect_reminders))
+        .route("/api/v1/model", get(model))
+        .route(
+            "/api/v1/model/providers/{name}",
+            put(put_provider).delete(remove_provider),
+        )
+        .route(
+            "/api/v1/model/providers/{name}/models",
+            get(provider_models),
+        )
+        .route("/api/v1/model/routes", put(set_routes))
+        .route("/api/v1/model/test", post(test_model))
         .with_state(Arc::new(Manage { bot, push_url }))
 }
 
@@ -86,6 +100,17 @@ struct ApiError(StatusCode, String);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<ModelError> for ApiError {
+    fn from(error: ModelError) -> Self {
+        match error {
+            ModelError::Invalid(reason) => Self(StatusCode::BAD_REQUEST, reason),
+            ModelError::InUse(reason) => Self(StatusCode::CONFLICT, reason),
+            ModelError::Unknown(reason) => Self(StatusCode::NOT_FOUND, reason),
+            ModelError::State(error) => error.into(),
+        }
     }
 }
 
@@ -148,6 +173,14 @@ struct StatusView {
     telegram: TelegramStatus,
     linked_chats: usize,
     reminders: RemindersStatus,
+    assistant: AssistantStatus,
+}
+
+#[derive(Serialize)]
+struct AssistantStatus {
+    /// `own` (the bot's model) or `server` (the service's assistant).
+    uses: &'static str,
+    model: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -194,6 +227,16 @@ async fn status_view(manage: &Manage) -> Result<StatusView, ApiError> {
         linked_chats: bot.state().linked_chats().len(),
         reminders: RemindersStatus {
             push_url: manage.push_url.clone(),
+        },
+        assistant: match bot.own_model() {
+            Some(model) => AssistantStatus {
+                uses: "own",
+                model: Some(model.describe()),
+            },
+            None => AssistantStatus {
+                uses: "server",
+                model: None,
+            },
         },
     })
 }
@@ -360,4 +403,100 @@ async fn connect_reminders(
     Ok(Json(
         json!({ "channel": CHANNEL_NAME, "push_url": manage.push_url }),
     ))
+}
+
+async fn model(
+    State(manage): State<Arc<Manage>>,
+    headers: HeaderMap,
+) -> Result<Json<ModelView>, ApiError> {
+    authorize(&manage, &headers).await?;
+    Ok(Json(crate::model::view(manage.bot.state())))
+}
+
+async fn put_provider(
+    State(manage): State<Arc<Manage>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(request): Json<ProviderRequest>,
+) -> Result<Json<ModelView>, ApiError> {
+    authorize(&manage, &headers).await?;
+    crate::model::put_provider(manage.bot.state(), &name, request)?;
+    manage.bot.reload_model()?;
+    Ok(Json(crate::model::view(manage.bot.state())))
+}
+
+async fn remove_provider(
+    State(manage): State<Arc<Manage>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&manage, &headers).await?;
+    crate::model::remove_provider(manage.bot.state(), &name)?;
+    manage.bot.reload_model()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn provider_models(
+    State(manage): State<Arc<Manage>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&manage, &headers).await?;
+    let state = manage.bot.state();
+    let provider = state
+        .model_providers()
+        .remove(&name)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no provider `{name}`")))?;
+    let config = crate::model::provider_config(state, &provider)?;
+    let models = config
+        .adapter
+        .adapter()
+        .list_models(&name, &config)
+        .await
+        .map_err(|error| ApiError(StatusCode::BAD_GATEWAY, error.to_string()))?;
+    Ok(Json(json!({ "models": models })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutesRequest {
+    routes: Vec<TaskRoute>,
+}
+
+async fn set_routes(
+    State(manage): State<Arc<Manage>>,
+    headers: HeaderMap,
+    Json(request): Json<RoutesRequest>,
+) -> Result<Json<ModelView>, ApiError> {
+    authorize(&manage, &headers).await?;
+    crate::model::set_routes(manage.bot.state(), request.routes)?;
+    manage.bot.reload_model()?;
+    Ok(Json(crate::model::view(manage.bot.state())))
+}
+
+/// Asks the bot's model for a one-word answer.
+async fn test_model(
+    State(manage): State<Arc<Manage>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&manage, &headers).await?;
+    let model = manage.bot.own_model().ok_or_else(|| {
+        ApiError(
+            StatusCode::CONFLICT,
+            "the bot has no model of its own; it uses the server's assistant".to_owned(),
+        )
+    })?;
+    let answer = model
+        .complete(&ChatRequest {
+            system: "You check that a connection works.".to_owned(),
+            user: "Reply with the single word OK.".to_owned(),
+            json_schema: None,
+            max_tokens: Some(64),
+        })
+        .await
+        .map_err(|error| ApiError(StatusCode::BAD_GATEWAY, error.to_string()))?;
+    Ok(Json(json!({
+        "reply": answer.text.trim(),
+        "model": format!("{}/{}", answer.provider, answer.model),
+    })))
 }

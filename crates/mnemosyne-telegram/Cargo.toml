@@ -12,9 +12,11 @@ path = "src/main.rs"
 aes-gcm.workspace = true
 axum.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 mnemosyne-cli.workspace = true
+mnemosyne-llm.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,7 +26,6 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-mnemosyne-llm.workspace = true
 mnemosyne-notify.workspace = true
 mnemosyne-okf.workspace = true
 mnemosyne-server.workspace = true

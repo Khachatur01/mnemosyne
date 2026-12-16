@@ -14,6 +14,11 @@ const IDLE_HOURS = { min: 1, max: 168 };
 const PAIRING_POLL_MILLISECONDS = 5000;
 // Telegram usernames: 5-32 letters, digits and underscores.
 const TELEGRAM_USERNAME = /^[A-Za-z0-9_]{5,32}$/;
+// Model provider names: 1-32 lowercase letters, digits and "-".
+const PROVIDER_NAME = /^[a-z0-9-]{1,32}$/;
+const REASONING_EFFORTS = ["low", "medium", "high", "max"];
+// How long a provider waits for an answer unless told otherwise.
+const DEFAULT_TIMEOUT_SECONDS = 120;
 
 const state = {
   token: null,
@@ -24,6 +29,11 @@ const state = {
   chatsError: null,
   settings: null,
   settingsError: null,
+  // `GET /model`: adapters, providers, routes and which assistant answers.
+  model: null,
+  modelError: null,
+  // Provider name -> promise of the models it offers, asked once per paint.
+  providerModelLists: new Map(),
   // `{ code, expiresAt, botUsername, knownChatIds, linked, expired }` while a code is in play.
   pairing: null,
   pairingTimers: [],
@@ -117,6 +127,14 @@ function emptyState(text) {
 
 function labelled(labelText, control, hint) {
   return element("label", null, labelText, hint ? element("span", { class: "hint" }, hint) : null, control);
+}
+
+function select(choices, selectedValue, attributes) {
+  return element(
+    "select",
+    attributes,
+    choices.map(([value, text]) => element("option", { value, selected: value === selectedValue }, text)),
+  );
 }
 
 function checkbox(labelText, checked) {
@@ -275,6 +293,8 @@ function signOut(message) {
     chatsError: null,
     settings: null,
     settingsError: null,
+    model: null,
+    modelError: null,
     pairing: null,
     replacingToken: false,
     cards: null,
@@ -388,6 +408,18 @@ async function loadSettings() {
   }
 }
 
+async function loadModel() {
+  try {
+    state.model = await api("GET", "/model");
+    state.modelError = null;
+  } catch (error) {
+    if (isSignedOutError(error)) {
+      throw error;
+    }
+    state.modelError = error;
+  }
+}
+
 /** Fetches the status and the chat list again and repaints what depends on them. */
 async function refreshStatusAndChats() {
   await Promise.all([loadStatus(), loadChats()]);
@@ -425,11 +457,12 @@ function dashboardView() {
     token: card("Bot token"),
     chats: card("Chats"),
     settings: card("Conversation"),
+    model: card("Model"),
     reminders: card("Reminders"),
     tokenKey: null,
   };
   const cards = state.cards;
-  for (const name of ["status", "token", "chats", "settings", "reminders"]) {
+  for (const name of ["status", "token", "chats", "settings", "model", "reminders"]) {
     cards[name].body.replaceChildren(spinnerNotice("Loading…"));
   }
 
@@ -441,13 +474,15 @@ function dashboardView() {
     cards.token.node,
     cards.chats.node,
     cards.settings.node,
+    cards.model.node,
     cards.reminders.node,
   );
 
-  Promise.all([state.status ? Promise.resolve() : loadStatus(), loadChats(), loadSettings()])
+  Promise.all([state.status ? Promise.resolve() : loadStatus(), loadChats(), loadSettings(), loadModel()])
     .then(() => {
       paintStatusDependents();
       paintSettings();
+      paintModel();
     })
     .catch(() => {
       // A 401 has already gone back to the sign-in form.
@@ -488,10 +523,20 @@ function paintStatus() {
       element("dd", null, telegramState, botLink(telegram.bot_username)),
       element("dt", null, "Linked chats"),
       element("dd", null, String(Number(status.linked_chats) || 0)),
+      status.assistant ? element("dt", null, "Assistant") : null,
+      status.assistant ? element("dd", null, assistantDescription(status.assistant)) : null,
     ),
     server.error ? notice("error", `Server: ${server.error}`) : null,
     telegram.error ? notice("error", `Telegram: ${telegram.error}`) : null,
   );
+}
+
+/** "your model provider/model" or "the server's". */
+function assistantDescription(assistant) {
+  if (assistant.uses === "own") {
+    return [element("span", null, "your model"), assistant.model ? element("code", null, assistant.model) : null];
+  }
+  return element("span", null, "the server's");
 }
 
 // Bot token ------------------------------------------------------------------
@@ -970,6 +1015,713 @@ function paintSettings() {
       messageArea,
     ),
   );
+}
+
+// Model ----------------------------------------------------------------------
+
+function adapterById(model, id) {
+  return (model.adapters || []).find((adapter) => adapter.id === id);
+}
+
+function adapterLabel(model, id) {
+  const descriptor = adapterById(model, id);
+  return descriptor ? descriptor.label : id;
+}
+
+/** Providers whose adapter can answer a conversation. */
+function chatProviders(model) {
+  return (model.providers || []).filter((provider) => {
+    const descriptor = adapterById(model, provider.adapter);
+    return descriptor && descriptor.serves_chat;
+  });
+}
+
+/** A whole number of at least 1 from `text`, or null. */
+function positiveWhole(text) {
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const value = Number(trimmed);
+  return value >= 1 && Number.isSafeInteger(value) ? value : null;
+}
+
+/** The models a provider offers, asked of it once per paint of the card. */
+function providerModels(name) {
+  const lists = state.providerModelLists;
+  if (!lists.has(name)) {
+    const listing = api("GET", `/model/providers/${encodeURIComponent(name)}/models`).then((reply) =>
+      reply && Array.isArray(reply.models) ? reply.models.map(String) : [],
+    );
+    // A failed listing is asked again next time.
+    listing.catch(() => lists.delete(name));
+    lists.set(name, listing);
+  }
+  return lists.get(name);
+}
+
+/** Stores a new model object, refreshes the status's assistant line and repaints. */
+async function modelChanged(model, message) {
+  state.model = model;
+  state.modelError = null;
+  await loadStatus();
+  paintStatus();
+  paintModel(message);
+}
+
+async function reloadModel(message) {
+  await loadModel();
+  await loadStatus();
+  paintStatus();
+  paintModel(message);
+}
+
+function paintModel(message) {
+  const body = state.cards.model.body;
+  const model = state.model;
+  if (!model) {
+    body.replaceChildren(state.modelError ? errorNotice(state.modelError) : spinnerNotice("Loading…"));
+    return;
+  }
+  // Providers may have changed: ask them for their models again.
+  state.providerModelLists.clear();
+  body.replaceChildren(
+    ...modelIntro(model),
+    state.modelError ? notice("warning", `Could not refresh: ${describeError(state.modelError)}`) : null,
+    message ? notice("success", message) : null,
+    element("h4", null, "Providers"),
+    providerList(model),
+    addProviderSection(model),
+    element("h4", null, "Models"),
+    routesEditor(model),
+  );
+}
+
+function modelIntro(model) {
+  const first = model.routes && model.routes.length ? model.routes[0] : null;
+  const current =
+    model.uses === "own" && first
+      ? element(
+          "p",
+          { class: "row-inline" },
+          badge("own model", "success"),
+          element("span", null, "The bot answers with "),
+          element("code", null, `${first.provider} · ${first.model}`),
+          model.routes.length > 1 ? element("span", { class: "meta" }, `(+${model.routes.length - 1} fallback${model.routes.length > 2 ? "s" : ""})`) : null,
+        )
+      : element(
+          "p",
+          { class: "row-inline" },
+          badge("server's assistant"),
+          element("span", null, "No model is set here: the bot uses the Mnemosyne server's assistant."),
+        );
+  return [
+    current,
+    element(
+      "p",
+      { class: "hint" },
+      "The bot can run the assistant itself with a model of your choice; without one it uses the server's assistant. "
+        + "The model must support tool calling: Claude does; for llama.cpp, run ",
+      element("code", null, "llama-server --jinja"),
+      ".",
+    ),
+    notice(
+      "warning",
+      "Everything you say to the bot, and what it reads from your vault to answer, goes to the provider of the model that answers.",
+    ),
+  ];
+}
+
+// Providers ------------------------------------------------------------------
+
+function providerList(model) {
+  const providers = model.providers || [];
+  if (!providers.length) {
+    return emptyState("No provider yet. Add one below: a local OpenAI-style server (llama.cpp, Ollama) or a hosted API such as Claude.");
+  }
+  return element(
+    "ul",
+    { class: "plain" },
+    providers.map((provider) => providerItem(model, provider)),
+  );
+}
+
+function providerItem(model, provider) {
+  const descriptor = adapterById(model, provider.adapter);
+  const routed = (model.routes || []).some((route) => route.provider === provider.name);
+  const messageArea = element("div");
+  const remove = element("button", { type: "button", class: "small danger" }, "Remove");
+  const guard = guardedButton(remove, () =>
+    routed ? "A model in the list below uses it: remove that model and save first." : "",
+  );
+  remove.addEventListener("click", () => {
+    if (!confirm(`Remove provider “${provider.name}” and its stored API key?`)) {
+      return;
+    }
+    busy(remove, messageArea, async () => {
+      try {
+        await api("DELETE", `/model/providers/${encodeURIComponent(provider.name)}`);
+      } catch (error) {
+        // Already gone: the list was out of date.
+        if (!(error instanceof ApiError && error.status === 404)) {
+          throw error;
+        }
+      }
+      await reloadModel(`Removed provider “${provider.name}”.`);
+    }).finally(guard.sync);
+  });
+
+  let timeoutText = null;
+  if (!descriptor || descriptor.networked) {
+    timeoutText = provider.timeout_seconds === null || provider.timeout_seconds === undefined
+      ? "waits as long as the model needs"
+      : `gives up after ${provider.timeout_seconds} s`;
+  }
+  return element(
+    "li",
+    { class: "stack" },
+    element(
+      "div",
+      { class: "row-inline" },
+      element(
+        "span",
+        { class: "grow row-inline" },
+        element("strong", null, provider.name),
+        badge(adapterLabel(model, provider.adapter)),
+        provider.has_api_key ? badge("API key stored", "success") : null,
+        routed ? badge("in use") : null,
+      ),
+      guard.element,
+    ),
+    element(
+      "div",
+      { class: "meta row-inline" },
+      provider.base_url ? element("code", null, provider.base_url) : null,
+      timeoutText ? element("span", null, timeoutText) : null,
+    ),
+    messageArea,
+    element("details", { class: "editor" }, element("summary", null, "Edit"), providerForm(model, provider)),
+  );
+}
+
+function addProviderSection(model) {
+  if (!(model.adapters || []).length) {
+    return notice("warning", "The bot offers no model adapters, so no provider can be added.");
+  }
+  return element(
+    "details",
+    { class: "editor", open: !(model.providers || []).length },
+    element("summary", null, "Add provider"),
+    providerForm(model, null),
+  );
+}
+
+/** A provider form whose fields follow the chosen adapter's description. */
+function providerForm(model, provider) {
+  const editing = Boolean(provider);
+  const stored = editing && Boolean(provider.has_api_key);
+  const adapters = model.adapters || [];
+
+  const nameInput = element("input", {
+    type: "text",
+    value: editing ? provider.name : "",
+    readOnly: editing,
+    required: true,
+    maxlength: 32,
+    autocomplete: "off",
+    spellcheck: "false",
+    placeholder: "claude",
+  });
+  const adapterSelect = select(
+    adapters.map((descriptor) => [descriptor.id, descriptor.label]),
+    editing && adapterById(model, provider.adapter) ? provider.adapter : adapters[0].id,
+  );
+  const adapterHint = element("span", { class: "hint" });
+
+  const baseUrl = element("input", {
+    type: "url",
+    value: editing && provider.base_url ? provider.base_url : "",
+    autocomplete: "off",
+    spellcheck: "false",
+  });
+  const baseUrlHint = element("span", { class: "hint" });
+  const baseUrlLabel = element("label", null, "Base URL", baseUrlHint, baseUrl);
+
+  const keyChoice = stored
+    ? select(
+        [
+          ["keep", "Keep the stored key"],
+          ["replace", "Replace it"],
+          ["clear", "Remove it"],
+        ],
+        "keep",
+      )
+    : null;
+  const keyInput = element("input", {
+    type: "password",
+    autocomplete: "new-password",
+    spellcheck: "false",
+  });
+  const keyHint = element("span", { class: "hint" });
+  const keyInputLabel = element("label", null, stored ? "New API key" : "API key", keyHint, keyInput);
+  const keyField = element(
+    "div",
+    { class: "stack" },
+    keyChoice ? labelled("API key", keyChoice, "A key is stored; it is never shown again.") : null,
+    keyInputLabel,
+  );
+
+  const unlimitedNow = editing && (provider.timeout_seconds === null || provider.timeout_seconds === undefined);
+  const timeout = element("input", {
+    type: "number",
+    min: 1,
+    step: 1,
+    inputmode: "numeric",
+    value: String(editing && !unlimitedNow ? provider.timeout_seconds : DEFAULT_TIMEOUT_SECONDS),
+  });
+  const unlimited = checkbox("Wait as long as the model needs (slow local hardware)", unlimitedNow);
+  const connection = element(
+    "div",
+    { class: "stack" },
+    labelled("Timeout (seconds)", timeout, "How long to wait for an answer before giving up."),
+    unlimited.label,
+  );
+
+  const optionsArea = element("div", { class: "stack" });
+  let optionBoxes = [];
+
+  const descriptor = () => adapterById(model, adapterSelect.value);
+  const keyTyped = () => keyInput.value.trim();
+
+  // Shows only the fields the chosen adapter takes.
+  const syncFields = () => {
+    const chosen = descriptor();
+    adapterHint.textContent = chosen.description || "";
+    baseUrlLabel.hidden = chosen.base_url === "unused";
+    baseUrl.required = chosen.base_url === "required";
+    baseUrl.placeholder = chosen.default_base_url || (chosen.base_url === "required" ? "http://127.0.0.1:8080/v1" : "");
+    baseUrlHint.textContent = chosen.base_url === "required"
+      ? "Required. Include the /v1 path, as in http://127.0.0.1:8080/v1."
+      : chosen.default_base_url
+        ? `Optional; empty means ${chosen.default_base_url}.`
+        : "Optional.";
+    keyField.hidden = chosen.api_key === "unused";
+    keyInputLabel.hidden = Boolean(keyChoice) && keyChoice.value !== "replace";
+    keyInput.required = !keyInputLabel.hidden && (chosen.api_key === "required" || Boolean(keyChoice));
+    keyHint.textContent = `${chosen.api_key === "required" ? "Required." : "Optional."} Kept by the bot and never shown again.`;
+    connection.hidden = !chosen.networked;
+    timeout.disabled = unlimited.input.checked;
+  };
+  // A new adapter brings its own options.
+  const syncAdapter = () => {
+    const chosen = descriptor();
+    optionBoxes = (chosen.options || []).map((option) => {
+      const current =
+        editing && provider.adapter === chosen.id && provider.options && option.key in provider.options
+          ? Boolean(provider.options[option.key])
+          : Boolean(option.default);
+      const box = checkbox(option.label, current);
+      box.label.append(element("span", { class: "hint" }, option.description || ""));
+      return { key: option.key, ...box };
+    });
+    optionsArea.replaceChildren(...optionBoxes.map((box) => box.label));
+    syncFields();
+  };
+
+  const reason = () => {
+    const chosen = descriptor();
+    const name = nameInput.value.trim();
+    if (!editing) {
+      if (!PROVIDER_NAME.test(name)) {
+        return "Name: 1–32 lowercase letters, digits or “-”.";
+      }
+      if ((model.providers || []).some((existing) => existing.name === name)) {
+        return `A provider named “${name}” exists: edit it instead.`;
+      }
+    }
+    if (chosen.base_url !== "unused") {
+      const url = baseUrl.value.trim();
+      if (!url && chosen.base_url === "required") {
+        return "This adapter needs a base URL.";
+      }
+      if (url) {
+        let parsed = null;
+        try {
+          parsed = new URL(url);
+        } catch {
+          parsed = null;
+        }
+        if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+          return "The base URL must be an http:// or https:// address.";
+        }
+      }
+    }
+    if (chosen.api_key !== "unused") {
+      const choice = keyChoice ? keyChoice.value : "replace";
+      if (keyChoice && choice === "replace" && !keyTyped()) {
+        return "Type the new API key, or keep the stored one.";
+      }
+      if (chosen.api_key === "required" && (choice === "clear" || (!keyChoice && !keyTyped()))) {
+        return "This adapter needs an API key.";
+      }
+    }
+    if (chosen.networked && !unlimited.input.checked && positiveWhole(timeout.value) === null) {
+      return "Timeout: a whole number of seconds, 1 or more.";
+    }
+    return "";
+  };
+
+  const messageArea = element("div");
+  const save = element("button", { type: "submit", class: "primary" }, editing ? "Save provider" : "Add provider");
+  const guard = guardedButton(save, reason);
+  adapterSelect.addEventListener("change", syncAdapter);
+  syncAdapter();
+
+  const form = element(
+    "form",
+    {
+      class: "stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        if (reason()) {
+          return;
+        }
+        const chosen = descriptor();
+        const name = editing ? provider.name : nameInput.value.trim();
+        const update = { adapter: chosen.id };
+        if (chosen.base_url !== "unused") {
+          update.base_url = baseUrl.value.trim() || null;
+        }
+        if (chosen.api_key !== "unused") {
+          const choice = keyChoice ? keyChoice.value : "replace";
+          if (choice === "clear") {
+            update.api_key = "clear";
+          } else if (choice === "replace" && keyTyped()) {
+            update.api_key = { set: keyTyped() };
+          }
+        }
+        if (chosen.networked) {
+          update.timeout_seconds = unlimited.input.checked ? null : positiveWhole(timeout.value);
+        }
+        if (optionBoxes.length) {
+          update.options = Object.fromEntries(optionBoxes.map((box) => [box.key, box.input.checked]));
+        }
+        busy(save, messageArea, async () => {
+          const result = await api("PUT", `/model/providers/${encodeURIComponent(name)}`, update);
+          await modelChanged(result, editing ? `Saved provider “${name}”.` : `Added provider “${name}”. Choose one of its models below.`);
+        }).finally(guard.sync);
+      },
+    },
+    editing ? null : labelled("Name", nameInput, "1–32 lowercase letters, digits or “-”."),
+    element("label", null, "Adapter", adapterHint, adapterSelect),
+    baseUrlLabel,
+    keyField,
+    connection,
+    optionsArea,
+    element("div", { class: "actions" }, guard.element),
+    messageArea,
+  );
+  // Every change re-checks the form; field visibility follows the choices.
+  const onChange = () => {
+    syncFields();
+    guard.sync();
+  };
+  form.addEventListener("input", onChange);
+  form.addEventListener("change", onChange);
+  return form;
+}
+
+// Models (routes) ------------------------------------------------------------
+
+/** A route with its keys in one order, so saved and edited lists compare. */
+function normalizedRoute(route) {
+  const normalized = { provider: route.provider, model: route.model };
+  if (route.max_output_tokens !== undefined && route.max_output_tokens !== null) {
+    normalized.max_output_tokens = route.max_output_tokens;
+  }
+  if (route.reasoning_effort) {
+    normalized.reasoning_effort = route.reasoning_effort;
+  }
+  return normalized;
+}
+
+let modelListCounter = 0;
+
+/** One model in the list: provider, model name and the options its adapter takes. */
+function routeEditor(model, providers, route) {
+  const initialProvider = route && providers.some((provider) => provider.name === route.provider)
+    ? route.provider
+    : providers[0].name;
+  const providerSelect = select(
+    providers.map((provider) => [provider.name, `${provider.name} (${adapterLabel(model, provider.adapter)})`]),
+    initialProvider,
+  );
+  const listId = `model-options-${++modelListCounter}`;
+  const choices = element("datalist", { id: listId });
+  const modelInput = element("input", {
+    type: "text",
+    list: listId,
+    value: route ? route.model : "",
+    required: true,
+    maxlength: 300,
+    autocomplete: "off",
+    spellcheck: "false",
+    placeholder: "Model name as the provider knows it",
+  });
+  const modelHint = element("span", { class: "hint", "aria-live": "polite" });
+  const maxTokens = element("input", {
+    type: "number",
+    min: 1,
+    step: 1,
+    inputmode: "numeric",
+    placeholder: "default",
+    value: route && route.max_output_tokens ? String(route.max_output_tokens) : "",
+  });
+  const maxTokensLabel = labelled("Longest answer (tokens)", maxTokens, "Empty: the provider's default.");
+  const effort = select(
+    [["", "default"], ...REASONING_EFFORTS.map((value) => [value, value])],
+    route && route.reasoning_effort ? route.reasoning_effort : "",
+  );
+  const effortLabel = labelled("Reasoning effort", effort, "How hard the model thinks before answering.");
+  const advanced = element("div", { class: "row" }, maxTokensLabel, effortLabel);
+
+  let asked = 0;
+  const fillModels = async (name) => {
+    const ticket = ++asked;
+    choices.replaceChildren();
+    modelHint.textContent = `Asking ${name} for its models…`;
+    try {
+      const models = await providerModels(name);
+      if (ticket !== asked) {
+        return;
+      }
+      choices.replaceChildren(...models.map((value) => element("option", { value })));
+      modelHint.textContent = models.length
+        ? `${name} offers ${models.length} model${models.length === 1 ? "" : "s"}: pick one or type a name.`
+        : `${name} listed no models; type the name.`;
+    } catch (error) {
+      if (ticket !== asked || isSignedOutError(error)) {
+        return;
+      }
+      modelHint.textContent = `Could not ask ${name} for its models (${describeError(error)}); type the name.`;
+    }
+  };
+  const syncProvider = () => {
+    const provider = providers.find((candidate) => candidate.name === providerSelect.value);
+    const descriptor = provider ? adapterById(model, provider.adapter) : null;
+    maxTokensLabel.hidden = !descriptor || !descriptor.max_output_tokens;
+    effortLabel.hidden = !descriptor || !descriptor.reasoning_effort;
+    advanced.hidden = maxTokensLabel.hidden && effortLabel.hidden;
+    fillModels(providerSelect.value);
+  };
+  providerSelect.addEventListener("change", () => {
+    // Another provider's model names rarely fit.
+    modelInput.value = "";
+    syncProvider();
+  });
+  syncProvider();
+
+  const position = element("span", { class: "route-position" });
+  const buttons = element("div", { class: "actions" });
+  const container = element(
+    "li",
+    { class: "route-item stack" },
+    position,
+    element(
+      "div",
+      { class: "row" },
+      labelled("Provider", providerSelect),
+      element("label", null, "Model", modelHint, modelInput, choices),
+    ),
+    advanced,
+    buttons,
+  );
+  return {
+    container,
+    buttons,
+    position,
+    problem: () => {
+      if (!modelInput.value.trim()) {
+        return "choose or type a model name.";
+      }
+      if (!maxTokensLabel.hidden && maxTokens.value.trim() && positiveWhole(maxTokens.value) === null) {
+        return "the longest answer must be a whole number of tokens, 1 or more.";
+      }
+      return "";
+    },
+    spec: () => {
+      const spec = { provider: providerSelect.value, model: modelInput.value.trim() };
+      if (!maxTokensLabel.hidden && maxTokens.value.trim()) {
+        spec.max_output_tokens = positiveWhole(maxTokens.value);
+      }
+      if (!effortLabel.hidden && effort.value) {
+        spec.reasoning_effort = effort.value;
+      }
+      return spec;
+    },
+  };
+}
+
+const SERVER_ASSISTANT_CONFIRM =
+  "Use the server's assistant? The bot stops using its own models; the providers stay, so you can choose a model again later.";
+
+function routesEditor(model) {
+  const providers = chatProviders(model);
+  const saved = (model.routes || []).map(normalizedRoute);
+  const savedKey = JSON.stringify(saved);
+  const editors = [];
+  const list = element("ol", { class: "route-list" });
+
+  const specs = () => editors.map((editor) => editor.spec());
+  const dirty = () => JSON.stringify(specs()) !== savedKey;
+
+  const add = element("button", { type: "button", class: "small" }, "Add a model");
+  const addGuard = guardedButton(add, () => (providers.length ? "" : "Add a provider first."));
+
+  const save = element("button", { type: "submit", class: "primary" }, "Save");
+  const saveGuard = guardedButton(save, () => {
+    for (const [index, editor] of editors.entries()) {
+      const problem = editor.problem();
+      if (problem) {
+        return `${index === 0 ? "First choice" : `Fallback ${index}`}: ${problem}`;
+      }
+    }
+    return dirty() ? "" : "Nothing changed.";
+  });
+
+  const useServer = element("button", { type: "button", class: "danger" }, "Use the server's assistant");
+  const useServerGuard = guardedButton(useServer, () =>
+    saved.length ? "" : "The bot already uses the server's assistant.",
+  );
+
+  const test = element("button", { type: "button" }, "Test");
+  const testGuard = guardedButton(test, () => {
+    if (!saved.length) {
+      return "Save a model first.";
+    }
+    return dirty() ? "Save your changes first: the test uses the saved models." : "";
+  });
+
+  const messageArea = element("div");
+  const testArea = element("div", { "aria-live": "polite" });
+
+  const syncAll = () => {
+    addGuard.sync();
+    saveGuard.sync();
+    useServerGuard.sync();
+    testGuard.sync();
+  };
+
+  const emptyNote = emptyState("No model: the server's assistant answers.");
+  const render = () => {
+    emptyNote.hidden = editors.length > 0;
+    list.hidden = editors.length === 0;
+    list.replaceChildren(...editors.map((editor) => editor.container));
+    editors.forEach((editor, index) => {
+      editor.position.textContent = index === 0 ? "First choice" : `Fallback ${index}`;
+      const move = (offset) => {
+        const [moved] = editors.splice(index, 1);
+        editors.splice(index + offset, 0, moved);
+        render();
+      };
+      editor.buttons.replaceChildren(
+        element("button", { type: "button", class: "small", disabled: index === 0, title: index === 0 ? "Already the first choice." : "Try earlier", onclick: () => move(-1) }, "↑ Up"),
+        element("button", { type: "button", class: "small", disabled: index === editors.length - 1, title: index === editors.length - 1 ? "Already the last fallback." : "Try later", onclick: () => move(1) }, "↓ Down"),
+        element(
+          "button",
+          {
+            type: "button",
+            class: "small danger",
+            onclick: () => {
+              editors.splice(index, 1);
+              render();
+            },
+          },
+          "Remove",
+        ),
+      );
+    });
+    add.textContent = editors.length ? "Add a fallback model" : "Add a model";
+    syncAll();
+  };
+
+  add.addEventListener("click", () => {
+    if (!providers.length) {
+      return;
+    }
+    editors.push(routeEditor(model, providers, null));
+    render();
+  });
+  for (const route of model.routes || []) {
+    if (providers.length) {
+      editors.push(routeEditor(model, providers, route));
+    }
+  }
+
+  const saveRoutes = async (routes) => {
+    const result = await api("PUT", "/model/routes", { routes });
+    await modelChanged(
+      result,
+      routes.length ? "Saved. The bot answers with these models." : "Saved. The bot uses the server's assistant again.",
+    );
+  };
+
+  useServer.addEventListener("click", () => {
+    if (!confirm(SERVER_ASSISTANT_CONFIRM)) {
+      return;
+    }
+    busy(useServer, messageArea, () => saveRoutes([])).finally(syncAll);
+  });
+
+  test.addEventListener("click", () => {
+    busy(test, testArea, async () => {
+      testArea.replaceChildren(spinnerNotice("Asking the model…"));
+      const result = await api("POST", "/model/test");
+      testArea.replaceChildren(
+        notice(
+          "success",
+          element("span", null, "Answered by "),
+          element("code", null, String(result.model)),
+          element("span", null, ": "),
+          element("q", null, String(result.reply)),
+        ),
+      );
+    }).finally(syncAll);
+  });
+
+  const form = element(
+    "form",
+    {
+      class: "stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        if (save.disabled) {
+          return;
+        }
+        const routes = specs();
+        if (!routes.length && !confirm(SERVER_ASSISTANT_CONFIRM)) {
+          return;
+        }
+        busy(save, messageArea, () => saveRoutes(routes)).finally(syncAll);
+      },
+    },
+    element(
+      "p",
+      { class: "hint" },
+      "Models are tried in order: the first one answers, and the next one only when it fails. An empty list means the server's assistant answers.",
+    ),
+    providers.length ? null : element("p", { class: "hint" }, "Add a provider above to choose its models."),
+    emptyNote,
+    list,
+    element("div", { class: "actions" }, addGuard.element),
+    element("div", { class: "actions" }, saveGuard.element, testGuard.element, useServerGuard.element),
+    messageArea,
+    testArea,
+  );
+  form.addEventListener("input", syncAll);
+  form.addEventListener("change", syncAll);
+  render();
+  return form;
 }
 
 // Reminders ------------------------------------------------------------------

@@ -8,6 +8,7 @@
 //! and `ScriptedChatModel` are test doubles, not providers.
 
 mod adapter;
+pub mod agent;
 mod anthropic;
 mod config;
 mod error;

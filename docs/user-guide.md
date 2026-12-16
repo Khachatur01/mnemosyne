@@ -378,7 +378,8 @@ Everything else is set on its page, `http://127.0.0.1:8082/` (with the NixOS mod
 2. **Bot token.** Paste the token from @BotFather; Telegram checks it and the page shows the bot's `@name`. Replace or remove it there; without one the bot does not answer.
 3. **Pair a chat.** **Pair a chat** shows a one-time code (15 minutes); send `/link CODE` to the bot in a private chat. The page lists paired chats with **Unlink**. Five wrong codes make a chat wait 15 minutes.
 4. **Conversation.** How many recent messages the assistant is sent (2–60, default 30) and after how many idle hours a conversation starts over (1–168, default 6).
-5. **Reminders.** **Send reminders here** creates (or updates) the service's `webhook` channel `telegram`, pointing at the bot's `/reminders` with its push secret, and adds it to your reminder channels. Each reminder goes to every paired chat.
+5. **Model.** The model the bot talks with: add a provider (an OpenAI-compatible server such as llama.cpp or Ollama, with its base URL including `/v1`, or Anthropic, with an API key, sealed like the bot's other secrets) and list one or more of its models; the first answers and the next only when it fails. **Test** checks they answer. The bot then runs the assistant itself, with the same prompt and the same tools, called over MCP with the owner token. Without a model of its own the bot asks the service's assistant (`agent` route). The model must support tool calling (Claude does; for llama.cpp start `llama-server --jinja`), and everything said in the chat, and what the assistant reads from the vault, goes to its provider.
+6. **Reminders.** **Send reminders here** creates (or updates) the service's `webhook` channel `telegram`, pointing at the bot's `/reminders` with its push secret, and adds it to your reminder channels. Each reminder goes to every paired chat.
 
 The bot keeps its state in its state directory: `state.json`, with its Telegram token, the owner token and the push secret sealed (AES-256-GCM) under `master.key` next to it; both files are readable by the bot's user only. A state file from an earlier version is read as it is: its chats stay paired and the owner token they held becomes the bot's. `--bot-token-file` and `--push-secret-file` are optional and only taken over when the bot has none of its own yet, so a deployment that passed them keeps working.
 
@@ -393,12 +394,17 @@ Its API, under `/api/v1/` with the owner token as bearer token:
 | `POST` | `/pairing-codes` | A one-time pairing code and when it expires |
 | `GET` / `PUT` | `/settings` | `conversation_turns`, `idle_hours` |
 | `POST` | `/reminders/connect` | Point the service's `telegram` webhook channel here |
+| `GET` | `/model` | Chat adapters, the bot's providers (`has_api_key`, never the key), its model list and whether it `uses` its `own` model or the `server`'s assistant |
+| `PUT` / `DELETE` | `/model/providers/{name}` | Add or change (`adapter`, `base_url`, `api_key`: `{"set": …}` or `"clear"`, absent keeps it, `timeout_seconds`: `null` waits as long as needed, `options`) or remove a provider (409 while a model uses it) |
+| `GET` | `/model/providers/{name}/models` | The models the provider offers |
+| `PUT` | `/model/routes` | `{"routes": [{"provider", "model", "max_output_tokens"?, "reasoning_effort"?}]}` in fallback order; empty uses the service's assistant |
+| `POST` | `/model/test` | A one-word answer from the bot's model |
 
 In a paired chat, plain messages are a conversation with the assistant (see [The assistant](#the-assistant)); `/new` starts a new one, `/capture TEXT` sends a note straight to extraction, `/inbox` lists proposals with **Accept** / **Reject** buttons, `/tasks` lists open commitments with **Done** buttons, `/search WORDS` searches, `/status` (or `/whoami`) says whether the bot reaches the service and reminders are on, and `/unlink` makes the bot forget the chat.
 
 ### The assistant
 
-The assistant talks with you in plain language in the Telegram bot, the web UI's **Assistant** view and `mnemosyne-cli chat`, using the `agent` model route (or `chat` when `agent` is empty). It searches and reads the vault before answering about your people, projects and plans, and says so when the vault has nothing. What you tell it to keep it proposes with `remember`, attributed as stated by you, so it waits in the inbox for your review. It reviews the inbox (accept, edit, merge, reject) only when you ask it to, and sets, lists, snoozes and cancels reminders, lists and completes commitments, and sends long pasted notes to `ingest`. It has no tools that change, move or delete entries directly, and none for administration.
+The assistant talks with you in plain language in the Telegram bot, the web UI's **Assistant** view and `mnemosyne-cli chat`, using the `agent` model route (or `chat` when `agent` is empty; the Telegram bot may use [a model of its own](#telegram-bot)). It searches and reads the vault before answering about your people, projects and plans, and says so when the vault has nothing. What you tell it to keep it proposes with `remember`, attributed as stated by you, so it waits in the inbox for your review. It reviews the inbox (accept, edit, merge, reject) only when you ask it to, and sets, lists, snoozes and cancels reminders, lists and completes commitments, and sends long pasted notes to `ingest`. It has no tools that change, move or delete entries directly, and none for administration.
 
 The server keeps no conversation: each client sends the turns so far (the bot keeps the last 30 per chat in memory, for six idle hours or until `/new`). Each answer may use up to 12 model turns; the reply lists the tools used.
 

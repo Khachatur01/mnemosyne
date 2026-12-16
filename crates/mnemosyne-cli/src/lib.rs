@@ -1040,3 +1040,59 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 }
+
+impl MnemosyneRestClient {
+    /// One JSON-RPC call to the MCP endpoint: its `result`, or the error
+    /// it answered with as `Ok(Err(message))`.
+    async fn mcp(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<Result<serde_json::Value, String>, CliError> {
+        let endpoint = format!("{}/mcp", self.base_url);
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            }))
+            .send()
+            .await?;
+        let reply: serde_json::Value = decode_json_response(response).await?;
+        if let Some(error) = reply.get("error") {
+            let message = error["message"]
+                .as_str()
+                .unwrap_or("the tool failed")
+                .to_owned();
+            return Ok(Err(message));
+        }
+        Ok(Ok(reply["result"].clone()))
+    }
+
+    /// The MCP tool definitions (`tools/list`).
+    pub async fn mcp_tools(&self) -> Result<serde_json::Value, CliError> {
+        match self.mcp("tools/list", serde_json::json!({})).await? {
+            Ok(result) => Ok(result["tools"].clone()),
+            Err(message) => Err(CliError::Config(format!("tools/list: {message}"))),
+        }
+    }
+
+    /// Calls an MCP tool: its structured result, or why it failed.
+    pub async fn mcp_call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<Result<serde_json::Value, String>, CliError> {
+        Ok(self
+            .mcp(
+                "tools/call",
+                serde_json::json!({ "name": name, "arguments": arguments }),
+            )
+            .await?
+            .map(|result| result["structuredContent"].clone()))
+    }
+}

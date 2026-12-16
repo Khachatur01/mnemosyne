@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
+use mnemosyne_llm::TaskRoute;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
@@ -144,6 +145,22 @@ impl ChatSettings {
     }
 }
 
+/// A model provider of the bot's own; its API key is sealed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredProvider {
+    pub adapter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Sealed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// `None`: wait as long as the model needs.
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, bool>,
+}
+
 /// A pairing code waiting for `/link`: only its digest is kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PairingCode {
@@ -176,6 +193,12 @@ struct StateData {
     pairing_codes: Vec<PairingCode>,
     #[serde(default)]
     settings: ChatSettings,
+    /// The bot's own model providers and, in fallback order, the models
+    /// that answer; none means the service's assistant answers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_providers: BTreeMap<String, StoredProvider>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    model_routes: Vec<TaskRoute>,
 }
 
 /// A message being read in the background; its chat hears the result.
@@ -410,6 +433,34 @@ impl BotState {
         let removed = data.chats.remove(&chat_id);
         self.save(&data)?;
         Ok(removed)
+    }
+
+    pub fn model_providers(&self) -> BTreeMap<String, StoredProvider> {
+        self.lock().model_providers.clone()
+    }
+
+    pub fn model_routes(&self) -> Vec<TaskRoute> {
+        self.lock().model_routes.clone()
+    }
+
+    /// Saves the model settings as a whole (checked by the caller).
+    pub fn set_model(
+        &self,
+        providers: BTreeMap<String, StoredProvider>,
+        routes: Vec<TaskRoute>,
+    ) -> Result<(), StateError> {
+        let mut data = self.lock();
+        data.model_providers = providers;
+        data.model_routes = routes;
+        self.save(&data)
+    }
+
+    pub fn seal(&self, secret: &str) -> String {
+        self.sealer.seal(secret)
+    }
+
+    pub fn open_sealed(&self, sealed: &str) -> Result<String, StateError> {
+        self.sealer.open(sealed)
     }
 
     pub fn settings(&self) -> ChatSettings {

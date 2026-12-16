@@ -13,9 +13,15 @@ use mnemosyne_cli::{
     CliSourceFormat, MnemosyneRestClient,
 };
 
+use mnemosyne_llm::agent::{
+    AssistantContext, PromptEntryType, ToolFuture, ToolRunner, assistant_tools, run_assistant,
+};
+use mnemosyne_llm::{ChatModel, ConversationMessage, LlmError};
+
 use crate::api::{
     Button, CallbackQuery, Message, TelegramApi, TelegramConnector, TelegramError, Update,
 };
+use crate::model::ModelError;
 use crate::state::{BotState, LinkedChat, PendingAction, PendingIngest, StateError};
 
 /// Telegram refuses messages over 4096 characters.
@@ -102,6 +108,8 @@ pub struct Bot {
     conversations: Mutex<HashMap<i64, Conversation>>,
     wrong_codes: Mutex<HashMap<i64, (u32, Instant)>>,
     last_error: Mutex<Option<String>>,
+    /// The bot's own model; without one the service's assistant answers.
+    own_model: RwLock<Option<Arc<dyn ChatModel>>>,
 }
 
 impl Bot {
@@ -121,7 +129,12 @@ impl Bot {
             },
             None => None,
         };
+        let own_model = crate::model::current(&state).unwrap_or_else(|error| {
+            eprintln!("mnemosyne-telegram: the bot's model: {error}");
+            None
+        });
         Ok(Self {
+            own_model: RwLock::new(own_model),
             telegram: RwLock::new(telegram),
             connect,
             state,
@@ -130,6 +143,18 @@ impl Bot {
             wrong_codes: Mutex::new(HashMap::new()),
             last_error: Mutex::new(None),
         })
+    }
+
+    /// Builds the model again after its settings changed.
+    pub fn reload_model(&self) -> Result<(), ModelError> {
+        let model = crate::model::current(&self.state)?;
+        *self.own_model.write().expect("model lock") = model;
+        Ok(())
+    }
+
+    /// The bot's own model, if it has one.
+    pub fn own_model(&self) -> Option<Arc<dyn ChatModel>> {
+        self.own_model.read().expect("model lock").clone()
     }
 
     pub fn state(&self) -> &Arc<BotState> {
@@ -546,17 +571,33 @@ impl Bot {
                 tokio::time::sleep(TYPING_REFRESH).await;
             }
         });
-        let answer = client.converse(&turns).await;
+        let answer = match self.own_model() {
+            Some(model) => answer_with(&client, model.as_ref(), &turns).await,
+            None => client
+                .converse(&turns)
+                .await
+                .map(|answer| answer.reply)
+                .map_err(AnswerError::Service),
+        };
         typing.abort();
         match answer {
-            Ok(answer) => {
-                turns.push(CliConverseTurn::assistant(answer.reply.clone()));
+            Ok(reply) => {
+                turns.push(CliConverseTurn::assistant(reply.clone()));
                 self.keep_conversation(chat_id, turns);
-                for part in split_message(&answer.reply, MAX_MESSAGE_CHARS) {
+                for part in split_message(&reply, MAX_MESSAGE_CHARS) {
                     self.reply(chat_id, &part).await;
                 }
             }
-            Err(error) if matches!(error.http_status(), Some(502..=504)) => {
+            Err(AnswerError::Model(error)) => {
+                self.reply(
+                    chat_id,
+                    &format!(
+                        "The bot's model failed: {error}\n/capture TEXT still saves a note for later."
+                    ),
+                )
+                .await;
+            }
+            Err(AnswerError::Service(error)) if matches!(error.http_status(), Some(502..=504)) => {
                 self.reply(
                     chat_id,
                     &format!(
@@ -566,7 +607,7 @@ impl Bot {
                 )
                 .await;
             }
-            Err(error) => self.report_failure(chat_id, &error).await,
+            Err(AnswerError::Service(error)) => self.report_failure(chat_id, &error).await,
         }
     }
 
@@ -857,6 +898,132 @@ impl Bot {
             Err(error) => answer(explain(&error)).await,
         }
     }
+}
+
+/// Why an answer did not come.
+enum AnswerError {
+    /// The service failed or refused.
+    Service(CliError),
+    /// The bot's own model failed.
+    Model(LlmError),
+}
+
+/// Runs Mnemosyne's tools over MCP, with the bot's token.
+struct McpTools<'a> {
+    client: &'a MnemosyneRestClient,
+}
+
+impl ToolRunner for McpTools<'_> {
+    fn run<'a>(&'a self, name: &'a str, input: serde_json::Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            match self.client.mcp_call_tool(name, input).await {
+                Ok(outcome) => outcome,
+                Err(error) => Err(explain(&error)),
+            }
+        })
+    }
+}
+
+/// The answer of the bot's own model, using Mnemosyne's tools.
+async fn answer_with(
+    client: &MnemosyneRestClient,
+    model: &dyn ChatModel,
+    turns: &[CliConverseTurn],
+) -> Result<String, AnswerError> {
+    let context = assistant_context(client)
+        .await
+        .map_err(AnswerError::Service)?;
+    let tools = assistant_tools(&client.mcp_tools().await.map_err(AnswerError::Service)?);
+    run_assistant(
+        model,
+        &context,
+        conversation_of(turns),
+        tools,
+        &McpTools { client },
+    )
+    .await
+    .map(|answer| answer.reply)
+    .map_err(AnswerError::Model)
+}
+
+/// Who the owner is, their time and the entry types, from the service.
+async fn assistant_context(client: &MnemosyneRestClient) -> Result<AssistantContext, CliError> {
+    let session = client.session().await?;
+    let owner_names = client
+        .admin_overview()
+        .await
+        .ok()
+        .and_then(|overview| {
+            overview["settings"]["owner_names"].as_array().map(|names| {
+                names
+                    .iter()
+                    .filter_map(|name| name.as_str().map(str::to_owned))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    let timezone = client
+        .notification_preferences()
+        .await
+        .ok()
+        .and_then(|preferences| {
+            preferences
+                .preference
+                .timezone
+                .parse::<chrono_tz::Tz>()
+                .ok()
+        })
+        .unwrap_or(chrono_tz::Tz::UTC);
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+    Ok(AssistantContext {
+        owner_names,
+        now: chrono::Utc::now()
+            .with_timezone(&timezone)
+            .format("%A %Y-%m-%d %H:%M")
+            .to_string(),
+        timezone: timezone.to_string(),
+        entry_types: session
+            .entry_types
+            .iter()
+            .map(|entry_type| PromptEntryType {
+                name: text(&entry_type["name"]),
+                folder: text(&entry_type["folder"]),
+                description: text(&entry_type["description"]),
+                due_dates: entry_type["due_dates"].as_bool().unwrap_or(false),
+                schedules: entry_type["schedules"].as_bool().unwrap_or(false),
+            })
+            .collect(),
+    })
+}
+
+/// The chat's turns as model messages: turns of one speaker in a row are
+/// joined, and the conversation starts with the owner.
+fn conversation_of(turns: &[CliConverseTurn]) -> Vec<ConversationMessage> {
+    let mut joined: Vec<(bool, String)> = Vec::new();
+    for turn in turns {
+        let from_owner = turn.role == "user";
+        match joined.last_mut() {
+            Some((owner, text)) if *owner == from_owner => {
+                text.push_str("\n\n");
+                text.push_str(&turn.text);
+            }
+            None if !from_owner => {}
+            _ => joined.push((from_owner, turn.text.clone())),
+        }
+    }
+    joined
+        .into_iter()
+        .map(|(from_owner, text)| {
+            if from_owner {
+                ConversationMessage::User(text)
+            } else {
+                ConversationMessage::Assistant {
+                    text,
+                    tool_calls: Vec::new(),
+                }
+            }
+        })
+        .collect()
 }
 
 /// What a chat hears when the service no longer takes the bot's token: the

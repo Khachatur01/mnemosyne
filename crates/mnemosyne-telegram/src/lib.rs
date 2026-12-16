@@ -11,6 +11,7 @@
 pub mod api;
 pub mod bot;
 pub mod manage;
+pub mod model;
 pub mod push;
 pub mod secrets;
 pub mod state;
