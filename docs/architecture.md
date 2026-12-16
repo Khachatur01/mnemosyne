@@ -2,10 +2,10 @@
 
 ## 1. Guiding principles
 1. **Files are the source of truth, and the index is disposable.** OKF Markdown in git is canonical. Everything else (search, vectors, graph) is a rebuildable cache.
-2. **The service is the only writer.** Clients never touch the repo directly, so validation, provenance and access control are always applied.
+2. **The service is the only writer.** Clients never touch the repo directly, so validation and provenance are always applied.
 3. **Nothing enters the KB unreviewed at first.** Everything lands in an inbox with provenance, and promotion is a separate step.
 4. **Provenance on every claim.** Each claim records its source, who said it, and whether it was stated or AI-inferred.
-5. **Spaces are the security boundary.** Each space is its own repo, which makes isolation physical rather than a query filter.
+5. **One owner, one vault.** The service serves one person. All knowledge is one git repository (the vault), and one owner token opens everything; there is no access control inside.
 
 ## 2. Component overview
 
@@ -18,8 +18,7 @@ flowchart LR
     TG[Telegram bot]
   end
   subgraph Service["Rust service (single binary)"]
-    GW[API gateway: REST + MCP + auth tokens]
-    POL[Policy / space ACL]
+    GW[API gateway: REST + MCP + owner token]
     CORE[Knowledge core: read, write, promote]
     PIPE[Ingestion pipeline]
     SCHED[Scheduler: pollers, reminders, staleness]
@@ -28,15 +27,15 @@ flowchart LR
   subgraph Storage
     RAW[(Raw archive)]
     INBOX[(Inbox queue)]
-    REPOS[(Git repos per space, OKF)]
-    DB[(Turso: index, jobs, audit)]
+    REPOS[(Vault: one git repo, OKF)]
+    DB[(Turso: index, jobs, reminders, config)]
   end
   subgraph Sources
     CHAT[Chat exports / agent pushes]
     GCAL[Google Calendar + Gmail]
     MSG[Telegram / Slack / others]
   end
-  Clients --> GW --> POL --> CORE
+  Clients --> GW --> CORE
   Sources --> PIPE --> INBOX --> CORE
   PIPE --> RAW
   CORE --> REPOS
@@ -47,41 +46,40 @@ flowchart LR
 
 | Component | Responsibility |
 |---|---|
-| Gateway | REST and MCP (HTTP) endpoints, token auth, per-token scopes |
-| Policy | Resolves token to identity to allowed spaces and operations, plus audit logging |
+| Gateway | REST and MCP (HTTP) endpoints; accepts the owner token (`admin.token`) and nothing else |
 | Knowledge core | CRUD on OKF documents, git commits, link maintenance, promotion and archive |
 | Ingestion pipeline | normalize → extract (LLM) → dedupe → conflict-check → inbox |
 | Index | Full-text, embeddings, backlink graph, rebuilt from the repos at any time |
 | Scheduler | Pollers, commitment reminders, `stale_after` sweeps, digests |
-| LLM router | Config maps four routes (chat and embeddings, each for ordinary and private spaces) to local or cloud models; private text reaches only the private routes |
+| LLM router | Config maps two routes (`chat` and `embed`) to local or cloud models |
 
 ## 3. Storage & hybrid model
-- **Canonical storage:** OKF in git (one repo per space, outside this project), with a Turso (embedded, SQLite-compatible) index alongside.
+- **Canonical storage:** OKF in git (one repository, the vault at `<state-dir>/vault`, outside this project), with a Turso (embedded, SQLite-compatible) index alongside.
 - **Commit rate:** batch writes and commit per logical operation rather than per fact.
-- **Hard-forget:** raw material lives outside git in `RawArchive`. Forgetting an entry performs an explicit, audited history and ODB rewrite of that space's repository plus index/raw purge.
+- **Hard-forget:** raw material lives outside git in `RawArchive`. Forgetting an entry performs an explicit history and ODB rewrite of the vault plus index/raw purge.
 - **Hybrid model:** typed facts carry `type` and frontmatter fields (Knowledge Base side); free-form concept notes link via `[[wikilinks]]` (Second Brain side) in the same OKF format.
 
 ## 4. Knowledge model
 - **Typed entries:** commitment, decision, person, preference, project, event, reference, concept, sensitive (plus arbitrary custom OKF types).
 - **Lifecycle states:** `inbox → active → contested → stale → archived`.
 - **Claim attribution:** `stated-by-owner`, `stated-by-other`, `ai-inferred`. Inferred claims are visibly marked.
-- **Progressive disclosure:** `index.md` per space and per folder, which agents read first before drilling down.
+- **Progressive disclosure:** `index.md` per folder, which agents read first before drilling down.
+- **Links:** `[[people/sam]]` names an entry by its path without `.md`. A link by a unique file name (`[[sam]]`) is written out as the full path when the entry is saved.
 
-## 5. Multi-user and privacy model
-- **Space:** a git repo with members and roles (`owner`, `editor`, `reader`, `agent-only`).
-- **Tokens:** belong to a user or an agent, stored hashed, revocable, scoped to spaces and operations.
-- **Promotion:** private-to-shared is an explicit action copying a redacted version and recording an approver.
-- **Audit log:** every read and write is recorded with token, space and operation in Turso (never in git).
+## 5. Owner and access
+- **One owner.** The service has one user. On first start it writes a random owner token to `<state-dir>/admin.token` (mode 0640). Every client (web UI, CLI, MCP agents, the Telegram bot) presents that token and may do everything; anything else gets 401. `reset-admin-token` writes a new one.
+- **Owner names** in the configuration tell extraction which speakers are the owner, so their statements are `stated-by-owner`.
+- **No inner access control.** There are no users, agents, roles, scopes or audit log. Whoever should not see everything should not hold the token.
 
 ## 6. Deployment (NixOS)
 - Ships as a Nix package and NixOS module from this repository (same pattern as `anning` and `lamy`), imported into `hosts/ephen/apps.nix` in the `infrastructure` repo behind Caddy (`memory.ephen.net` placeholder) on a loopback port.
-- Knowledge repos, raw archive, and Turso database paths are service configuration outside this project.
+- The vault, raw archive, and Turso databases live in the state directory (`/var/lib/mnemosyne`), outside this project.
 
 ## 7. Telegram (M5 design)
-- **Separate binary `mnemosyne-telegram`**, a client of the REST gateway like `mnemosyne-web` and the CLI. It is an optional systemd unit; it never touches state files or space repositories, so untrusted Telegram input stays away from `master.key`, `policy.turso` and the repos.
+- **Separate binary `mnemosyne-telegram`**, a client of the REST gateway like `mnemosyne-web` and the CLI. It is an optional systemd unit; it never touches state files or the vault, so untrusted Telegram input stays away from `master.key` and the repository.
 - **Bot token** is held only by the bot process. It is not stored in the service configuration.
-- **Reminders (outbound):** a new `DeliveryChannel` kind (loopback push) POSTs the `ReminderEvent` to a local endpoint on the bot, authenticated with a shared bearer secret (sealed in configuration, as webhook tokens are). The bot formats the message, adds inline buttons (complete, open), and calls `sendMessage`. The scheduler's membership re-check, retry and abandon rules apply unchanged. The bot is down means the delivery fails and retries on later ticks.
-- **Linking:** a user creates a one-time, short-lived link code (web UI, CLI or REST; audited, user principals only) and sends `/link <code>` to the bot. The service redeems it and stores the verified `principal_id` <-> Telegram `chat_id` pair. Unlinked chats get no access; unlinking is available from both sides.
-- **Inbound (capture and review):** the bot acts as the linked user with a scoped per-user token minted at link time (revocable, never wider than the user's own). Free text and forwarded messages go to `ingest`; `/inbox` lists proposals with accept/reject buttons through the existing review calls. Every action is audited like any other token.
-- **Planned — conversational agent mode:** today the bot is a thin command/ingest surface over the REST API. Next, it should run an interactive tool-calling chat loop (like Claude Code, Codex, or Antigravity) so the user can talk to it naturally and the model decides when to search/read for recall, when to propose knowledge notes or commitments (`remember` / `ingest`), and when to just answer—still acting strictly through the user's scoped token.
+- **Reminders (outbound):** an ordinary `webhook` channel POSTs the `ReminderEvent` to a local endpoint on the bot, authenticated with a shared bearer secret (sealed in configuration, as webhook tokens are). The bot formats the message, adds inline buttons, and sends it to every linked chat. The scheduler's retry and abandon rules apply unchanged. The bot is down means the delivery fails and retries on later ticks.
+- **Linking:** the owner creates a one-time, short-lived link code (web UI, CLI, REST or MCP) and sends `/link <code>` to the bot. The bot redeems it (no token needed; rate-limited) and receives the owner token, which it keeps for that chat. Unlinked chats get no access; `/unlink` makes the bot forget the chat.
+- **Inbound (capture and review):** the bot acts with the owner token. Free text and forwarded messages go to `ingest`; `/inbox` lists proposals with accept/reject buttons through the existing review calls.
+- **Planned — conversational agent mode:** today the bot is a thin command/ingest surface over the REST API. Next, it should run an interactive tool-calling chat loop (like Claude Code, Codex, or Antigravity) so the owner can talk to it naturally and the model decides when to search/read for recall, when to propose knowledge notes or commitments (`remember` / `ingest`), and when to just answer.
 - **Polling:** only the bot calls `getUpdates` (or receives the webhook).

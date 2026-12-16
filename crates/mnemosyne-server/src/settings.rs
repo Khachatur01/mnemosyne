@@ -84,11 +84,6 @@ impl StatePaths {
         }
     }
 
-    /// Where an earlier build kept its access database; removed on upgrade.
-    pub fn retired_policy_db(&self) -> PathBuf {
-        self.root.join("policy.turso")
-    }
-
     /// Where an earlier build kept one repository per space.
     pub fn retired_spaces_dir(&self) -> PathBuf {
         self.root.join("spaces")

@@ -1,12 +1,12 @@
 # NixOS module: `mnemosyne-server` as a hardened system service, plus the
 # optional `mnemosyne-web` UI and `mnemosyne-telegram` bot in front of it.
 #
-# Nix only says where the service runs. Its configuration (spaces, people,
-# tokens, models, reminder channels) lives in /var/lib/mnemosyne and changes
-# through the admin API: the web UI, REST `/v1/admin`, MCP `administer` or
-# `mnemosyne-cli admin`. On first start the server creates an `admin` user and
-# writes its token to /var/lib/mnemosyne/admin.token, readable by the `mnemosyne`
-# group.
+# Nix only says where the service runs. Its configuration (models, reminder
+# channels, entry types) lives in /var/lib/mnemosyne and changes through the
+# admin API: the web UI, REST `/v1/admin`, MCP `administer` or
+# `mnemosyne-cli admin`. The service has one user, its owner: on first start the
+# server writes the owner token to /var/lib/mnemosyne/admin.token, readable by
+# the `mnemosyne` group, and keeps the vault in /var/lib/mnemosyne/vault.
 {
   config,
   lib,
@@ -67,8 +67,8 @@ in
       default = [ ];
       example = [ "/srv/notes" ];
       description = ''
-        Directories outside ${stateDirectory} where spaces may keep their
-        repositories. The service can write nowhere else.
+        Directories outside ${stateDirectory} the service may also write to.
+        It can write nowhere else.
       '';
     };
 
