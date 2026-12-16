@@ -2,6 +2,7 @@
 //! with a scripted chat model and the local hashing embedder.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use mnemosyne_core::{ClaimAttribution, SpaceId};
@@ -11,11 +12,13 @@ use mnemosyne_ingest::{
     IngestPipeline, IngestSettings, Proposal, SourceFormat, SourceInput, SpaceTarget,
 };
 use mnemosyne_llm::{
-    HashingEmbedder, LlmError, LlmTask, ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge,
+    ChatModel, ChatRequest, ChatResponse, HashingEmbedder, LlmError, LlmFuture, LlmTask,
+    ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge,
 };
 use mnemosyne_okf::{Document, Frontmatter};
 use mnemosyne_store::{Committer, EntryPath, RawArchive, SpaceRepository};
 use serde_json::json;
+use tokio::sync::Notify;
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -792,4 +795,117 @@ async fn a_later_conflict_check_marks_the_written_proposal() {
         None
     );
     assert_eq!(fixture.judge.requests().len(), 1);
+}
+
+/// A judge that says when it starts thinking and answers only when released.
+struct GatedJudge {
+    thinking: Arc<Notify>,
+    release: Arc<Notify>,
+    answers: Arc<ScriptedChatModel>,
+}
+
+impl ChatModel for GatedJudge {
+    fn describe(&self) -> String {
+        self.answers.describe()
+    }
+
+    fn complete<'a>(&'a self, request: &'a ChatRequest) -> LlmFuture<'a, ChatResponse> {
+        Box::pin(async move {
+            self.thinking.notify_one();
+            self.release.notified().await;
+            self.answers.complete(request).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_space_stays_writable_while_the_judge_thinks() {
+    let fixture = fixture(&[(
+        "decisions/standup-day.md",
+        active_entry(
+            "decision",
+            "Team standup day",
+            "The team standup happens every Monday at 10:00.\n",
+        ),
+    )])
+    .await;
+    let thinking = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let judge = GatedJudge {
+        thinking: thinking.clone(),
+        release: release.clone(),
+        answers: fixture.judge.clone(),
+    };
+    let router = ModelRouter::default()
+        .with_chat_model(
+            LlmTask::Chat,
+            Arc::new(ScriptedReaderAndJudge::new(
+                fixture.extractor.clone(),
+                Arc::new(judge),
+            )),
+        )
+        .with_embedder(Arc::new(HashingEmbedder::new(512)));
+    let pipeline = IngestPipeline::new(
+        Some(fixture.archive.clone()),
+        router,
+        fixture.index.clone(),
+        IngestSettings {
+            duplicate_similarity: mnemosyne_core::Fraction::new(0.97).unwrap(),
+            related_similarity: mnemosyne_core::Fraction::new(0.4).unwrap(),
+            ..IngestSettings::default()
+        },
+    );
+    let target = fixture.target();
+    let remember = |title: &str, body: &str| {
+        Proposal::new("decision", title, body, ClaimAttribution::StatedByOwner)
+    };
+    let report = pipeline
+        .propose_batch(
+            &target,
+            "alice",
+            vec![remember(
+                "Team standup day",
+                "The team standup happens every Tuesday at 10:00.",
+            )],
+            "Remember standup",
+            ConflictCheck::Later,
+        )
+        .await
+        .unwrap();
+    let path = EntryPath::new(&report.proposed[0].inbox_path).unwrap();
+    fixture
+        .judge
+        .push_answer(r#"{"relation": "contradicts", "entry_id": "E1", "reason": "different day"}"#);
+
+    let check = pipeline.check_conflicts(&target, &path);
+    let write_while_judging = async {
+        thinking.notified().await;
+        let written = tokio::time::timeout(
+            Duration::from_secs(10),
+            pipeline.propose_batch(
+                &target,
+                "alice",
+                vec![remember("Lunch place", "The team has lunch at Lavash.")],
+                "Remember lunch",
+                ConflictCheck::Later,
+            ),
+        )
+        .await
+        .expect("a write waited for the judge")
+        .unwrap();
+        release.notify_one();
+        written
+    };
+    let (relation, written) = tokio::join!(check, write_while_judging);
+
+    assert_eq!(written.proposed.len(), 1, "{written:#?}");
+    assert_eq!(
+        relation.unwrap(),
+        Some(CheckedRelation::Contradicts(
+            "decisions/standup-day.md".to_owned()
+        ))
+    );
+    let checked = fixture.repository.read(&path).unwrap();
+    assert!(!checked.frontmatter.extra.contains_key("conflict_check"));
+    assert!(checked.frontmatter.extra.contains_key("conflicts_with"));
 }

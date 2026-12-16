@@ -11,7 +11,7 @@ use mnemosyne_llm::prompts::{
 };
 use mnemosyne_llm::{ChatModel, LlmError, ModelRouter};
 use mnemosyne_okf::Document;
-use mnemosyne_store::{BatchOperation, EntryPath, RawArchive, SpaceRepository};
+use mnemosyne_store::{BatchOperation, EntryPath, RawArchive, SpaceRepository, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value as YamlValue;
 
@@ -702,24 +702,23 @@ impl IngestPipeline {
         target: &SpaceTarget<'_>,
         inbox_path: &EntryPath,
     ) -> Result<Option<CheckedRelation>, IngestError> {
+        // The judge can take minutes on slow hardware, so the space is not
+        // held while it thinks: read under the lock, judge without it, and
+        // write only if the proposal still waits for its check.
         let space_lock = self.space_lock(target.space_id);
-        let _guard = space_lock.lock().await;
-        let mut existing: BTreeMap<EntryPath, Document> =
-            target.repository.read_all_entries()?.into_iter().collect();
-        let Some(mut document) = existing.remove(inbox_path) else {
+        let mut existing: BTreeMap<EntryPath, Document> = {
+            let _guard = space_lock.lock().await;
+            target.repository.read_all_entries()?.into_iter().collect()
+        };
+        let Some(pending) = existing.remove(inbox_path) else {
             return Ok(None);
         };
-        if document
-            .frontmatter
-            .extra
-            .remove(keys::CONFLICT_CHECK)
-            .is_none()
-        {
+        if !pending.frontmatter.extra.contains_key(keys::CONFLICT_CHECK) {
             return Ok(None);
         }
-        let title = document.frontmatter.title.clone().unwrap_or_default();
+        let title = pending.frontmatter.title.clone().unwrap_or_default();
         let embedding = self
-            .embed(target.private, &format!("{title}\n\n{}", document.body))
+            .embed(target.private, &format!("{title}\n\n{}", pending.body))
             .await
             .ok()
             .flatten();
@@ -740,9 +739,9 @@ impl IngestPipeline {
         let relation = match (self.router().chat_model(target.private), offered.is_empty()) {
             (Ok(judge), false) => {
                 let proposal = OfferedEntry {
-                    entry_type: &document.frontmatter.entry_type,
+                    entry_type: &pending.frontmatter.entry_type,
                     title: &title,
-                    body: &document.body,
+                    body: &pending.body,
                 };
                 match judge_proposal(judge.as_ref(), &proposal, &offered).await? {
                     (ProposalRelation::Contradicts, Some(path)) => {
@@ -757,6 +756,22 @@ impl IngestPipeline {
             // No model any more, or nothing close: nothing to record.
             _ => CheckedRelation::Unrelated,
         };
+
+        let _guard = space_lock.lock().await;
+        // Reviewed, moved or checked while the judge was thinking.
+        let mut document = match target.repository.read(inbox_path) {
+            Ok(document) => document,
+            Err(StoreError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if document
+            .frontmatter
+            .extra
+            .remove(keys::CONFLICT_CHECK)
+            .is_none()
+        {
+            return Ok(None);
+        }
         let extra = &mut document.frontmatter.extra;
         let summary = match &relation {
             CheckedRelation::Unrelated => "nothing related".to_owned(),
