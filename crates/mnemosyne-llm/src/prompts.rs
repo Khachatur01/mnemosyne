@@ -211,6 +211,11 @@ struct ConflictAnswer {
     reason: String,
 }
 
+/// Whether `request` asks the conflict judge (and not for extraction).
+pub fn is_conflict_request(request: &ChatRequest) -> bool {
+    request.system == CONFLICT_SYSTEM_PROMPT
+}
+
 pub fn conflict_request(proposal: &OfferedEntry<'_>, offered: &[OfferedEntry<'_>]) -> ChatRequest {
     let nonce = fresh_nonce();
     let mut user = format!(

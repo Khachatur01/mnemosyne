@@ -133,13 +133,13 @@ async fn start() -> TestServer {
             SpaceConfig {
                 id: private.clone(),
                 path: private_path,
-                sensitive: false,
+                private: false,
                 owner_names: Vec::new(),
             },
             SpaceConfig {
                 id: team.clone(),
                 path: team_path,
-                sensitive: false,
+                private: false,
                 owner_names: Vec::new(),
             },
         ],

@@ -1,5 +1,5 @@
-//! Model router: maps each task (extract, embed, summarize, sensitive,
-//! conflict check) to a configured provider and model, plus the prompts and
+//! Model router: maps each route (chat and embeddings, each with a private
+//! variant) to configured providers and models, plus the prompts and
 //! answer contracts the ingestion pipeline uses.
 //!
 //! Providers sit behind adapters (see [`Adapter`]); the rest of the service
@@ -27,7 +27,8 @@ pub use anthropic::{AnthropicChatModel, DEFAULT_ANTHROPIC_BASE_URL};
 pub use config::{AdapterId, LlmConfig, ProviderConfig, ReasoningEffort, TaskRoute, TaskRoutes};
 pub use error::LlmError;
 pub use hashing::{DEFAULT_HASHING_DIMENSIONS, HashingEmbedder};
+pub use http::CONNECT_TIMEOUT_SECONDS;
 pub use model::{ChatModel, ChatRequest, ChatResponse, EmbeddingModel, LlmFuture, LlmTask};
 pub use openai_compatible::{OpenAiCompatibleChatModel, OpenAiCompatibleEmbedder};
 pub use router::ModelRouter;
-pub use scripted::ScriptedChatModel;
+pub use scripted::{ScriptedChatModel, ScriptedReaderAndJudge};

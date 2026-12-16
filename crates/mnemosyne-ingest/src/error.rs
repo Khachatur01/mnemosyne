@@ -20,10 +20,6 @@ pub enum IngestError {
     #[error("ingest queue: {0}")]
     Queue(String),
 
-    /// Someone cancelled the job.
-    #[error("cancelled")]
-    Cancelled,
-
     #[error("{0}")]
     Llm(#[from] LlmError),
 

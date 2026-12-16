@@ -98,7 +98,7 @@ The server prints where it wrote the admin token.
 Open the web UI, paste the admin token, and go to **Admin**:
 
 1. **Spaces → Add a space.** Give it an id such as `private`. Its repository is created under the state directory, and you become its owner. If repositories already existed in `/var/lib/mnemosyne/spaces/` when the server first started, they were adopted as spaces automatically.
-2. **Models → Add a provider.** For search that understands meaning, add an `openai-compatible` provider (a local Ollama at `http://127.0.0.1:11434/v1`, or a hosted API) and route the **embed** task to one of its embedding models, such as `nomic-embed-text`. To extract entries from pasted text you also need a chat model for **extract** (see [Models](#models)). Without any model, search still matches words and exact duplicates are still caught.
+2. **Models → Add a provider.** For search that understands meaning, add an `openai-compatible` provider (a local Ollama at `http://127.0.0.1:11434/v1`, or a hosted API) and route **embed** to one of its embedding models, such as `nomic-embed-text`. To extract entries from pasted text you also need a chat model for **chat** (see [Models](#models)). Without any model, search still matches words and exact duplicates are still caught.
 3. **Reminders → Add a channel.** Add `journal` of kind `log` to see reminders in the server log, or a webhook (see [Reminders](#reminders-1)).
 4. **People → Add a person or agent** for everyone else who will use the service, then give them a role in a space (**Spaces → Add member**) and a token (**Tokens → Issue a token**).
 5. Optionally make your own user an admin and stop using the bootstrap `admin` user: add yourself in **People** with **Admin** ticked, issue yourself a token with **Everything**, sign in with it, then revoke the `admin` token.
@@ -161,7 +161,7 @@ The full list is in [CLI commands](#cli-commands).
 
 ## 5. Writing knowledge
 
-Write an entry from **Remember** in the web UI, with `mnemosyne-cli remember`, through REST `POST /v1/spaces/{space}/inbox`, or from an AI agent with the MCP `remember` tool. Every new entry goes to the space's inbox first.
+Write an entry from **Remember** in the web UI, with `mnemosyne-cli remember`, through REST `POST /v1/spaces/{space}/inbox`, or from an AI agent with the MCP `remember` tool. Every new entry goes to the space's inbox first. Exact repeats and near-identical entries are refused at once as duplicates. The entry is saved without waiting for the chat model; the model then compares it with related entries in the background, and the inbox shows if it contradicts or adds to one (until then it says it is still being compared). A check cut short by a restart runs when the server starts again.
 
 | Field | Meaning |
 |---|---|
@@ -188,7 +188,8 @@ An entry of a type with due dates can also get an **assignee** (web UI field, `-
 The inbox needs the `review_inbox` operation and a role that grants it (by default `owner` and `editor`). In the web UI, open **Inbox**. Each proposal shows its type, attribution, the model's confidence, who said it (for extracted items), the verbatim source quotes, where it will go when accepted, and warnings:
 
 - **Contradicts …**: it conflicts with existing entries. If you accept it, both it and those entries become `contested` and link to each other through `contested_by`, so neither is silently overwritten.
-- **Adds to …**: it refines an existing entry. Merging is usually better than accepting a second entry.
+- **Adds to …**: it refines or repeats an existing entry. Merging is usually better than accepting a second entry.
+- **Still being compared**: the chat model has yet to compare an entry you or an agent wrote with related ones; refresh in a moment.
 
 The decisions:
 
@@ -213,9 +214,9 @@ mnemosyne-cli inbox reject private inbox/noise.md
 
 ## 7. Ingesting sources
 
-Ingesting turns raw material (notes, an email, a document, a chat export) into proposed entries. It needs `write_inbox` and a model routed to the **extract** task (see [Models](#models)); without one the server answers "not configured".
+Ingesting turns raw material (notes, an email, a document, a chat export) into proposed entries. It needs `write_inbox` and a model routed to **chat** (**private_chat** for a private space; see [Models](#models)); without one the server answers "not configured".
 
-Ingest runs in the background. Submitting checks the source at once (size, format, secrets, number of parts, a model routed) and queues it; a worker reads queued sources one at a time, oldest first, and the request returns straight away with a **job**. A job is `queued`, `running` (with progress in parts), then `done` (with its report), `failed` (with the reason) or `cancelled`. A queued job can be cancelled; a running one stops after the part it is on. Jobs survive a restart: one that was running starts again. Finished jobs are kept for 90 days, and each person sees only their own.
+Ingest runs in the background. Submitting checks the source at once (size, format, secrets, number of parts, a model routed) and queues it; a worker reads queued sources one at a time, oldest first, and the request returns straight away with a **job**. A job is `queued`, `running` (with progress in parts), then `done` (with its report), `failed` (with the reason) or `cancelled`. A queued job can be cancelled; a running one stops after the part it is on and keeps what the parts read so far proposed (to read the rest, ingest the source again with **Extract again**; what was found already is recognised as a duplicate). Jobs survive a restart: one that was running starts again. Finished jobs are kept for 90 days, and each person sees only their own.
 
 In the web UI, open **Ingest**, choose one or more files (each becomes its own job, with its format guessed from the name and changeable) or paste text, and press **Extract**. **Your ingest jobs** below follows them while the page is open; you can leave and come back. From the CLI:
 
@@ -238,14 +239,14 @@ mnemosyne-cli cancel-ingest 3f988cc7a87a601e
 
 1. The text is scanned for secrets (refused if found) and normalized.
 2. The original is stored once in the raw archive (`raw/`), addressed by its content. Sending the same material again extracts nothing new unless you tick **Extract again** (`--force`).
-3. The text is split into parts and each part is sent to the extract model. Each proposed item must quote the source word for word; items whose quote is not found in the text are dropped, so a model cannot invent facts with a fake citation.
+3. The text is split into parts and each part is sent to the chat model. Each proposed item must quote the source word for word; items whose quote is not found in the text are dropped, so a model cannot invent facts with a fake citation. The comparison ignores case, spacing, quote and dash styles and Markdown marks such as `**bold**` and headings, and the report shows the quote that was not found. When a model repeats an item within a part, it is kept once and the report says so.
 4. Attribution is corrected from the quoted speaker: if the speaker is one of the space's owner names (or the names you pass with `--owner`), it is `stated-by-owner`, otherwise `stated-by-other`.
-5. Duplicates of existing entries are dropped. With a **conflict_check** model routed, related entries are offered to a judge, which marks each proposal as a duplicate, a refinement or a contradiction.
-6. All new proposals land in the inbox in one commit.
+5. Duplicates of existing entries are dropped. With a chat model routed, related entries are offered to a judge, which marks each proposal as a duplicate, a refinement or a contradiction.
+6. Each part's new proposals land in the inbox in one commit as soon as the part is read, so they appear while the job runs, and later parts are checked against them for duplicates. The Inbox page says when sources of yours are still being read for the space.
 
 The report lists the proposals added, the items already known, the items dropped and why, and any warnings.
 
-**Sensitive spaces.** If a space is marked sensitive, extraction and conflict checks use only the **sensitive** model route (typically a local model) and never fall back to another. The **embed** route still sees the text, so use a local embedder if any space is sensitive.
+**Private spaces.** The text of a space marked private reaches only the **private_chat** and **private_embed** routes (typically local models), never the ordinary ones. With no **private_embed** model, a private space gets no vectors and search there matches words only.
 
 ---
 
@@ -421,7 +422,7 @@ Other MCP clients take the same URL and header, often as JSON:
 | `search` | Search entries | `search` |
 | `read` | Read an entry and its links | `read` |
 | `remember` | Propose an entry (goes to the inbox, attributed `ai-inferred`) | `write_inbox` |
-| `ingest` | Queue a text or transcript for extraction; returns a job at once | `write_inbox`, an extract model |
+| `ingest` | Queue a text or transcript for extraction; returns a job at once | `write_inbox`, a chat model (`private_chat` for private spaces) |
 | `ingest_jobs`, `ingest_job`, `cancel_ingest_job` | Follow, read and cancel your ingest jobs | `write_inbox` |
 | `graph` | Entries and the wikilinks between them | `read` |
 | `list_commitments` | List commitments | `list_commitments` |
@@ -454,8 +455,8 @@ Access changes (people, memberships, tokens) take effect at once and are recorde
 
 ### Spaces
 
-- **Add a space:** id (lowercase letters, digits, dashes), optional repository path (absolute, or relative to the state directory; default `spaces/<id>`; an existing repository at the path is adopted), owner (default: you), owner names, sensitive.
-- **Settings:** sensitive flag and owner names. If you moved a repository, `put_space` with the new `path` points the space there and keeps its members; the path must hold a git repository. Paths inside the state directory are stored relative to it, so moving the whole state directory needs nothing; a space whose repository is gone but found at `spaces/<id>` is pointed there at startup.
+- **Add a space:** id (lowercase letters, digits, dashes), optional repository path (absolute, or relative to the state directory; default `spaces/<id>`; an existing repository at the path is adopted), owner (default: you), owner names, private.
+- **Settings:** private flag and owner names. If you moved a repository, `put_space` with the new `path` points the space there and keeps its members; the path must hold a git repository. Paths inside the state directory are stored relative to it, so moving the whole state directory needs nothing; a space whose repository is gone but found at `spaces/<id>` is pointed there at startup.
 - **Members:** add a person with a role, change a role, remove a member.
 - **Remove space:** ends all memberships. The repository stays on disk; adding a space with the same id and path later brings it back (with no members).
 
@@ -463,7 +464,7 @@ The service can write only under `/var/lib/mnemosyne`. To keep a repository else
 
 ```bash
 mnemosyne-cli admin apply '{"action": "put_space", "space_id": "family", "owner_names": ["Khachatur"]}'
-mnemosyne-cli admin apply '{"action": "put_space", "space_id": "family", "sensitive": true}'
+mnemosyne-cli admin apply '{"action": "put_space", "space_id": "vault", "private": true}'
 mnemosyne-cli admin apply '{"action": "set_membership", "space_id": "family", "principal_id": "anna", "role": "editor"}'
 mnemosyne-cli admin apply '{"action": "remove_membership", "space_id": "family", "principal_id": "anna"}'
 mnemosyne-cli admin apply '{"action": "remove_space", "space_id": "family"}'
@@ -471,10 +472,10 @@ mnemosyne-cli admin apply '{"action": "remove_space", "space_id": "family"}'
 
 ### Planning spaces
 
-A space is three things at once: an **access boundary** (memberships and tokens are per space), a **git repository** (its own history and backups), and a **privacy setting** (`sensitive` spaces use only the `sensitive` model route). Decide spaces by those three, never by topic.
+A space is three things at once: an **access boundary** (memberships and tokens are per space), a **git repository** (its own history and backups), and a **privacy setting** (the text of `private` spaces reaches only the `private_*` model routes). Decide spaces by those three, never by topic.
 
 - **Split by audience.** Make a space for each group of people who should see the same things: `private` for you alone, `family` for the household, one per team or client whose members differ. If the same people would read both, it is one space.
-- **Split by sensitivity.** Health, money, legal papers or anything you would not send to a hosted model go in a space marked sensitive (such as `vault`), routed to a local model.
+- **Split by sensitivity.** Health, money, legal papers or anything you would not send to a hosted model go in a space marked private (such as `vault`), with **private_chat** and **private_embed** routed to local models.
 - **Do not split by topic.** Topics belong to entry types, folders, titles and `[[wikilinks]]`. Search already spans all your spaces, and links can cross spaces (`[[family/people/sam]]`), but only readers of both sides see such a link, so a split by topic hides connections from people who read only one side.
 - **Start with few spaces.** `private` plus one per real sharing need is enough for most people. Splitting later is easier than merging, because a split can follow a folder or type boundary.
 - **Choose ids that last.** Ids appear in tokens, links in chats, reminders and backups. Prefer `family` over `smiths-2026`, and `acme` over `project-phoenix` if the project name may change.
@@ -567,15 +568,18 @@ mnemosyne-cli admin apply '{"action": "remove_entry_type", "name": "concept"}'
 
 ### Models
 
-The service uses models for five **tasks**. Each task is routed to the **provider** and **model** that serve it; a task with no route is unavailable. A chat task (everything but `embed`) takes an ordered list: the first model is tried, and when it fails (down, an error status, a refusal, an answer cut short or malformed) the next one answers, and so on; the server log says when it falls back, and extracted entries record the model that actually answered. `embed` takes exactly one model, because vectors from different models cannot be compared. `conflict_check` and `summarize` with no models of their own use the `extract` list; `sensitive` never borrows another task's models.
+The service uses models through four **routes**: two kinds of work (reading text with a chat model, turning text into vectors with an embedding model), each for ordinary spaces and for spaces marked private. Each route is set to the **provider** and **model** that serve it; a route with no model is unavailable, and routes never borrow each other's models.
 
-| Task | Used for | Without it |
+| Route | Used for | Without it |
 |---|---|---|
-| `extract` | Turning ingested text into proposals | Ingest is unavailable |
-| `embed` | Semantic search and near-duplicate detection | Search matches words only; only exact duplicates are caught |
-| `conflict_check` | Judging whether a new entry (written or ingested) duplicates, refines or contradicts existing ones | No contradiction or refinement detection; only duplicates are caught |
-| `sensitive` | Extraction and conflict checks for sensitive spaces | Ingest into sensitive spaces is unavailable |
-| `summarize` | Digests and index pages (reserved for later features) | — |
+| `chat` | Text from ordinary spaces: extracting entries from ingested sources, and judging whether a new entry (written or ingested) refines or contradicts existing ones | Ingest is unavailable; new entries are not checked for contradictions (exact duplicates are still caught) |
+| `private_chat` | The same work for private spaces | Ingest into private spaces is unavailable |
+| `embed` | Vectors for ordinary spaces: search by meaning, near-duplicate detection | Search there matches words only; only exact duplicates are caught |
+| `private_embed` | Vectors for private spaces | The same, for private spaces |
+
+A chat route takes an ordered list: the first model is tried, and when it fails (down, an error status, a refusal, an answer cut short or malformed) the next one answers, and so on; the server log says when it falls back, and extracted entries record the model that actually answered. An embedding route takes exactly one model, because vectors from different models cannot be compared.
+
+Extraction asks a lot of a model: strict JSON and exact quotes from the source. Small local models (around 1–3B parameters) mostly paraphrase their quotes, so their items are dropped; use a 7B model or larger, or a hosted one. Local servers often default to a short context (2,048–4,096 tokens) and silently cut longer input: a part is up to 12,000 characters, so give the model at least 8,192 tokens (`num_ctx` in Ollama, `-c` in llama.cpp).
 
 A provider is reached through an **adapter**. The service itself knows only generic ideas (chat, embeddings, answer length, reasoning effort, vector size); each adapter translates them for one kind of provider and describes what it takes, and the admin forms are built from that description. This build has two adapters:
 
@@ -584,7 +588,7 @@ A provider is reached through an **adapter**. The service itself knows only gene
 | `openai-compatible` | chat and embeddings | A base URL including the API prefix (required), an optional API key. Works with hosted APIs and local servers such as Ollama (`http://127.0.0.1:11434/v1`), vLLM and llama.cpp |
 | `anthropic` | chat | An API key (required), an optional base URL, and its own option `server_fallbacks` |
 
-Settings an adapter does not take are refused, whichever adapter it is. A networked adapter also takes `timeout_seconds` (default 120) and `max_retries` (default 2, at most 10; timeouts, 408, 429 and 5xx are retried).
+Settings an adapter does not take are refused, whichever adapter it is. A networked adapter also takes `timeout_seconds`, how long to wait for an answer (default 120), or `no_timeout: true` to wait as long as the model needs, for models on slow hardware (**Wait as long as the model needs** in the web UI); connecting gives up after 30 s either way, so a server that is down is still reported at once. It also takes `max_retries` (default 2, at most 10): connection errors, 408, 429 and 5xx are retried, but a timed-out request is not, since the server is still working on it and a retry would only add to its load.
 
 The model is picked from a list the server asks the provider for (its `/models` listing, with the stored key); for the `embed` task, names with "embed" come first. A provider that cannot be reached, or a model it does not list, can still be typed under **Other…**. From the CLI, `mnemosyne-cli admin models local` prints the same list.
 
@@ -595,25 +599,26 @@ API keys entered in the UI or API are stored encrypted (see [Secrets](#secrets))
 Examples:
 
 ```bash
-# A local server for everything, including sensitive spaces
+# A local server for everything, including private spaces
 mnemosyne-cli admin apply '{"action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": "http://127.0.0.1:11434/v1"}'
-mnemosyne-cli admin apply '{"action": "route_task", "task": "extract", "routes": [{"provider": "local", "model": "llama3.1"}]}'
-mnemosyne-cli admin apply '{"action": "route_task", "task": "sensitive", "routes": [{"provider": "local", "model": "llama3.1"}]}'
+mnemosyne-cli admin apply '{"action": "route_task", "task": "chat", "routes": [{"provider": "local", "model": "qwen2.5:14b"}]}'
+mnemosyne-cli admin apply '{"action": "route_task", "task": "private_chat", "routes": [{"provider": "local", "model": "qwen2.5:14b"}]}'
 mnemosyne-cli admin apply '{"action": "route_task", "task": "embed", "routes": [{"provider": "local", "model": "nomic-embed-text"}]}'
+mnemosyne-cli admin apply '{"action": "route_task", "task": "private_embed", "routes": [{"provider": "local", "model": "nomic-embed-text"}]}'
 
 # A hosted model first, the local one when it fails
-mnemosyne-cli admin apply '{"action": "route_task", "task": "extract", "routes": [{"provider": "cloud", "model": "claude-opus-5-5"}, {"provider": "local", "model": "llama3.1"}]}'
+mnemosyne-cli admin apply '{"action": "route_task", "task": "chat", "routes": [{"provider": "cloud", "model": "claude-opus-5-5"}, {"provider": "local", "model": "qwen2.5:14b"}]}'
 
 # A hosted chat model for extraction and conflict checks
 mnemosyne-cli admin apply '{"action": "put_model_provider", "name": "cloud", "adapter": "anthropic", "api_key": {"set": "..."}}'
-mnemosyne-cli admin apply '{"action": "route_task", "task": "extract", "routes": [{"provider": "cloud", "model": "claude-opus-5-5", "reasoning_effort": "medium"}]}'
+mnemosyne-cli admin apply '{"action": "route_task", "task": "chat", "routes": [{"provider": "cloud", "model": "claude-opus-5-5", "reasoning_effort": "medium"}]}'
 
-# Unroute a task, remove a provider
-mnemosyne-cli admin apply '{"action": "route_task", "task": "summarize", "routes": []}'
+# Unroute a route, remove a provider
+mnemosyne-cli admin apply '{"action": "route_task", "task": "private_embed", "routes": []}'
 mnemosyne-cli admin apply '{"action": "remove_model_provider", "name": "local"}'
 ```
 
-Changing the **embed** route re-indexes every space with the new model, since old and new vectors cannot be compared. Earlier versions had a built-in `hashing` embedder; a server updated from one drops that provider and its route on start, so search matches words until you route `embed` to a real model. A provider cannot be removed while a task is routed to it.
+Changing **embed** re-indexes the ordinary spaces with the new model, and changing **private_embed** the private ones, since old and new vectors cannot be compared; so does marking a space private or ordinary. Routes saved under the earlier task names are read as the new ones: `extract` as `chat` (or `conflict_check`, if only that was set), `sensitive` as `private_chat`; `summarize` was never used and is dropped. Earlier versions had a built-in `hashing` embedder; a server updated from one drops that provider and its route on start, so search matches words until you route `embed` to a real model. A provider cannot be removed while a route uses it.
 
 <a id="reminders-1"></a>
 ### Reminders
@@ -761,7 +766,7 @@ This issues a new `admin` token for an existing admin user, or recreates the `ad
 | "That token was not accepted" / HTTP 401 | Wrong, revoked or deleted token, or its owner was removed. Check with `mnemosyne-cli whoami`; issue a new token |
 | HTTP 403 / "Not allowed" | The token lacks the operation, does not cover the space, or the role does not allow it. The message names the reason (`operation_not_in_token_scope`, `space_not_in_token_scope`, `no_space_membership`, `insufficient_role`, `not_a_user`, `not_an_admin`). `mnemosyne-cli admin audit --denied` shows recent refusals |
 | A menu item is missing in the web UI | The token or role does not allow it. **Settings** shows your spaces and permitted operations |
-| "Not available on this server: no model is routed for task `extract`" | Route the task in **Admin → Models** |
+| "Not available on this server: no model is routed for task `chat`" | Route it in **Admin → Models** |
 | An admin change is refused with "bad request" | It could not be put to use; the message says why (a provider without its key, a task routed to a provider that cannot serve it, a webhook without a URL, a path inside the service's state) |
 | HTTP 409 on an admin change | Someone else changed the configuration meanwhile; reload and retry. Or a guard rail: last admin, removing yourself, revoking your own token, reusing an active token id |
 | A red banner in **Admin**: "could not use part of its configuration at startup" | Something stored no longer works (a repository path gone, a provider key environment variable missing). The server started without it; fix it from **Admin** |
@@ -819,7 +824,7 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 
 | Action | Fields |
 |---|---|
-| `put_space` | `space_id`, `path?` (only when adding), `sensitive?`, `owner_names?`, `owner?` (only when adding; default: you) |
+| `put_space` | `space_id`, `path?` (only when adding), `private?`, `owner_names?`, `owner?` (only when adding; default: you) |
 | `remove_space` | `space_id` |
 | `put_principal` | `principal_id`, `display_name`, `kind` (`user`, `agent`), `admin?` (users only), `acts_for?` (agents only: the user it works for) |
 | `remove_principal` | `principal_id` |
@@ -827,9 +832,9 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 | `remove_membership` | `space_id`, `principal_id` |
 | `issue_token` | `principal_id`, `operations` (at least one), `spaces` or `all_spaces: true` (one of them), `token_id?`, `description?` |
 | `revoke_token` | `token_id` |
-| `put_model_provider` | `name`, `adapter`, and what that adapter takes: `base_url?`, `api_key?`, `timeout_seconds?`, `max_retries?`, `options?` (`{key: true/false}`) |
+| `put_model_provider` | `name`, `adapter`, and what that adapter takes: `base_url?`, `api_key?`, `timeout_seconds?` or `no_timeout?: true`, `max_retries?`, `options?` (`{key: true/false}`) |
 | `remove_model_provider` | `name` |
-| `route_task` | `task` (`extract`, `embed`, `summarize`, `sensitive`, `conflict_check`), `routes`: a list of `{provider, model, max_output_tokens?, reasoning_effort?, dimensions?}` in the order to try them (at most one for `embed`; none to unroute) |
+| `route_task` | `task` (`chat`, `private_chat`, `embed`, `private_embed`), `routes`: a list of `{provider, model, max_output_tokens?, reasoning_effort?, dimensions?}` in the order to try them (at most one for `embed`; none to unroute) |
 | `put_channel` | `name`, `kind`: `log` (nothing else) or `webhook` with `url`, `timeout_seconds?`, `bearer_token?` |
 | `remove_channel` | `name` |
 | `set_reminder_schedule` | at least one of `tick_seconds`, `max_attempts`, `max_delivery_age_hours` (each 1 or more) |

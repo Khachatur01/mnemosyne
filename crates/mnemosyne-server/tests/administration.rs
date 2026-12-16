@@ -344,7 +344,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         .await;
     let revision_before = server.get(&admin, "/v1/admin").await.1["revision"]["revision"].clone();
     let (status, refused) = server
-        .act(&admin, json!({ "action": "route_task", "task": "extract", "routes": [{ "provider": "anthropic", "model": "claude-opus-5-5" }] }))
+        .act(&admin, json!({ "action": "route_task", "task": "chat", "routes": [{ "provider": "anthropic", "model": "claude-opus-5-5" }] }))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert_eq!(
@@ -356,7 +356,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         .act_ok(&admin, json!({ "action": "put_model_provider", "name": "anthropic", "adapter": "anthropic", "api_key": { "set": "sk-ant-test-secret" } }))
         .await;
     server
-        .act_ok(&admin, json!({ "action": "route_task", "task": "extract", "routes": [{ "provider": "anthropic", "model": "claude-opus-5-5" }] }))
+        .act_ok(&admin, json!({ "action": "route_task", "task": "chat", "routes": [{ "provider": "anthropic", "model": "claude-opus-5-5" }] }))
         .await;
     let (status, _) = server
         .act(
@@ -373,7 +373,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     );
     assert!(!overview.to_string().contains("sk-ant-test-secret"));
     assert_eq!(
-        overview["settings"]["llm"]["tasks"]["extract"][0]["provider"],
+        overview["settings"]["llm"]["tasks"]["chat"][0]["provider"],
         "anthropic"
     );
 
@@ -1033,10 +1033,26 @@ async fn a_task_falls_back_to_the_next_model_in_its_list() {
             json!({ "action": "put_model_provider", "name": "backup", "adapter": "openai-compatible", "base_url": backup_url }),
         )
         .await;
+    // A provider on slow hardware may wait as long as the model needs.
+    let (status, refused) = server
+        .act(
+            &admin,
+            json!({ "action": "put_model_provider", "name": "backup", "adapter": "openai-compatible", "base_url": backup_url, "no_timeout": true, "timeout_seconds": 5 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    server
+        .act_ok(
+            &admin,
+            json!({ "action": "put_model_provider", "name": "backup", "adapter": "openai-compatible", "base_url": backup_url, "no_timeout": true }),
+        )
+        .await;
+    let (_, overview) = server.get(&admin, "/v1/admin").await;
+    assert!(overview["settings"]["llm"]["providers"]["backup"]["timeout_seconds"].is_null());
     let outcome = server
         .act_ok(
             &admin,
-            json!({ "action": "route_task", "task": "extract", "routes": [
+            json!({ "action": "route_task", "task": "chat", "routes": [
                 { "provider": "down", "model": "big" },
                 { "provider": "backup", "model": "fake-chat" }
             ] }),
@@ -1051,7 +1067,7 @@ async fn a_task_falls_back_to_the_next_model_in_its_list() {
     );
     let (_, overview) = server.get(&admin, "/v1/admin").await;
     assert_eq!(
-        overview["settings"]["llm"]["tasks"]["extract"]
+        overview["settings"]["llm"]["tasks"]["chat"]
             .as_array()
             .unwrap()
             .len(),
@@ -1680,7 +1696,7 @@ async fn ingest_runs_in_the_background_and_can_be_cancelled() {
         .act_ok(&admin, json!({ "action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": model_url }))
         .await;
     server
-        .act_ok(&admin, json!({ "action": "route_task", "task": "extract", "routes": [{ "provider": "local", "model": "fake-chat" }] }))
+        .act_ok(&admin, json!({ "action": "route_task", "task": "chat", "routes": [{ "provider": "local", "model": "fake-chat" }] }))
         .await;
     let submit = |reference: &'static str| {
         let server = &server;

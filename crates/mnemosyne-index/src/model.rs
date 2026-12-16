@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -34,6 +35,10 @@ pub struct SearchQuery {
     pub text: String,
     /// Optional dense vector for semantic/hybrid matching.
     pub query_embedding: Option<Vec<f32>>,
+    /// Spaces whose vectors come from the private embedding model; they are
+    /// compared with `private_query_embedding` instead.
+    pub private_spaces: BTreeSet<SpaceId>,
+    pub private_query_embedding: Option<Vec<f32>>,
     /// Restrict to specific OKF `type` values when non-empty.
     pub entry_types: Vec<String>,
     /// Whether `inbox` items should be returned (default: `false`).
@@ -56,6 +61,8 @@ impl SearchQuery {
             allowed_spaces,
             text: text.into(),
             query_embedding: None,
+            private_spaces: BTreeSet::new(),
+            private_query_embedding: None,
             entry_types: Vec::new(),
             include_inbox: false,
             include_archived: false,

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 use mnemosyne_core::{ClaimAttribution, LifecycleStatus};
-use mnemosyne_llm::prompts::ExtractedItem;
+use mnemosyne_llm::prompts::{ExtractedItem, OfferedEntry};
 use mnemosyne_okf::{Document, Frontmatter};
 use serde_yaml_ng::Value as YamlValue;
 use sha2::{Digest, Sha256};
@@ -111,6 +111,15 @@ impl Proposal {
     /// The text embedded for semantic search; matches what the index embeds.
     pub fn embedding_input(&self) -> String {
         format!("{}\n\n{}", self.title, self.body)
+    }
+
+    /// The proposal as the conflict judge sees it.
+    pub fn offered(&self) -> OfferedEntry<'_> {
+        OfferedEntry {
+            entry_type: &self.entry_type,
+            title: &self.title,
+            body: &self.body,
+        }
     }
 
     /// Renders the proposal as an `inbox` OKF document.
@@ -235,7 +244,21 @@ pub fn proposal_from_extracted(
         .map(ToOwned::to_owned)
         .collect();
     if verified_quotes.is_empty() {
-        return Err("no quote appears verbatim in the source".to_owned());
+        let Some(first_quote) = item
+            .quotes
+            .iter()
+            .map(|quote| quote.trim())
+            .find(|quote| !quote.is_empty())
+        else {
+            return Err("the model gave no quote from the source".to_owned());
+        };
+        let mut shown: String = first_quote.chars().take(160).collect();
+        if shown.len() < first_quote.len() {
+            shown.push('…');
+        }
+        return Err(format!(
+            "no quote appears verbatim in the source; the model quoted “{shown}”"
+        ));
     }
 
     let parse_date = |field: &str, value: Option<&str>| -> Result<Option<NaiveDate>, String> {

@@ -225,6 +225,10 @@ pub struct WriteInboxResponse {
     pub conflicts_with: Vec<String>,
     /// Existing entry the proposal adds to; a candidate for `merge`.
     pub refines: Option<String>,
+    /// The conflict judge looks at the proposal shortly, in the background;
+    /// the inbox shows what it finds.
+    #[serde(default)]
+    pub conflict_check_pending: bool,
     pub warnings: Vec<String>,
 }
 
@@ -255,6 +259,9 @@ pub struct InboxItemView {
     pub extracted_by: Option<String>,
     pub conflicts_with: Vec<String>,
     pub refines: Option<String>,
+    /// The conflict judge has yet to look at it.
+    #[serde(default)]
+    pub conflict_check_pending: bool,
     pub body: String,
 }
 

@@ -61,10 +61,11 @@ pub struct ServerConfig {
 pub struct SpaceConfig {
     pub id: SpaceId,
     pub path: PathBuf,
-    /// Extraction and conflict checks for this space use only the `sensitive`
-    /// model route (typically a local model).
-    #[serde(default)]
-    pub sensitive: bool,
+    /// The space's text reaches only the `private_chat` and `private_embed`
+    /// model routes (typically local models). Read from `sensitive` too, its
+    /// earlier name.
+    #[serde(default, alias = "sensitive")]
+    pub private: bool,
     /// Names the owner goes by in sources, used to attribute statements.
     #[serde(default)]
     pub owner_names: Vec<String>,
@@ -344,12 +345,14 @@ duplicate_similarity = 0.93
     #[test]
     fn parses_ingestion_settings_and_keeps_raw_archive_out_of_spaces() {
         let parsed = ServerConfig::parse_toml(INGESTION_TOML).unwrap();
-        assert!(parsed.spaces[0].sensitive);
+        assert!(parsed.spaces[0].private);
         assert_eq!(parsed.spaces[0].owner_names, ["Khachatur", "Khach"]);
-        let extract = &parsed.llm.tasks.extract[0];
-        assert_eq!(extract.model, "claude-opus-5-5");
+        // Saved under the old names: `extract` is `chat`, `sensitive` is `private_chat`.
+        let chat = &parsed.llm.tasks.chat[0];
+        assert_eq!(chat.model, "claude-opus-5-5");
+        assert_eq!(parsed.llm.tasks.private_chat[0].model, "qwen3");
         assert_eq!(
-            extract.reasoning_effort,
+            chat.reasoning_effort,
             Some(mnemosyne_llm::ReasoningEffort::Medium)
         );
         assert_eq!(parsed.llm.providers.len(), 2);

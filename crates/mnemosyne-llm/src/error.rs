@@ -11,6 +11,14 @@ pub enum LlmError {
     #[error("request to `{provider}` failed: {message}")]
     Transport { provider: String, message: String },
 
+    /// No answer within the provider's `timeout_seconds`. Not retried: a
+    /// slow server keeps working on the abandoned request, so a retry only
+    /// adds to its load.
+    #[error(
+        "`{provider}` gave no answer within {seconds} s; raise the provider's `timeout_seconds`, let it wait as long as needed (`no_timeout`), or use a faster model"
+    )]
+    TimedOut { provider: String, seconds: u64 },
+
     #[error("`{provider}` returned HTTP {status}: {body}")]
     Status {
         provider: String,

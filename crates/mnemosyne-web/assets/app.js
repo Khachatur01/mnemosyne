@@ -1327,6 +1327,7 @@ function inboxCard(spaceId, item, reload) {
     item.refines
       ? notice("warning", "Adds to ", entryLink(spaceId, item.refines), ". Consider merging instead of accepting.")
       : null,
+    item.conflict_check_pending ? notice("info", "Still being compared with related entries; refresh to see whether it contradicts or adds to one.") : null,
     item.quotes.length
       ? element(
           "div",
@@ -1359,13 +1360,29 @@ async function inboxView(route) {
     onchange: (event) => navigate(`#/inbox/${encodeURIComponent(event.target.value)}`),
   });
   const list = element("div", null, spinnerNotice("Loading the inbox…"));
+  const reading = element("div");
   const view = element(
     "div",
     null,
     viewHeader("Inbox", "Proposals wait here until you accept, edit, merge or reject them.", spaces.length > 1 ? spaceSelect : null),
+    reading,
     list,
   );
-  const response = await api("GET", `${spacePath(spaceId)}/inbox?limit=${PAGE_SIZE}&offset=${offsetFrom(route)}`);
+  const [response, unfinished] = await Promise.all([
+    api("GET", `${spacePath(spaceId)}/inbox?limit=${PAGE_SIZE}&offset=${offsetFrom(route)}`),
+    unfinishedIngestJobs(spaceId),
+  ]);
+  if (unfinished.length) {
+    reading.append(
+      notice(
+        "info",
+        `${unfinished.length === 1 ? "One of your sources is" : `${unfinished.length} of your sources are`} being read for this space; proposals appear here as each part is read. `,
+        element("button", { type: "button", class: "small", onclick: () => render() }, "Refresh"),
+        " ",
+        element("a", { href: "#/ingest" }, "See progress"),
+      ),
+    );
+  }
   list.replaceChildren();
   if (!response.items.length && !response.page.offset) {
     list.append(emptyState(`The ${spaceId} inbox is empty.`));
@@ -1376,6 +1393,19 @@ async function inboxView(route) {
   }
   list.append(...[pager(response.page, response.items.length)].filter(Boolean));
   return view;
+}
+
+/** Your queued and running ingest jobs for a space; none when they cannot be listed. */
+async function unfinishedIngestJobs(spaceId) {
+  if (!mayInSpace(spaceId, "write_inbox")) {
+    return [];
+  }
+  try {
+    const listing = await api("GET", `/v1/ingest/jobs?space=${encodeURIComponent(spaceId)}&limit=100`);
+    return listing.jobs.filter((job) => job.state === "queued" || job.state === "running");
+  } catch {
+    return [];
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1492,6 +1522,7 @@ function proposalResult(spaceId, response) {
       ? notice("error", "It contradicts ", response.conflicts_with.map((path, index) => [index ? ", " : "", entryLink(spaceId, path)]), ".")
       : null,
     response.refines ? notice("warning", "It adds to ", entryLink(spaceId, response.refines), "; you may want to merge it.") : null,
+    response.conflict_check_pending ? notice("info", "It is being compared with related entries in the background; the inbox will show if it contradicts or adds to one.") : null,
     response.warnings.map((warning) => notice("warning", warning)),
   );
 }
@@ -1631,6 +1662,14 @@ function ingestReport(spaceId, report) {
   const parts = [];
   if (report.already_ingested) {
     parts.push(notice("info", "This exact source was ingested before; nothing new was extracted. Tick “Extract again” to force it."));
+  }
+  if (report.stopped_after !== null && report.stopped_after !== undefined) {
+    parts.push(
+      notice(
+        "warning",
+        `Stopped after ${report.stopped_after} of ${report.parts} part${report.parts === 1 ? "" : "s"}; what they proposed stays in the inbox. To read the rest, ingest the source again with “Extract again”: what was found already is recognised as a duplicate.`,
+      ),
+    );
   }
   if (report.proposed.length) {
     parts.push(
@@ -1922,7 +1961,7 @@ function ingestJobsCard() {
         badge(job.state, JOB_STATE_TONE[job.state]),
         badge(job.space_id),
         element("span", null, `queued ${formatTimestamp(job.created_at)}`),
-        job.state === "done" ? element("span", null, `${proposed} proposed`) : null,
+        job.report && !job.report.already_ingested ? element("span", null, `${proposed} proposed`) : null,
         job.cancel_requested && job.state === "running" ? element("span", null, "stopping after this part") : null,
       ),
       progress,

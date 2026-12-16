@@ -28,7 +28,9 @@ pub use config::{MembershipConfig, PrincipalConfig, ServerConfig, SpaceConfig, T
 pub use error::ServerError;
 pub use paging::{PageInfo, PageOffset, PageSize};
 pub use scheduler::run_reminder_scheduler;
-pub use service::{MnemosyneService, ReminderTickReport, ServiceOptions, run_ingest_worker};
+pub use service::{
+    MnemosyneService, ReminderTickReport, ServiceOptions, run_conflict_checker, run_ingest_worker,
+};
 pub use settings::{ReminderSettings, ServiceSettings, StatePaths};
 
 pub fn build_router(service: Arc<MnemosyneService>) -> Router {

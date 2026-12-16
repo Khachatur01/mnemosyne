@@ -53,7 +53,7 @@ flowchart LR
 | Ingestion pipeline | normalize → extract (LLM) → dedupe → conflict-check → inbox |
 | Index | Full-text, embeddings, backlink graph, rebuilt from the repos at any time |
 | Scheduler | Pollers, commitment reminders, `stale_after` sweeps, digests |
-| LLM router | Config maps each task (extract, embed, summarize, sensitive) to a local or cloud model |
+| LLM router | Config maps four routes (chat and embeddings, each for ordinary and private spaces) to local or cloud models; private text reaches only the private routes |
 
 ## 3. Storage & hybrid model
 - **Canonical storage:** OKF in git (one repo per space, outside this project), with a Turso (embedded, SQLite-compatible) index alongside.

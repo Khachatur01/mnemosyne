@@ -267,10 +267,19 @@ impl From<TokenSpec> for TokenFields {
 // ---------------------------------------------------------------------------
 // Model providers
 
-/// Timeouts and retries for a provider reached over the network.
+/// How long to wait for a provider's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerTimeout {
+    After(NonZeroU64),
+    /// As long as the model needs, for slow hardware.
+    None,
+}
+
+/// Timeouts and retries for a provider reached over the network; unset
+/// fields keep what is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Connection {
-    pub timeout_seconds: Option<NonZeroU64>,
+    pub timeout: Option<AnswerTimeout>,
     pub max_retries: Option<u32>,
 }
 
@@ -298,6 +307,9 @@ pub struct ProviderFields {
     pub base_url: Option<HttpUrl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<NonZeroU64>,
+    /// Wait for answers as long as the model needs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_timeout: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -317,8 +329,16 @@ impl TryFrom<ProviderFields> for ProviderSpec {
             matches!(fields.api_key, Some(SecretUpdate::Set(_))),
             &fields.options,
         )?;
+        let timeout = match (fields.timeout_seconds, fields.no_timeout) {
+            (Some(_), true) => {
+                return Err("give `timeout_seconds` or `no_timeout`, not both".to_owned());
+            }
+            (Some(seconds), false) => Some(AnswerTimeout::After(seconds)),
+            (None, true) => Some(AnswerTimeout::None),
+            (None, false) => None,
+        };
         let connection = Connection {
-            timeout_seconds: fields.timeout_seconds,
+            timeout,
             max_retries: fields.max_retries,
         };
         if !descriptor.networked && connection != Connection::default() {
@@ -350,7 +370,11 @@ impl From<ProviderSpec> for ProviderFields {
             name: spec.name,
             adapter: spec.adapter,
             base_url: spec.base_url,
-            timeout_seconds: spec.connection.timeout_seconds,
+            timeout_seconds: match spec.connection.timeout {
+                Some(AnswerTimeout::After(seconds)) => Some(seconds),
+                _ => None,
+            },
+            no_timeout: spec.connection.timeout == Some(AnswerTimeout::None),
             max_retries: spec.connection.max_retries,
             api_key: spec.api_key,
             options: spec.options,
@@ -449,11 +473,11 @@ impl TryFrom<TaskRoutingFields> for TaskRouting {
     type Error = String;
 
     fn try_from(fields: TaskRoutingFields) -> Result<Self, Self::Error> {
-        if fields.task == LlmTask::Embed && fields.routes.len() > 1 {
-            return Err(
-                "`embed` takes one model: vectors from different models cannot be compared"
-                    .to_owned(),
-            );
+        if fields.task.is_embed() && fields.routes.len() > 1 {
+            return Err(format!(
+                "`{}` takes one model: vectors from different models cannot be compared",
+                fields.task
+            ));
         }
         for (index, route) in fields.routes.iter().enumerate() {
             if fields.routes[..index]
@@ -680,8 +704,9 @@ pub enum AdminAction {
         /// space to another existing repository, keeping its members.
         #[serde(default)]
         path: Option<PathBuf>,
-        #[serde(default)]
-        sensitive: bool,
+        /// Its text reaches only the `private_*` model routes.
+        #[serde(default, alias = "sensitive")]
+        private: bool,
         #[serde(default)]
         owner_names: Vec<Line>,
         #[serde(default)]
@@ -982,7 +1007,7 @@ impl MnemosyneService {
             AdminAction::PutSpace {
                 space_id,
                 path,
-                sensitive,
+                private,
                 owner_names,
                 owner,
             } => {
@@ -1019,7 +1044,7 @@ impl MnemosyneService {
                                 .iter_mut()
                                 .find(|space| space.id == space_id)
                                 .expect("space present in the snapshot");
-                            space.sensitive = sensitive;
+                            space.private = private;
                             space.owner_names = owner_names;
                             if let Some(new_path) = moved_to {
                                 space.path = new_path;
@@ -1037,7 +1062,7 @@ impl MnemosyneService {
                 let new_space = SpaceConfig {
                     id: space_id.clone(),
                     path,
-                    sensitive,
+                    private,
                     owner_names,
                 };
                 let revision = self
@@ -1216,8 +1241,12 @@ impl MnemosyneService {
                     .filter(|provider| provider.adapter == spec.adapter)
                     .unwrap_or_else(|| ProviderConfig::new(spec.adapter.clone()));
                 provider.base_url = spec.base_url.map(String::from);
-                if let Some(timeout_seconds) = spec.connection.timeout_seconds {
-                    provider.timeout_seconds = timeout_seconds.get();
+                match spec.connection.timeout {
+                    Some(AnswerTimeout::After(seconds)) => {
+                        provider.timeout_seconds = Some(seconds.get());
+                    }
+                    Some(AnswerTimeout::None) => provider.timeout_seconds = None,
+                    None => {}
                 }
                 if let Some(max_retries) = spec.connection.max_retries {
                     provider.max_retries = max_retries;
@@ -1263,7 +1292,7 @@ impl MnemosyneService {
                             .collect();
                         if !routed.is_empty() {
                             return Err(invalid(format!(
-                                "provider `{name}` still serves {}; route those tasks elsewhere first",
+                                "provider `{name}` still serves {}; route those elsewhere first",
                                 routed.join(", ")
                             )));
                         }

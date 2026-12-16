@@ -9,39 +9,61 @@ use crate::error::LlmError;
 
 pub type LlmFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, LlmError>> + Send + 'a>>;
 
-/// A kind of work the service asks a model to do. Configuration maps each task
-/// to a provider and model, so private material can stay on a local model.
+/// A model route. Chat models read text (extraction, duplicate and conflict
+/// checks); embedding models turn text into vectors. Spaces marked private
+/// use only the `private_*` routes, so their text stays with the models
+/// chosen for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmTask {
-    /// Turn source text into proposed knowledge entries.
-    Extract,
-    /// Produce vectors for semantic search and deduplication.
+    /// Reads text from ordinary spaces. (Was `extract`.)
+    #[serde(alias = "extract")]
+    Chat,
+    /// Reads text from private spaces. (Was `sensitive`.)
+    #[serde(alias = "sensitive")]
+    PrivateChat,
+    /// Vectors for ordinary spaces: search by meaning, near duplicates.
     Embed,
-    /// Condense text (digests, index pages).
-    Summarize,
-    /// Extraction for spaces marked sensitive; never borrows another task's models.
-    Sensitive,
-    /// Judge whether a proposal duplicates, refines or contradicts existing entries.
-    ConflictCheck,
+    /// Vectors for private spaces.
+    PrivateEmbed,
 }
 
 impl LlmTask {
-    pub const ALL: [Self; 5] = [
-        Self::Extract,
+    pub const ALL: [Self; 4] = [
+        Self::Chat,
+        Self::PrivateChat,
         Self::Embed,
-        Self::Summarize,
-        Self::Sensitive,
-        Self::ConflictCheck,
+        Self::PrivateEmbed,
     ];
+
+    /// The chat route for text from a private or an ordinary space.
+    pub fn chat(private: bool) -> Self {
+        if private {
+            Self::PrivateChat
+        } else {
+            Self::Chat
+        }
+    }
+
+    /// The embedding route for a private or an ordinary space.
+    pub fn embed(private: bool) -> Self {
+        if private {
+            Self::PrivateEmbed
+        } else {
+            Self::Embed
+        }
+    }
+
+    pub fn is_embed(self) -> bool {
+        matches!(self, Self::Embed | Self::PrivateEmbed)
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Extract => "extract",
+            Self::Chat => "chat",
+            Self::PrivateChat => "private_chat",
             Self::Embed => "embed",
-            Self::Summarize => "summarize",
-            Self::Sensitive => "sensitive",
-            Self::ConflictCheck => "conflict_check",
+            Self::PrivateEmbed => "private_embed",
         }
     }
 }

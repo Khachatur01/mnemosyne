@@ -38,7 +38,7 @@ async fn start_server(root: &std::path::Path) -> String {
         spaces: vec![SpaceConfig {
             id: private.clone(),
             path: root.join("spaces/private"),
-            sensitive: false,
+            private: false,
             owner_names: Vec::new(),
         }],
         principals: vec![PrincipalConfig {

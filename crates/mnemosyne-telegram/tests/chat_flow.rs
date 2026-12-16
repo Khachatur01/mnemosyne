@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use chrono::{TimeZone, Utc};
 use mnemosyne_cli::{CliNotificationPreferenceUpdate, MnemosyneRestClient};
 use mnemosyne_core::SpaceId;
-use mnemosyne_llm::{HashingEmbedder, LlmTask, ModelRouter, ScriptedChatModel};
+use mnemosyne_llm::{
+    HashingEmbedder, LlmTask, ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge,
+};
 use mnemosyne_notify::{ChannelConfig, ChannelKind, DeliveryChannel, NotifyConfig, WebhookChannel};
 use mnemosyne_okf::{Document, Frontmatter};
 use mnemosyne_policy::{Operation, PrincipalKind, SpaceRole};
@@ -198,7 +200,7 @@ impl Harness {
             spaces: vec![SpaceConfig {
                 id: private.clone(),
                 path: space_path,
-                sensitive: false,
+                private: false,
                 owner_names: Vec::new(),
             }],
             principals: vec![PrincipalConfig {
@@ -239,10 +241,12 @@ impl Harness {
         };
         let extractor = Arc::new(ScriptedChatModel::new("scripted", []));
         let router = ModelRouter::default()
-            .with_chat_model(LlmTask::Extract, extractor.clone())
             .with_chat_model(
-                LlmTask::ConflictCheck,
-                Arc::new(ScriptedChatModel::new("judge", [])),
+                LlmTask::Chat,
+                Arc::new(ScriptedReaderAndJudge::new(
+                    extractor.clone(),
+                    Arc::new(ScriptedChatModel::new("judge", [])),
+                )),
             )
             .with_embedder(Arc::new(HashingEmbedder::new(512)));
         // Secrets reach a real server through the admin API (sealed); the test

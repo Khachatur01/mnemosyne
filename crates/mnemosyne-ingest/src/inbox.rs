@@ -38,6 +38,8 @@ pub mod keys {
     /// On a commitment: principal id or display name it is assigned to;
     /// only they get reminders. Without it, every subscribed reader does.
     pub const ASSIGNEE: &str = "assignee";
+    /// `pending` while the conflict judge has yet to look at a proposal.
+    pub const CONFLICT_CHECK: &str = "conflict_check";
 }
 
 /// Typed fields that callers may not set through free-form `extra`.

@@ -9,7 +9,7 @@ use mnemosyne_llm::prompts::{
     ExtractableType, ExtractionContext, OfferedEntry, ProposalRelation, conflict_request,
     extraction_request, parse_conflict_verdict, parse_extraction,
 };
-use mnemosyne_llm::{ChatModel, LlmError, LlmTask, ModelRouter};
+use mnemosyne_llm::{ChatModel, LlmError, ModelRouter};
 use mnemosyne_okf::Document;
 use mnemosyne_store::{BatchOperation, EntryPath, RawArchive, SpaceRepository};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use serde_yaml_ng::Value as YamlValue;
 
 use crate::error::IngestError;
 use crate::inbox::{allocate_inbox_path, keys, resolve_target_path};
-use crate::normalize::{normalize_payload, split_into_parts};
+use crate::normalize::{normalize_for_matching, normalize_payload, split_into_parts};
 use crate::proposal::{
     ExtractionProvenance, Proposal, document_content_hash, proposal_from_extracted,
 };
@@ -93,9 +93,8 @@ impl Default for IngestSettings {
 pub struct SpaceTarget<'a> {
     pub space_id: &'a SpaceId,
     pub repository: &'a SpaceRepository,
-    /// Sensitive spaces use only the `sensitive` model route, for extraction
-    /// and for conflict checks alike.
-    pub sensitive: bool,
+    /// Private spaces use only the `private_chat` and `private_embed` routes.
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -105,7 +104,7 @@ pub struct IngestOptions {
     /// Extract again even if entries already cite this raw payload.
     pub force: bool,
     /// Told before each part how many are done; answering `false` stops the
-    /// ingest there (`IngestError::Cancelled`).
+    /// ingest there, keeping what earlier parts proposed (`stopped_after`).
     pub progress: Option<Progress>,
 }
 
@@ -131,6 +130,27 @@ pub struct ProposedEntry {
     pub attribution: ClaimAttribution,
     pub conflicts_with: Vec<String>,
     pub refines: Option<String>,
+    /// The conflict judge will look at it after it was written.
+    #[serde(default)]
+    pub conflict_check_pending: bool,
+}
+
+/// When the conflict judge looks at new proposals: before they are written
+/// (ingest, already in the background), or after, so a person writing an
+/// entry does not wait for the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictCheck {
+    Now,
+    Later,
+}
+
+/// What a later conflict check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckedRelation {
+    Unrelated,
+    Contradicts(String),
+    /// Adds to, or repeats, an existing entry: a candidate for `merge`.
+    Refines(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,7 +205,13 @@ pub struct IngestReport {
     pub duplicates: Vec<DuplicateEntry>,
     pub rejected: Vec<RejectedItem>,
     pub warnings: Vec<String>,
-    pub commit: Option<String>,
+    /// One inbox commit per part that proposed something new.
+    #[serde(default)]
+    pub commits: Vec<String>,
+    /// Set when the job was stopped before its last part: how many parts were
+    /// read. What they proposed stays in the inbox.
+    #[serde(default)]
+    pub stopped_after: Option<usize>,
 }
 
 /// normalize → archive raw → extract with source quotes → dedupe (hash, then
@@ -253,9 +279,10 @@ impl IngestPipeline {
         *self.entry_types.write().expect("entry type lock poisoned") = entry_types;
     }
 
-    /// Embeds one text with the configured embedder, if any.
-    pub async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>, IngestError> {
-        let Some(embedder) = self.router().embedder() else {
+    /// Embeds one text with the embedding model of a private or an ordinary
+    /// space, if one is routed.
+    pub async fn embed(&self, private: bool, text: &str) -> Result<Option<Vec<f32>>, IngestError> {
+        let Some(embedder) = self.router().embedder(private) else {
             return Ok(None);
         };
         let mut vectors = embedder.embed_batch(&[text.to_owned()]).await?;
@@ -277,11 +304,7 @@ impl IngestPipeline {
     /// text, secrets, number of parts, an archive, extractable types and a
     /// routed model. Returns the number of parts. Lets a queue refuse a
     /// source at once instead of failing it later.
-    pub fn check_source(
-        &self,
-        sensitive: bool,
-        source: &SourceInput,
-    ) -> Result<usize, IngestError> {
+    pub fn check_source(&self, private: bool, source: &SourceInput) -> Result<usize, IngestError> {
         let parts = self.source_parts(source)?;
         self.raw_archive.as_ref().ok_or_else(|| {
             IngestError::NotConfigured("`raw_archive_path` is not set".to_owned())
@@ -291,11 +314,7 @@ impl IngestPipeline {
                 "no entry type may be extracted; mark one as extractable".to_owned(),
             ));
         }
-        self.router().chat_model(if sensitive {
-            LlmTask::Sensitive
-        } else {
-            LlmTask::Extract
-        })?;
+        self.router().chat_model(private)?;
         Ok(parts.len())
     }
 
@@ -345,11 +364,7 @@ impl IngestPipeline {
                 "no entry type may be extracted; mark one as extractable".to_owned(),
             ));
         }
-        let model = self.router().chat_model(if target.sensitive {
-            LlmTask::Sensitive
-        } else {
-            LlmTask::Extract
-        })?;
+        let model = self.router().chat_model(target.private)?;
 
         let stored = archive.store_at(
             &source.source_kind,
@@ -368,7 +383,8 @@ impl IngestPipeline {
             duplicates: Vec::new(),
             rejected: Vec::new(),
             warnings: Vec::new(),
-            commit: None,
+            commits: Vec::new(),
+            stopped_after: None,
         };
         if !options.force && space_cites_source(target.repository, &raw_source)? {
             report.already_ingested = true;
@@ -395,12 +411,15 @@ impl IngestPipeline {
             .filter(|entry_type| entry_type.due_dates)
             .map(|entry_type| entry_type.name)
             .collect();
-        let mut proposals = Vec::new();
+        // Each part's proposals are committed before the next part is read:
+        // they reach the inbox while the job runs, survive a stop, and later
+        // parts are checked against them for duplicates.
         for (part_index, part_text) in parts.iter().enumerate() {
             if let Some(progress) = &options.progress
                 && !(progress.0)(part_index, parts.len()).await
             {
-                return Err(IngestError::Cancelled);
+                report.stopped_after = Some(part_index);
+                break;
             }
             let request = extraction_request(&ExtractionContext {
                 entry_types: &extractable,
@@ -436,7 +455,19 @@ impl IngestPipeline {
                 entry_types: &allowed_types,
                 dated_types: &dated_types,
             };
+            // A looping model repeats itself; one copy of each item is enough.
+            let mut proposals = Vec::new();
+            let mut seen_items = BTreeSet::new();
+            let mut repeats = 0;
             for item in items {
+                let item_key = (
+                    normalize_for_matching(&item.entry_type),
+                    normalize_for_matching(&item.title),
+                );
+                if !seen_items.insert(item_key) {
+                    repeats += 1;
+                    continue;
+                }
                 let title = item.title.clone();
                 match proposal_from_extracted(item, &provenance) {
                     Ok(proposal) => proposals.push(proposal),
@@ -448,19 +479,33 @@ impl IngestPipeline {
                     }),
                 }
             }
-        }
+            if repeats > 0 {
+                report.warnings.push(format!(
+                    "part {}: the model repeated {repeats} item(s); each was kept once",
+                    part_index + 1
+                ));
+            }
 
-        let commit_message = format!(
-            "Ingest {source_label}: {} proposal(s) by {author}",
-            proposals.len()
-        );
-        let batch = self
-            .propose_batch(target, author, proposals, &commit_message)
-            .await?;
-        report.proposed = batch.proposed;
-        report.duplicates = batch.duplicates;
-        report.warnings = batch.warnings;
-        report.commit = batch.commit;
+            let commit_message = format!(
+                "Ingest {source_label} (part {}/{}): {} proposal(s) by {author}",
+                part_index + 1,
+                parts.len(),
+                proposals.len()
+            );
+            let batch = self
+                .propose_batch(
+                    target,
+                    author,
+                    proposals,
+                    &commit_message,
+                    ConflictCheck::Now,
+                )
+                .await?;
+            report.proposed.extend(batch.proposed);
+            report.duplicates.extend(batch.duplicates);
+            report.warnings.extend(batch.warnings);
+            report.commits.extend(batch.commit);
+        }
         Ok(report)
     }
 
@@ -472,6 +517,7 @@ impl IngestPipeline {
         author: &str,
         proposals: Vec<Proposal>,
         commit_message: &str,
+        conflict_check: ConflictCheck,
     ) -> Result<ProposalBatchReport, IngestError> {
         let mut report = ProposalBatchReport::default();
         if proposals.is_empty() {
@@ -486,14 +532,7 @@ impl IngestPipeline {
             .iter()
             .map(|(path, document)| (document_content_hash(document), path.clone()))
             .collect();
-        let judge = self
-            .router()
-            .chat_model(if target.sensitive {
-                LlmTask::Sensitive
-            } else {
-                LlmTask::ConflictCheck
-            })
-            .ok();
+        let judge = self.router().chat_model(target.private).ok();
 
         let mut reserved_paths = BTreeSet::new();
         let mut operations = Vec::new();
@@ -513,7 +552,10 @@ impl IngestPipeline {
             }
 
             // Without a vector the proposal still gets exact and lexical checks.
-            let embedding = match self.embed(&proposal.embedding_input()).await {
+            let embedding = match self
+                .embed(target.private, &proposal.embedding_input())
+                .await
+            {
                 Ok(embedding) => embedding,
                 Err(error) => {
                     report.warnings.push(format!(
@@ -524,7 +566,7 @@ impl IngestPipeline {
                 }
             };
             let neighbors = self
-                .neighbors(target.space_id, &proposal, embedding.as_deref())
+                .neighbors(target.space_id, &proposal.title, embedding.as_deref())
                 .await?;
             let same_type_match = neighbors.iter().find(|neighbor| {
                 neighbor.similarity.is_some_and(|similarity| {
@@ -546,6 +588,7 @@ impl IngestPipeline {
 
             let mut conflicts_with = Vec::new();
             let mut refines = None;
+            let mut check_pending = false;
             let offered: Vec<(&EntryPath, &Document)> = neighbors
                 .iter()
                 .filter_map(|neighbor| {
@@ -557,8 +600,12 @@ impl IngestPipeline {
                 })
                 .take(self.settings().max_neighbors)
                 .collect();
-            if let (Some(judge), false) = (&judge, offered.is_empty()) {
-                match judge_proposal(judge.as_ref(), &proposal, &offered).await {
+            if let (Some(_), false) = (&judge, offered.is_empty())
+                && conflict_check == ConflictCheck::Later
+            {
+                check_pending = true;
+            } else if let (Some(judge), false) = (&judge, offered.is_empty()) {
+                match judge_proposal(judge.as_ref(), &proposal.offered(), &offered).await {
                     Ok((ProposalRelation::Duplicate, Some(path))) => {
                         report.duplicates.push(DuplicateEntry {
                             entry_type: proposal.entry_type,
@@ -609,6 +656,12 @@ impl IngestPipeline {
                     YamlValue::String(refined_path.clone()),
                 );
             }
+            if check_pending {
+                document.frontmatter.extra.insert(
+                    keys::CONFLICT_CHECK.to_owned(),
+                    YamlValue::String("pending".to_owned()),
+                );
+            }
 
             known_hashes.insert(content_hash, inbox_path.clone());
             report.proposed.push(ProposedEntry {
@@ -619,6 +672,7 @@ impl IngestPipeline {
                 attribution: proposal.attribution,
                 conflicts_with,
                 refines,
+                conflict_check_pending: check_pending,
             });
             operations.push(BatchOperation::Write {
                 path: inbox_path.clone(),
@@ -638,12 +692,103 @@ impl IngestPipeline {
         Ok(report)
     }
 
+    /// Runs the conflict judge on an inbox proposal written with
+    /// [`ConflictCheck::Later`], records what it found and clears the
+    /// pending mark in one commit. Returns `None` when there is nothing to
+    /// do: the proposal was reviewed, moved or checked already. A judged
+    /// duplicate is recorded as `refines`, so review can merge it.
+    pub async fn check_conflicts(
+        &self,
+        target: &SpaceTarget<'_>,
+        inbox_path: &EntryPath,
+    ) -> Result<Option<CheckedRelation>, IngestError> {
+        let space_lock = self.space_lock(target.space_id);
+        let _guard = space_lock.lock().await;
+        let mut existing: BTreeMap<EntryPath, Document> =
+            target.repository.read_all_entries()?.into_iter().collect();
+        let Some(mut document) = existing.remove(inbox_path) else {
+            return Ok(None);
+        };
+        if document
+            .frontmatter
+            .extra
+            .remove(keys::CONFLICT_CHECK)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let title = document.frontmatter.title.clone().unwrap_or_default();
+        let embedding = self
+            .embed(target.private, &format!("{title}\n\n{}", document.body))
+            .await
+            .ok()
+            .flatten();
+        let neighbors = self
+            .neighbors(target.space_id, &title, embedding.as_deref())
+            .await?;
+        let offered: Vec<(&EntryPath, &Document)> = neighbors
+            .iter()
+            .filter_map(|neighbor| {
+                existing.get_key_value(&neighbor.path).filter(|_| {
+                    neighbor.similarity.is_none_or(|similarity| {
+                        similarity >= self.settings().related_similarity.get()
+                    })
+                })
+            })
+            .take(self.settings().max_neighbors)
+            .collect();
+        let relation = match (self.router().chat_model(target.private), offered.is_empty()) {
+            (Ok(judge), false) => {
+                let proposal = OfferedEntry {
+                    entry_type: &document.frontmatter.entry_type,
+                    title: &title,
+                    body: &document.body,
+                };
+                match judge_proposal(judge.as_ref(), &proposal, &offered).await? {
+                    (ProposalRelation::Contradicts, Some(path)) => {
+                        CheckedRelation::Contradicts(path.to_string())
+                    }
+                    (ProposalRelation::Duplicate | ProposalRelation::Refines, Some(path)) => {
+                        CheckedRelation::Refines(path.to_string())
+                    }
+                    _ => CheckedRelation::Unrelated,
+                }
+            }
+            // No model any more, or nothing close: nothing to record.
+            _ => CheckedRelation::Unrelated,
+        };
+        let extra = &mut document.frontmatter.extra;
+        let summary = match &relation {
+            CheckedRelation::Unrelated => "nothing related".to_owned(),
+            CheckedRelation::Contradicts(path) => {
+                extra.insert(
+                    keys::CONFLICTS_WITH.to_owned(),
+                    YamlValue::Sequence(vec![YamlValue::String(path.clone())]),
+                );
+                format!("contradicts `{path}`")
+            }
+            CheckedRelation::Refines(path) => {
+                extra.insert(keys::REFINES.to_owned(), YamlValue::String(path.clone()));
+                format!("adds to `{path}`")
+            }
+        };
+        target.repository.write(
+            inbox_path,
+            &document,
+            &format!("Conflict check for `{inbox_path}`: {summary}"),
+        )?;
+        self.index
+            .index_entry(target.space_id, inbox_path, &document, embedding.as_deref())
+            .await?;
+        Ok(Some(relation))
+    }
+
     /// Existing entries closest to the proposal: by embedding when available,
     /// otherwise by strong lexical overlap with the title.
     async fn neighbors(
         &self,
         space_id: &SpaceId,
-        proposal: &Proposal,
+        title: &str,
         embedding: Option<&[f32]>,
     ) -> Result<Vec<Neighbor>, IngestError> {
         let mut query = SearchQuery::new(vec![space_id.clone()], "", Utc::now().date_naive());
@@ -651,7 +796,7 @@ impl IngestPipeline {
         query.limit = self.settings().max_neighbors.max(1) * 3;
         match embedding {
             Some(vector) => query.query_embedding = Some(vector.to_vec()),
-            None => query.text = proposal.title.clone(),
+            None => query.text = title.to_owned(),
         }
         let hits = self.index.search(&query).await?;
         let mut neighbors: Vec<Neighbor> = match embedding {
@@ -685,7 +830,7 @@ impl IngestPipeline {
 
 async fn judge_proposal<'a>(
     judge: &dyn ChatModel,
-    proposal: &Proposal,
+    proposal: &OfferedEntry<'_>,
     offered: &[(&'a EntryPath, &'a Document)],
 ) -> Result<(ProposalRelation, Option<&'a EntryPath>), LlmError> {
     let offered_entries: Vec<OfferedEntry<'_>> = offered
@@ -700,14 +845,7 @@ async fn judge_proposal<'a>(
             body: &document.body,
         })
         .collect();
-    let request = conflict_request(
-        &OfferedEntry {
-            entry_type: &proposal.entry_type,
-            title: &proposal.title,
-            body: &proposal.body,
-        },
-        &offered_entries,
-    );
+    let request = conflict_request(proposal, &offered_entries);
     let response = judge.complete(&request).await?;
     let verdict = parse_conflict_verdict(&response.text, offered.len())?;
     let path = verdict.entry_index.map(|index| offered[index].0);

@@ -95,7 +95,7 @@ base_url = "{base_url}"
 api_key_env = "MNEMOSYNE_TEST_ANTHROPIC_KEY"
 max_retries = 1
 
-[tasks.extract]
+[tasks.chat]
 provider = "claude"
 model = "claude-opus-5-5"
 effort = "medium"
@@ -103,7 +103,7 @@ effort = "medium"
     )))
     .unwrap();
 
-    let model = router.chat_model(LlmTask::Extract).unwrap();
+    let model = router.chat_model(false).unwrap();
     assert_eq!(model.describe(), "claude/claude-opus-5-5");
     let response = model.complete(&extraction_request()).await.unwrap();
     assert_eq!(response.text, "{\"items\": []}");
@@ -144,14 +144,14 @@ base_url = "{base_url}"
 api_key_file = "{}"
 options = {{ server_fallbacks = false }}
 
-[tasks.extract]
+[tasks.chat]
 provider = "claude"
 model = "claude-haiku-5-5"
 "#,
         key_file.display()
     )))
     .unwrap();
-    let model = router.chat_model(LlmTask::Extract).unwrap();
+    let model = router.chat_model(false).unwrap();
     assert!(matches!(
         model.complete(&extraction_request()).await,
         Err(LlmError::Refusal { .. })
@@ -190,7 +190,7 @@ adapter = "openai-compatible"
 base_url = "{base_url}/v1/"
 max_retries = 3
 
-[tasks.sensitive]
+[tasks.private_chat]
 provider = "ollama"
 model = "qwen3"
 
@@ -201,17 +201,17 @@ model = "nomic-embed-text"
     )))
     .unwrap();
 
-    let chat = router.chat_model(LlmTask::Sensitive).unwrap();
+    let chat = router.chat_model(true).unwrap();
     assert_eq!(
         chat.complete(&extraction_request()).await.unwrap().model,
         "qwen3"
     );
     assert!(matches!(
-        router.chat_model(LlmTask::Extract),
-        Err(LlmError::Unrouted(LlmTask::Extract))
+        router.chat_model(false),
+        Err(LlmError::Unrouted(LlmTask::Chat))
     ));
 
-    let embedder = router.embedder().unwrap();
+    let embedder = router.embedder(false).unwrap();
     let vectors = embedder
         .embed_batch(&["first".to_owned(), "second".to_owned()])
         .await
@@ -288,4 +288,86 @@ base_url = "http://{address}"
     assert_eq!(seen[0].0, "/v1/models");
     assert_eq!(seen[1].0, "/v1/models?limit=1000");
     assert_eq!(seen[1].1["x-api-key"], "secret-key");
+}
+
+#[tokio::test]
+async fn a_slow_server_times_out_once_without_retries() {
+    let calls = Arc::new(Mutex::new(0u32));
+    let counted = calls.clone();
+    let router = Router::new().route(
+        "/{*path}",
+        post(move || {
+            let counted = counted.clone();
+            async move {
+                *counted.lock().unwrap() += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                axum::Json(json!({}))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let router = ModelRouter::from_config(&config(&format!(
+        r#"
+[providers.slow]
+adapter = "openai-compatible"
+base_url = "http://{address}/v1"
+timeout_seconds = 1
+max_retries = 2
+
+[tasks.chat]
+provider = "slow"
+model = "local"
+"#
+    )))
+    .unwrap();
+    let error = router
+        .chat_model(false)
+        .unwrap()
+        .complete(&extraction_request())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, LlmError::TimedOut { seconds: 1, .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("timeout_seconds"));
+    assert_eq!(*calls.lock().unwrap(), 1, "a timeout is not retried");
+}
+
+#[tokio::test]
+async fn without_a_timeout_a_slow_answer_is_awaited() {
+    let router = Router::new().route(
+        "/{*path}",
+        post(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            axum::Json(json!({
+                "model": "local",
+                "choices": [{ "message": { "content": "{\"items\": []}" }, "finish_reason": "stop" }]
+            }))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    // Stored as `null`, as the admin API saves `no_timeout`.
+    let config: LlmConfig = serde_json::from_value(json!({
+        "providers": { "slow": {
+            "adapter": "openai-compatible",
+            "base_url": format!("http://{address}/v1"),
+            "timeout_seconds": null
+        } },
+        "tasks": { "chat": { "provider": "slow", "model": "local" } }
+    }))
+    .unwrap();
+    assert_eq!(config.providers["slow"].timeout_seconds, None);
+    let response = ModelRouter::from_config(&config)
+        .unwrap()
+        .chat_model(false)
+        .unwrap()
+        .complete(&extraction_request())
+        .await
+        .unwrap();
+    assert_eq!(response.text, "{\"items\": []}");
 }

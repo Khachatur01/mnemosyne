@@ -125,13 +125,15 @@ pub fn split_into_parts(text: &str, max_chars: usize) -> Vec<String> {
 }
 
 /// Canonical form for comparing a quote with its source: lowercase, unified
-/// quote marks and dashes, single spaces.
+/// quote marks, one dash for any run of dashes, no Markdown emphasis or
+/// heading marks, single spaces. Models quote the words, not the markup.
 pub fn normalize_for_matching(text: &str) -> String {
     let mut normalized = String::with_capacity(text.len());
     let mut pending_space = false;
     for character in text.chars() {
         let mapped = match character {
-            '\u{2018}' | '\u{2019}' | '\u{201b}' | '`' => '\'',
+            '*' | '_' | '#' | '`' | '>' => continue,
+            '\u{2018}' | '\u{2019}' | '\u{201b}' => '\'',
             '\u{201c}' | '\u{201d}' | '\u{201e}' | '«' | '»' => '"',
             '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
             '\u{00a0}' => ' ',
@@ -139,6 +141,9 @@ pub fn normalize_for_matching(text: &str) -> String {
         };
         if mapped.is_whitespace() {
             pending_space = !normalized.is_empty();
+            continue;
+        }
+        if mapped == '-' && !pending_space && normalized.ends_with('-') {
             continue;
         }
         if pending_space {
@@ -199,5 +204,15 @@ mod tests {
             normalize_for_matching("  I’ll  send\n“the deck” — Friday "),
             normalize_for_matching("i'll send \"the deck\" - friday")
         );
+    }
+
+    #[test]
+    fn matching_ignores_markdown_marks_and_dash_runs() {
+        let source = normalize_for_matching(
+            "## Ephen --- Automation\n- **Your savings** were _being_ spent.",
+        );
+        assert!(source.contains(&normalize_for_matching("Ephen — Automation")));
+        assert!(source.contains(&normalize_for_matching("Your savings were being spent.")));
+        assert_eq!(normalize_for_matching("a - - b"), "a - - b");
     }
 }

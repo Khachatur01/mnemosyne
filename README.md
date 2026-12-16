@@ -54,13 +54,13 @@ The state directory holds:
 
 | Area | What it sets |
 |---|---|
-| Spaces | Id, repository path (default `spaces/<id>`), `sensitive` (extraction uses only the `sensitive` model route), the names the owner goes by in sources. Removing a space ends access to it; the repository stays on disk |
+| Spaces | Id, repository path (default `spaces/<id>`), `private` (its text reaches only the `private_chat` and `private_embed` model routes), the names the owner goes by in sources. Removing a space ends access to it; the repository stays on disk |
 | People | Users and agents (AI clients); which users are admins. Only users can be admins; the last admin cannot be removed |
 | Roles | What each role may do inside a space. `owner` is built in; `editor`, `reader` and `agent-only` are defaults you may change, and you add your own |
 | Memberships | Each person's role per space |
 | Entry types | The types entries may have, all editable and removable (ten to start with). Each has a folder, a description that guides extraction, and options: `due_dates` (assignee, completion, reminders), `schedules` (a repeating reminder) and `extractable` |
 | Tokens | Which operations a token allows, in which spaces (or all spaces the holder belongs to, including future ones). The secret is shown once; the server keeps only its hash |
-| Models | Providers, each reached through an adapter (this build: `openai-compatible` for hosted or local servers such as Ollama and `anthropic`), and which models serve each task, in order with fallbacks (one for embeddings): `extract`, `embed`, `summarize`, `sensitive`, `conflict_check`. The service uses only generic options (answer length, reasoning effort, vector size); each adapter maps them and declares what it takes, so a provider is one module to add or replace. Changing the embedder re-indexes every space |
+| Models | Providers, each reached through an adapter (this build: `openai-compatible` for hosted or local servers such as Ollama and `anthropic`), and which models serve each route, in order with fallbacks (one for embeddings): `chat` and `embed` for ordinary spaces, `private_chat` and `private_embed` for private ones. The service uses only generic options (answer length, reasoning effort, vector size); each adapter maps them and declares what it takes, so a provider is one module to add or replace. Changing the embedder re-indexes every space |
 | Reminders | Delivery channels (`log` to the server journal, `webhook` with an optional bearer token) and the scheduler: tick interval, delivery attempts, give-up age |
 | General | The git identity for the service's commits, and the ingestion limits and similarity thresholds |
 

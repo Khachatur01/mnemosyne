@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::error::LlmError;
 use crate::model::{ChatModel, ChatRequest, ChatResponse, LlmFuture};
@@ -62,5 +62,32 @@ impl ChatModel for ScriptedChatModel {
                 model: self.name.clone(),
             })
         })
+    }
+}
+
+/// One chat model for tests that script extraction and the conflict judge
+/// apart: conflict-check prompts go to `judge`, everything else to `reader`.
+pub struct ScriptedReaderAndJudge {
+    reader: Arc<dyn ChatModel>,
+    judge: Arc<dyn ChatModel>,
+}
+
+impl ScriptedReaderAndJudge {
+    pub fn new(reader: Arc<dyn ChatModel>, judge: Arc<dyn ChatModel>) -> Self {
+        Self { reader, judge }
+    }
+}
+
+impl ChatModel for ScriptedReaderAndJudge {
+    fn describe(&self) -> String {
+        self.reader.describe()
+    }
+
+    fn complete<'a>(&'a self, request: &'a ChatRequest) -> LlmFuture<'a, ChatResponse> {
+        if crate::prompts::is_conflict_request(request) {
+            self.judge.complete(request)
+        } else {
+            self.reader.complete(request)
+        }
     }
 }

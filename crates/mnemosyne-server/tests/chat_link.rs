@@ -54,7 +54,7 @@ impl TestServer {
             spaces: vec![SpaceConfig {
                 id: private.clone(),
                 path: space_path,
-                sensitive: false,
+                private: false,
                 owner_names: Vec::new(),
             }],
             principals: vec![

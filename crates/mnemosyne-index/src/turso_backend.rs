@@ -261,11 +261,12 @@ impl TursoIndex {
         let unique_spaces: BTreeSet<SpaceId> = query.allowed_spaces.iter().cloned().collect();
         let query_terms: BTreeSet<String> = tokenize(&query.text).into_iter().collect();
         let has_lexical_terms = !query_terms.is_empty();
-        let query_vector = query
-            .query_embedding
-            .as_deref()
-            .filter(|vector| !vector.is_empty());
-        let has_query_vector = query_vector.is_some();
+        fn usable(vector: &Option<Vec<f32>>) -> Option<&[f32]> {
+            vector.as_deref().filter(|vector| !vector.is_empty())
+        }
+        let query_vector = usable(&query.query_embedding);
+        let private_query_vector = usable(&query.private_query_embedding);
+        let has_query_vector = query_vector.is_some() || private_query_vector.is_some();
 
         let connection = self.connection.lock().await;
 
@@ -317,8 +318,14 @@ impl TursoIndex {
         }
 
         let mut vector_scores: BTreeMap<(SpaceId, String), f64> = BTreeMap::new();
-        if let Some(target_vector) = query_vector {
-            for space_id in &unique_spaces {
+        for space_id in &unique_spaces {
+            // Vectors of a private space come from the private model.
+            let space_vector = if query.private_spaces.contains(space_id) {
+                &private_query_vector
+            } else {
+                &query_vector
+            };
+            if let Some(target_vector) = *space_vector {
                 let mut rows = connection
                     .query(
                         "SELECT entry_path, vector_le

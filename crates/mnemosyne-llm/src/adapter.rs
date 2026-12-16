@@ -144,7 +144,7 @@ pub fn check_route(
     provider: &ProviderConfig,
 ) -> Result<(), String> {
     let descriptor = provider.adapter.descriptor();
-    let is_embed = task == LlmTask::Embed;
+    let is_embed = task.is_embed();
     if is_embed && !descriptor.serves_embeddings {
         return Err(format!(
             "task `{task}`: provider `{}` ({}) cannot serve embeddings",

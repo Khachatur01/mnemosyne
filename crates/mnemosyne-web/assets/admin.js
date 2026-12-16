@@ -40,11 +40,10 @@ const TOKEN_PRESETS = {
 };
 
 const TASK_HINTS = {
-  extract: "Turns ingested text into proposed entries.",
-  embed: "Vectors for semantic search and duplicate detection. Changing it re-indexes every space.",
-  summarize: "Digests and index pages.",
-  sensitive: "Extraction for spaces marked sensitive; never borrows the models of other tasks, so list only models you trust with private text.",
-  conflict_check: "Decides whether a proposal duplicates, refines or contradicts existing entries.",
+  chat: "Reads text from ordinary spaces: extracts entries from ingested sources and checks proposals for duplicates and contradictions.",
+  private_chat: "The same work for spaces marked private. Never borrows another route's models, so list only models you trust with private text (typically local ones). Without it, ingest into private spaces is refused.",
+  embed: "Vectors for ordinary spaces: search by meaning and near-duplicate detection. Changing it re-indexes those spaces.",
+  private_embed: "Vectors for spaces marked private. Without it, private spaces get no vectors and search there matches words only.",
 };
 
 const adminState = { issuedToken: null };
@@ -271,18 +270,18 @@ function spacesTab(overview) {
       newRole,
     );
 
-    const sensitive = checkbox("Sensitive: extraction uses only the `sensitive` model route", space.sensitive);
+    const isPrivate = checkbox("Private: its text reaches only the private_chat and private_embed models", space.private);
     const ownerNames = listEditor(space.owner_names, "A name the owner goes by", "Add name");
     const editForm = actionForm(
       { class: "stack" },
       () => ({
         action: "put_space",
         space_id: space.id,
-        sensitive: sensitive.input.checked,
+        private: isPrivate.input.checked,
         owner_names: ownerNames.values(),
       }),
       "Save",
-      sensitive.label,
+      isPrivate.label,
       labelled("Owner names", ownerNames.element, "Used to tell the owner's statements from other people's."),
     );
 
@@ -295,7 +294,7 @@ function spacesTab(overview) {
           "div",
           { class: "meta" },
           element("span", { class: "path" }, space.path),
-          space.sensitive ? badge("sensitive", "warning") : null,
+          space.private ? badge("private", "warning") : null,
           badge(`${members.length} member${members.length === 1 ? "" : "s"}`),
         ),
         members.length
@@ -320,7 +319,7 @@ function spacesTab(overview) {
 
   const spaceId = textInput("", { required: true, placeholder: "family", pattern: "[a-z0-9][a-z0-9_\\-]*", maxlength: 64 });
   const path = textInput("", { class: "path", placeholder: `${overview.spaces_dir}/<id>`, pattern: "/.*" });
-  const sensitive = checkbox("Sensitive", false);
+  const isPrivate = checkbox("Private: its text reaches only the private_chat and private_embed models", false);
   const ownerNames = listEditor([], "A name the owner goes by", "Add name");
   const users = overview.principals.filter((principal) => principal.kind === "user");
   const owner = select(principalOptions(users), state.session.principal.principal_id);
@@ -334,7 +333,7 @@ function spacesTab(overview) {
           action: "put_space",
           space_id: spaceId.value.trim(),
           path: path.value.trim() || null,
-          sensitive: sensitive.input.checked,
+          private: isPrivate.input.checked,
           owner_names: ownerNames.values(),
           owner: owner.value,
         }),
@@ -342,7 +341,7 @@ function spacesTab(overview) {
         element("div", { class: "row" }, labelled("Id", spaceId, "Lowercase letters, digits, “_” and “-”."), labelled("Owner", owner)),
         labelled("Repository path", path, "Absolute, or relative to the state directory; leave empty for spaces/<id>."),
         labelled("Owner names", ownerNames.element),
-        sensitive.label,
+        isPrivate.label,
       ),
     ),
   );
@@ -931,9 +930,21 @@ function providerForm(overview, name, provider) {
   const apiKey = secretInput(stored, "Optional");
   const clearKey = checkbox("Remove the stored key", false);
   const apiKeyField = element("div", { class: "stack" }, labelled("API key", apiKey, "Encrypted with the server's master key; never shown again."), stored ? clearKey.label : null);
-  const timeout = numberInput(provider ? provider.timeout_seconds : 120, { min: 1, max: 3600 });
+  const unlimited = Boolean(provider) && (provider.timeout_seconds === null || provider.timeout_seconds === undefined);
+  const timeout = numberInput(provider && !unlimited ? provider.timeout_seconds : 120, { min: 1, max: 86400 });
+  const noTimeout = checkbox("Wait as long as the model needs (slow hardware). Connecting still gives up after 30 s.", unlimited);
+  const syncTimeout = () => {
+    timeout.disabled = noTimeout.input.checked;
+  };
+  noTimeout.input.addEventListener("change", syncTimeout);
+  syncTimeout();
   const retries = numberInput(provider ? provider.max_retries : 2, { min: 0, max: 10 });
-  const connection = element("div", { class: "row" }, labelled("Timeout (s)", timeout), labelled("Retries", retries));
+  const connection = element(
+    "div",
+    { class: "stack" },
+    element("div", { class: "row" }, labelled("Timeout (s)", timeout, "How long to wait for an answer. A timed-out request is not retried."), labelled("Retries", retries)),
+    noTimeout.label,
+  );
   const optionsArea = element("div", { class: "stack" });
   let optionBoxes = [];
 
@@ -968,7 +979,11 @@ function providerForm(overview, name, provider) {
         action.base_url = baseUrl.value.trim();
       }
       if (descriptor.networked) {
-        action.timeout_seconds = optionalNumber(timeout);
+        if (noTimeout.input.checked) {
+          action.no_timeout = true;
+        } else {
+          action.timeout_seconds = optionalNumber(timeout);
+        }
         action.max_retries = optionalNumber(retries);
       }
       if (descriptor.api_key !== "unused") {
@@ -1015,7 +1030,7 @@ function taskRoutes(overview, task) {
 
 /** One model in a task's list: provider, model and the options its adapter takes. */
 function routeEditor(overview, task, capable, route) {
-  const isEmbed = task === "embed";
+  const isEmbed = task === "embed" || task === "private_embed";
   const provider = select(
     capable.map(([name, config]) => [name, `${name} (${adapterById(overview, config.adapter).label})`]),
     route ? route.provider : capable[0][0],
@@ -1113,10 +1128,10 @@ function routeEditor(overview, task, capable, route) {
 }
 
 /** A task's models in order, only from providers that can serve it. Chat
- *  tasks take fallbacks; `embed` takes one model. */
+ *  routes take fallbacks; embedding routes take one model. */
 function routeRow(overview, task) {
   const routes = taskRoutes(overview, task);
-  const isEmbed = task === "embed";
+  const isEmbed = task === "embed" || task === "private_embed";
   const capable = Object.entries(overview.settings.llm.providers).filter(([, provider]) => {
     const descriptor = adapterById(overview, provider.adapter);
     return descriptor && (isEmbed ? descriptor.serves_embeddings : descriptor.serves_chat);

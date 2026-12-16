@@ -615,6 +615,11 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 if let Some(path) = &response.refines {
                     println!("  adds to `{path}` (consider `inbox merge`)");
                 }
+                if response.conflict_check_pending {
+                    println!(
+                        "  being compared with related entries; `inbox list` shows what is found"
+                    );
+                }
             }
         }
         Command::Ingest {
@@ -736,6 +741,9 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                         }
                         if let Some(path) = &item.refines {
                             println!("    adds to `{path}`");
+                        }
+                        if item.conflict_check_pending {
+                            println!("    still being compared with related entries");
                         }
                     }
                     print_next_page(response.page.and_then(|page| page.next_offset));
@@ -1352,8 +1360,8 @@ fn print_admin_overview(overview: &serde_json::Value) {
             "  {} at {}{}: {}",
             text_of(&space["id"]),
             text_of(&space["path"]),
-            if space["sensitive"] == true {
-                ", sensitive"
+            if space["private"] == true {
+                ", private"
             } else {
                 ""
             },

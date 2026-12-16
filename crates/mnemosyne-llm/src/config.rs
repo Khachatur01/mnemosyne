@@ -11,8 +11,8 @@ use crate::model::LlmTask;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 const DEFAULT_MAX_RETRIES: u32 = 2;
 
-fn default_timeout_seconds() -> u64 {
-    DEFAULT_TIMEOUT_SECONDS
+fn default_timeout_seconds() -> Option<u64> {
+    Some(DEFAULT_TIMEOUT_SECONDS)
 }
 
 fn default_max_retries() -> u32 {
@@ -30,7 +30,7 @@ fn default_max_retries() -> u32 {
 /// adapter = "openai-compatible"
 /// base_url = "http://127.0.0.1:11434/v1"
 ///
-/// [llm.tasks.extract]
+/// [llm.tasks.chat]
 /// provider = "cloud"
 /// model = "claude-opus-5-5"
 ///
@@ -115,8 +115,11 @@ pub struct ProviderConfig {
     /// API key from the secret store; set at runtime, never serialized.
     #[serde(skip)]
     pub api_key: Option<String>,
+    /// How long to wait for an answer; `None` waits as long as the model
+    /// needs (slow hardware). Connecting always gives up after
+    /// [`crate::CONNECT_TIMEOUT_SECONDS`].
     #[serde(default = "default_timeout_seconds")]
-    pub timeout_seconds: u64,
+    pub timeout_seconds: Option<u64>,
     /// Retries for timeouts, connection errors, HTTP 408/429 and 5xx.
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
@@ -133,7 +136,7 @@ impl ProviderConfig {
             api_key_env: None,
             api_key_file: None,
             api_key: None,
-            timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+            timeout_seconds: Some(DEFAULT_TIMEOUT_SECONDS),
             max_retries: DEFAULT_MAX_RETRIES,
             options: BTreeMap::new(),
         }
@@ -178,38 +181,61 @@ impl ProviderConfig {
     }
 }
 
-/// Which models serve each task. A chat task takes an ordered list: the
-/// first model that answers wins, the rest are fallbacks. `embed` takes one
-/// model, because vectors from different models cannot be compared. An empty
-/// list or no `embed` leaves the task unavailable.
+/// Which models serve each route. A chat route takes an ordered list: the
+/// first model that answers wins, the rest are fallbacks. An embedding route
+/// takes one model, because vectors from different models cannot be
+/// compared. An empty list or no model leaves the route unavailable.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredTaskRoutes")]
 pub struct TaskRoutes {
-    #[serde(
-        default,
-        deserialize_with = "one_or_many",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub extract: Vec<TaskRoute>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chat: Vec<TaskRoute>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub private_chat: Vec<TaskRoute>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub embed: Option<TaskRoute>,
-    #[serde(
-        default,
-        deserialize_with = "one_or_many",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub summarize: Vec<TaskRoute>,
-    #[serde(
-        default,
-        deserialize_with = "one_or_many",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub sensitive: Vec<TaskRoute>,
-    #[serde(
-        default,
-        deserialize_with = "one_or_many",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub conflict_check: Vec<TaskRoute>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_embed: Option<TaskRoute>,
+}
+
+/// Routes as stored, including the task names used before there were four
+/// routes: `extract` became `chat` (or `conflict_check`, when only that was
+/// set), `sensitive` became `private_chat`; `summarize` was never used.
+#[derive(Deserialize)]
+struct StoredTaskRoutes {
+    #[serde(default, deserialize_with = "one_or_many")]
+    chat: Vec<TaskRoute>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    private_chat: Vec<TaskRoute>,
+    #[serde(default)]
+    embed: Option<TaskRoute>,
+    #[serde(default)]
+    private_embed: Option<TaskRoute>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    extract: Vec<TaskRoute>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    conflict_check: Vec<TaskRoute>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    sensitive: Vec<TaskRoute>,
+    #[serde(default, rename = "summarize", deserialize_with = "one_or_many")]
+    _summarize: Vec<TaskRoute>,
+}
+
+impl From<StoredTaskRoutes> for TaskRoutes {
+    fn from(stored: StoredTaskRoutes) -> Self {
+        let first_set = |lists: [Vec<TaskRoute>; 3]| {
+            lists
+                .into_iter()
+                .find(|list| !list.is_empty())
+                .unwrap_or_default()
+        };
+        Self {
+            chat: first_set([stored.chat, stored.extract, stored.conflict_check]),
+            private_chat: first_set([stored.private_chat, stored.sensitive, Vec::new()]),
+            embed: stored.embed,
+            private_embed: stored.private_embed,
+        }
+    }
 }
 
 /// Reads a route list, or one route as written before lists (or `null`).
@@ -231,35 +257,36 @@ where
 }
 
 impl TaskRoutes {
-    /// The routes of a chat task in order; `embed` gives its one route.
+    /// The routes of a chat route in order; an embedding route gives its one model.
     pub fn routes(&self, task: LlmTask) -> &[TaskRoute] {
         match task {
-            LlmTask::Extract => &self.extract,
+            LlmTask::Chat => &self.chat,
+            LlmTask::PrivateChat => &self.private_chat,
             LlmTask::Embed => self.embed.as_slice(),
-            LlmTask::Summarize => &self.summarize,
-            LlmTask::Sensitive => &self.sensitive,
-            LlmTask::ConflictCheck => &self.conflict_check,
+            LlmTask::PrivateEmbed => self.private_embed.as_slice(),
         }
     }
 
-    /// Routes `task` to `routes` in order; empty leaves it unrouted. For
-    /// `embed`, more than one route is refused.
+    /// Routes `task` to `routes` in order; empty leaves it unrouted. An
+    /// embedding route refuses more than one model.
     pub fn set(&mut self, task: LlmTask, routes: Vec<TaskRoute>) -> Result<(), LlmError> {
         let slot = match task {
-            LlmTask::Embed => {
+            LlmTask::Embed | LlmTask::PrivateEmbed => {
                 if routes.len() > 1 {
-                    return Err(LlmError::Config(
-                        "`embed` takes one model: vectors from different models cannot be compared"
-                            .to_owned(),
-                    ));
+                    return Err(LlmError::Config(format!(
+                        "`{task}` takes one model: vectors from different models cannot be compared"
+                    )));
                 }
-                self.embed = routes.into_iter().next();
+                let model = routes.into_iter().next();
+                if task == LlmTask::Embed {
+                    self.embed = model;
+                } else {
+                    self.private_embed = model;
+                }
                 return Ok(());
             }
-            LlmTask::Extract => &mut self.extract,
-            LlmTask::Summarize => &mut self.summarize,
-            LlmTask::Sensitive => &mut self.sensitive,
-            LlmTask::ConflictCheck => &mut self.conflict_check,
+            LlmTask::Chat => &mut self.chat,
+            LlmTask::PrivateChat => &mut self.private_chat,
         };
         *slot = routes;
         Ok(())

@@ -1,7 +1,8 @@
 //! Ingest in the background: a submitted source is checked and queued at
 //! once; a worker takes jobs one at a time, oldest first, and runs the
-//! model on them, recording progress after each part. A job can be
-//! cancelled while queued, or stopped between parts while running.
+//! model on them, recording progress after each part. Each part's proposals
+//! reach the inbox as soon as it is read. A job can be cancelled while
+//! queued, or stopped between parts while running; what it found stays.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +40,7 @@ impl MnemosyneService {
             .authorize(raw_token, &space_id, Operation::WriteInbox, &audit_target)
             .await?;
         self.require_space(&space_id)?;
-        let sensitive = self.space_is_sensitive(&space_id);
+        let private = self.space_is_private(&space_id);
         let content = request.content.into_string();
         let now = Utc::now();
         let source = SourceInput {
@@ -50,7 +51,7 @@ impl MnemosyneService {
             captured_at: request.captured_at.unwrap_or(now),
         };
         // Refuse now what extraction would refuse later.
-        let parts_total = self.pipeline.check_source(sensitive, &source)?;
+        let parts_total = self.pipeline.check_source(private, &source)?;
         let job = IngestJob {
             job_id: new_job_id()?,
             space_id,
@@ -148,11 +149,11 @@ impl MnemosyneService {
             .ok_or_else(|| ServerError::NotFound(format!("no ingest job `{job_id}`")))
     }
 
-    fn space_is_sensitive(&self, space_id: &SpaceId) -> bool {
+    fn space_is_private(&self, space_id: &SpaceId) -> bool {
         self.runtime()
             .settings
             .space(space_id.as_str())
-            .is_some_and(|space| space.sensitive)
+            .is_some_and(|space| space.private)
     }
 
     /// Takes the oldest queued job and runs it. Returns `false` when the
@@ -165,12 +166,14 @@ impl MnemosyneService {
         let mut latest = self.jobs.get(&job.job_id).await?.unwrap_or(job);
         match outcome {
             Ok(report) => {
-                latest.state = JobState::Done;
-                latest.parts_done = report.parts;
+                // A stopped job keeps the report of the parts it read.
+                (latest.state, latest.parts_done) = match report.stopped_after {
+                    Some(parts_read) => (JobState::Cancelled, parts_read),
+                    None => (JobState::Done, report.parts),
+                };
                 latest.parts_total = report.parts;
                 latest.report = Some(report);
             }
-            Err(ServerError::Cancelled) => latest.state = JobState::Cancelled,
             Err(error) => {
                 latest.state = JobState::Failed;
                 latest.error = Some(error.to_string());

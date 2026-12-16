@@ -8,28 +8,38 @@ use crate::error::LlmError;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_ERROR_BODY_CHARS: usize = 2000;
+/// Reaching a provider gives up after this long, even when answers may take
+/// as long as they need: a server that is down is reported at once.
+pub const CONNECT_TIMEOUT_SECONDS: u64 = 30;
 
 /// JSON-over-HTTP transport shared by the providers: one client per provider,
 /// bounded retries with exponential backoff for transient failures.
 pub(crate) struct JsonTransport {
     pub(crate) provider_name: String,
     client: reqwest::Client,
+    timeout_seconds: Option<u64>,
     max_retries: u32,
 }
 
 impl JsonTransport {
     pub(crate) fn new(
         provider_name: &str,
-        timeout_seconds: u64,
+        timeout_seconds: Option<u64>,
         max_retries: u32,
     ) -> Result<Self, LlmError> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_seconds.max(1)))
+        let timeout_seconds = timeout_seconds.map(|seconds| seconds.max(1));
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECONDS));
+        if let Some(seconds) = timeout_seconds {
+            builder = builder.timeout(Duration::from_secs(seconds));
+        }
+        let client = builder
             .build()
             .map_err(|error| LlmError::Config(format!("HTTP client: {error}")))?;
         Ok(Self {
             provider_name: provider_name.to_owned(),
             client,
+            timeout_seconds,
             max_retries,
         })
     }
@@ -117,6 +127,14 @@ impl JsonTransport {
     }
 
     fn transport_error(&self, error: reqwest::Error) -> LlmError {
+        if let (true, false, Some(seconds)) =
+            (error.is_timeout(), error.is_connect(), self.timeout_seconds)
+        {
+            return LlmError::TimedOut {
+                provider: self.provider_name.clone(),
+                seconds,
+            };
+        }
         LlmError::Transport {
             provider: self.provider_name.clone(),
             message: error.to_string(),

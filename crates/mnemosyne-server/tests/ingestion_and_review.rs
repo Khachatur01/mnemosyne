@@ -10,7 +10,9 @@ use mnemosyne_cli::{
 };
 use mnemosyne_core::SpaceId;
 use mnemosyne_ingest::IngestSettings;
-use mnemosyne_llm::{HashingEmbedder, LlmTask, ModelRouter, ScriptedChatModel};
+use mnemosyne_llm::{
+    HashingEmbedder, LlmTask, ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge,
+};
 use mnemosyne_okf::{Document, Frontmatter};
 use mnemosyne_policy::{Operation, PrincipalKind, SpaceRole};
 use mnemosyne_server::{
@@ -94,13 +96,13 @@ async fn start() -> TestServer {
             SpaceConfig {
                 id: private.clone(),
                 path: private_path,
-                sensitive: false,
+                private: false,
                 owner_names: vec!["Khachatur".to_owned()],
             },
             SpaceConfig {
                 id: health.clone(),
                 path: root.join("spaces/health"),
-                sensitive: true,
+                private: true,
                 owner_names: Vec::new(),
             },
         ],
@@ -154,8 +156,13 @@ async fn start() -> TestServer {
     let extractor = Arc::new(ScriptedChatModel::new("scripted", []));
     let judge = Arc::new(ScriptedChatModel::new("judge", []));
     let router = ModelRouter::default()
-        .with_chat_model(LlmTask::Extract, extractor.clone())
-        .with_chat_model(LlmTask::ConflictCheck, judge.clone())
+        .with_chat_model(
+            LlmTask::Chat,
+            Arc::new(ScriptedReaderAndJudge::new(
+                extractor.clone(),
+                judge.clone(),
+            )),
+        )
         .with_embedder(Arc::new(HashingEmbedder::new(512)));
     let service = Arc::new(
         MnemosyneService::from_config_with_models(&config, router)
@@ -261,7 +268,7 @@ async fn ingest_extracts_quoted_proposals_once() {
     let report = job.report.clone().unwrap();
     assert_eq!(report.proposed.len(), 2, "{report:#?}");
     assert!(report.rejected.is_empty());
-    assert!(report.commit.is_some());
+    assert_eq!(report.commits.len(), 1);
     // The space's configured owner name corrects the model's attribution.
     assert_eq!(report.proposed[1].attribution.as_str(), "stated-by-owner");
     assert!(
@@ -382,8 +389,25 @@ async fn duplicates_contradictions_merges_and_edits() {
         )
         .await
         .unwrap();
+    // The proposal is written at once; the judge looks at it afterwards.
     assert_eq!(contradiction.outcome, CliProposalOutcome::Proposed);
-    assert_eq!(contradiction.conflicts_with, ["decisions/standup-day.md"]);
+    assert!(contradiction.conflict_check_pending);
+    assert!(contradiction.conflicts_with.is_empty());
+    assert_eq!(
+        server.service.run_pending_conflict_checks().await.unwrap(),
+        1
+    );
+    let inbox = owner
+        .list_inbox(&private, CliPage::default())
+        .await
+        .unwrap();
+    let checked = inbox
+        .items
+        .iter()
+        .find(|item| Some(item.path.as_str()) == contradiction.inbox_path.as_deref())
+        .unwrap();
+    assert_eq!(checked.conflicts_with, ["decisions/standup-day.md"]);
+    assert!(!checked.conflict_check_pending);
 
     // …and accepting it keeps both, contested and pointing at each other.
     let accepted = owner
@@ -424,8 +448,16 @@ async fn duplicates_contradictions_merges_and_edits() {
         )
         .await
         .unwrap();
-    assert_eq!(refinement.refines.as_deref(), Some("projects/atlas.md"));
+    assert_eq!(
+        server.service.run_pending_conflict_checks().await.unwrap(),
+        1
+    );
     let refinement_path = refinement.inbox_path.unwrap();
+    let checked = owner.read_entry(&private, &refinement_path).await.unwrap();
+    assert_eq!(
+        checked.extra.get("refines"),
+        Some(&json!("projects/atlas.md"))
+    );
 
     // Edit keeps it in the inbox.
     let mut edit = review(&refinement_path, CliReviewDecision::Edit);
@@ -536,7 +568,7 @@ async fn mcp_ingest_and_merge_tools() {
     let report = &reply["result"]["structuredContent"]["report"];
     assert_eq!(report["parts"], 1, "{reply}");
     assert_eq!(report["proposed"], json!([]));
-    assert!(report["commit"].is_null());
+    assert_eq!(report["commits"], json!([]));
 
     // The agent-only role may propose but not review, merge included.
     let denied: Value = call(

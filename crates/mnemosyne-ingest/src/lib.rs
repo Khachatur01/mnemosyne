@@ -18,8 +18,9 @@ pub use embedding::IndexEmbedder;
 pub use error::IngestError;
 pub use normalize::{normalize_for_matching, normalize_payload, split_into_parts};
 pub use pipeline::{
-    DuplicateEntry, DuplicateReason, IngestOptions, IngestPipeline, IngestReport, IngestSettings,
-    Progress, ProposalBatchReport, ProposedEntry, RejectedItem, SpaceTarget,
+    CheckedRelation, ConflictCheck, DuplicateEntry, DuplicateReason, IngestOptions, IngestPipeline,
+    IngestReport, IngestSettings, Progress, ProposalBatchReport, ProposedEntry, RejectedItem,
+    SpaceTarget,
 };
 pub use proposal::{Proposal, content_hash, document_content_hash};
 pub use queue::{IngestJob, JobState, TursoJobQueue};

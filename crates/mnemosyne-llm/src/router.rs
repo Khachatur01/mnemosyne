@@ -5,12 +5,8 @@ use crate::config::LlmConfig;
 use crate::error::LlmError;
 use crate::model::{ChatModel, ChatRequest, ChatResponse, EmbeddingModel, LlmFuture, LlmTask};
 
-const CHAT_TASKS: [LlmTask; 4] = [
-    LlmTask::Extract,
-    LlmTask::Summarize,
-    LlmTask::Sensitive,
-    LlmTask::ConflictCheck,
-];
+const CHAT_TASKS: [LlmTask; 2] = [LlmTask::Chat, LlmTask::PrivateChat];
+const EMBED_TASKS: [LlmTask; 2] = [LlmTask::Embed, LlmTask::PrivateEmbed];
 
 /// A task's models in order: each failure (an outage, an error status, a
 /// refusal, an answer cut short or malformed) passes the request to the next
@@ -53,26 +49,27 @@ impl ChatModel for FallbackChain {
     }
 }
 
-/// Resolves each task to the model configured for it.
+/// Resolves each route to the models configured for it. Routes never borrow
+/// from each other, so private text reaches only `private_*` models.
 #[derive(Default, Clone)]
 pub struct ModelRouter {
     chat_models: BTreeMap<LlmTask, Arc<dyn ChatModel>>,
-    embedder: Option<Arc<dyn EmbeddingModel>>,
+    embedders: BTreeMap<LlmTask, Arc<dyn EmbeddingModel>>,
 }
 
 impl ModelRouter {
     pub fn from_config(config: &LlmConfig) -> Result<Self, LlmError> {
         let mut router = Self::default();
+        let provider_for = |task: LlmTask, name: &str| {
+            config.providers.get(name).ok_or_else(|| {
+                LlmError::Config(format!("route `{task}` uses unknown provider `{name}`"))
+            })
+        };
         for task in CHAT_TASKS {
             let routes = config.tasks.routes(task);
             let mut models = Vec::with_capacity(routes.len());
             for route in routes {
-                let provider = config.providers.get(&route.provider).ok_or_else(|| {
-                    LlmError::Config(format!(
-                        "task `{task}` uses unknown provider `{}`",
-                        route.provider
-                    ))
-                })?;
+                let provider = provider_for(task, &route.provider)?;
                 models.push(provider.adapter.adapter().chat_model(
                     &route.provider,
                     provider,
@@ -86,20 +83,16 @@ impl ModelRouter {
             };
             router.chat_models.insert(task, model);
         }
-
-        if let Some(route) = &config.tasks.embed {
-            let provider = config.providers.get(&route.provider).ok_or_else(|| {
-                LlmError::Config(format!(
-                    "task `embed` uses unknown provider `{}`",
-                    route.provider
-                ))
-            })?;
-            let embedder =
-                provider
-                    .adapter
-                    .adapter()
-                    .embedding_model(&route.provider, provider, route)?;
-            router.embedder = Some(embedder);
+        for task in EMBED_TASKS {
+            if let Some(route) = config.tasks.routes(task).first() {
+                let provider = provider_for(task, &route.provider)?;
+                let embedder =
+                    provider
+                        .adapter
+                        .adapter()
+                        .embedding_model(&route.provider, provider, route)?;
+                router.embedders.insert(task, embedder);
+            }
         }
         Ok(router)
     }
@@ -109,28 +102,28 @@ impl ModelRouter {
         self
     }
 
-    pub fn with_embedder(mut self, embedder: Arc<dyn EmbeddingModel>) -> Self {
-        self.embedder = Some(embedder);
+    /// Sets the embedding model of `embed`.
+    pub fn with_embedder(self, embedder: Arc<dyn EmbeddingModel>) -> Self {
+        self.with_embedder_for(LlmTask::Embed, embedder)
+    }
+
+    pub fn with_embedder_for(mut self, task: LlmTask, embedder: Arc<dyn EmbeddingModel>) -> Self {
+        self.embedders.insert(task, embedder);
         self
     }
 
-    /// The chat model for `task`. Conflict checks and summaries fall back to
-    /// the extraction model; `sensitive` never falls back, so sensitive text
-    /// cannot leak to a model that was not chosen for it.
-    pub fn chat_model(&self, task: LlmTask) -> Result<Arc<dyn ChatModel>, LlmError> {
-        let fallback = match task {
-            LlmTask::ConflictCheck | LlmTask::Summarize => Some(LlmTask::Extract),
-            LlmTask::Extract | LlmTask::Sensitive | LlmTask::Embed => None,
-        };
+    /// The chat models for text from a private or an ordinary space.
+    pub fn chat_model(&self, private: bool) -> Result<Arc<dyn ChatModel>, LlmError> {
+        let task = LlmTask::chat(private);
         self.chat_models
             .get(&task)
-            .or_else(|| fallback.and_then(|fallback_task| self.chat_models.get(&fallback_task)))
             .cloned()
             .ok_or(LlmError::Unrouted(task))
     }
 
-    pub fn embedder(&self) -> Option<Arc<dyn EmbeddingModel>> {
-        self.embedder.clone()
+    /// The embedding model for a private or an ordinary space, if any.
+    pub fn embedder(&self, private: bool) -> Option<Arc<dyn EmbeddingModel>> {
+        self.embedders.get(&LlmTask::embed(private)).cloned()
     }
 }
 
@@ -141,28 +134,23 @@ mod tests {
     use crate::scripted::ScriptedChatModel;
 
     #[test]
-    fn sensitive_never_falls_back_but_conflict_check_does() {
-        let router = ModelRouter::default().with_chat_model(
-            LlmTask::Extract,
-            Arc::new(ScriptedChatModel::new("cloud", [])),
-        );
-        assert_eq!(
-            router
-                .chat_model(LlmTask::ConflictCheck)
-                .unwrap()
-                .describe(),
-            "cloud"
-        );
+    fn routes_never_borrow_from_each_other() {
+        let router = ModelRouter::default()
+            .with_chat_model(LlmTask::Chat, Arc::new(ScriptedChatModel::new("cloud", [])))
+            .with_embedder(Arc::new(crate::HashingEmbedder::new(8)));
+        assert_eq!(router.chat_model(false).unwrap().describe(), "cloud");
         assert!(matches!(
-            router.chat_model(LlmTask::Sensitive),
-            Err(LlmError::Unrouted(LlmTask::Sensitive))
+            router.chat_model(true),
+            Err(LlmError::Unrouted(LlmTask::PrivateChat))
         ));
+        assert!(router.embedder(false).is_some());
+        assert!(router.embedder(true).is_none());
     }
 
     #[tokio::test]
     async fn a_failing_model_passes_the_request_to_the_next() {
         let chain = FallbackChain {
-            task: LlmTask::Extract,
+            task: LlmTask::Chat,
             models: vec![
                 Arc::new(ScriptedChatModel::new("down", [])),
                 Arc::new(ScriptedChatModel::new("backup", ["{}".to_owned()])),
@@ -188,20 +176,41 @@ mod tests {
         let mut routes = crate::config::TaskRoutes::default();
         let two = vec![TaskRoute::new("a", "x"), TaskRoute::new("b", "y")];
         assert!(routes.set(LlmTask::Embed, two.clone()).is_err());
-        routes.set(LlmTask::Extract, two).unwrap();
-        assert_eq!(routes.routes(LlmTask::Extract).len(), 2);
+        assert!(routes.set(LlmTask::PrivateEmbed, two.clone()).is_err());
+        routes.set(LlmTask::Chat, two).unwrap();
+        assert_eq!(routes.routes(LlmTask::Chat).len(), 2);
         assert!(routes.uses_provider("b"));
-        let old: crate::config::TaskRoutes = serde_json::from_value(
-            serde_json::json!({ "extract": { "provider": "a", "model": "x" }, "summarize": null }),
-        )
-        .unwrap();
-        assert_eq!(
-            old.extract.len(),
-            1,
-            "a single route reads as a list of one"
-        );
     }
 
+    #[test]
+    fn reads_routes_saved_under_the_old_task_names() {
+        let old: crate::config::TaskRoutes = serde_json::from_value(serde_json::json!({
+            "extract": { "provider": "a", "model": "x" },
+            "conflict_check": [{ "provider": "b", "model": "y" }],
+            "sensitive": [{ "provider": "local", "model": "z" }],
+            "summarize": null,
+            "embed": { "provider": "a", "model": "e" }
+        }))
+        .unwrap();
+        assert_eq!(
+            old.chat,
+            vec![TaskRoute::new("a", "x")],
+            "a single route reads as a list of one"
+        );
+        assert_eq!(old.private_chat, vec![TaskRoute::new("local", "z")]);
+        assert_eq!(old.embed, Some(TaskRoute::new("a", "e")));
+        assert_eq!(old.private_embed, None);
+        let judge_only: crate::config::TaskRoutes = serde_json::from_value(
+            serde_json::json!({ "conflict_check": { "provider": "b", "model": "y" } }),
+        )
+        .unwrap();
+        assert_eq!(judge_only.chat, vec![TaskRoute::new("b", "y")]);
+        let saved = serde_json::to_value(&old).unwrap();
+        assert_eq!(
+            serde_json::from_value::<crate::config::TaskRoutes>(saved).unwrap(),
+            old
+        );
+    }
     #[test]
     fn rejects_mismatched_provider_capabilities() {
         let mut config = LlmConfig::default();

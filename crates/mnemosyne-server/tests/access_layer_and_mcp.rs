@@ -128,13 +128,13 @@ async fn start_test_server() -> RunningTestServer {
             SpaceConfig {
                 id: space_a_id.clone(),
                 path: space_a_path,
-                sensitive: false,
+                private: false,
                 owner_names: Vec::new(),
             },
             SpaceConfig {
                 id: space_b_id.clone(),
                 path: space_b_path,
-                sensitive: false,
+                private: false,
                 owner_names: Vec::new(),
             },
         ],

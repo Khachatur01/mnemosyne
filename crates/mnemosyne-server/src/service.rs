@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,8 +12,10 @@ use mnemosyne_core::{
 };
 use mnemosyne_index::{IndexStorage, SearchQuery, TextEmbedder, TursoIndex, normalize_link_target};
 use mnemosyne_ingest::inbox::{ARCHIVE_FOLDER, INBOX_FOLDER, keys, validate_promoted_path};
-use mnemosyne_ingest::{IndexEmbedder, IngestPipeline, Proposal, SpaceTarget, TursoJobQueue};
-use mnemosyne_llm::{ModelRouter, ProviderConfig, TaskRoute};
+use mnemosyne_ingest::{
+    ConflictCheck, IndexEmbedder, IngestPipeline, Proposal, SpaceTarget, TursoJobQueue,
+};
+use mnemosyne_llm::{LlmTask, ModelRouter, ProviderConfig, TaskRoute};
 use mnemosyne_notify::{
     CommitmentDue, DeliveryChannel, DeliveryReport, DeliverySettings, ManualReminderState,
     NotificationPreference, NotifyStorage, PreferenceSource, ScheduledEntry, TursoNotifyStore,
@@ -37,12 +39,14 @@ use crate::api_types::{
     SearchHitView, SearchRequest, SearchResponse, SessionSpaceView, SessionView, SpaceMemberView,
     WriteInboxRequest, WriteInboxResponse,
 };
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, SpaceConfig};
 use crate::error::ServerError;
 use crate::paging::Page;
 use crate::settings::{ServiceSettings, StatePaths};
 
 mod chat_link;
+mod conflict_checks;
+pub use conflict_checks::run_conflict_checker;
 mod ingest_jobs;
 pub use ingest_jobs::run_ingest_worker;
 mod reminders;
@@ -62,7 +66,7 @@ fn earliest(left: Option<DateTime<Utc>>, right: Option<DateTime<Utc>>) -> Option
 /// Per-space settings that shape ingestion.
 #[derive(Debug, Clone, Default)]
 pub struct SpaceProfile {
-    pub sensitive: bool,
+    pub private: bool,
     pub owner_names: Vec<String>,
 }
 
@@ -75,12 +79,32 @@ pub(crate) struct Runtime {
     pub(crate) spaces: BTreeMap<SpaceId, Arc<SpaceRepository>>,
     pub(crate) profiles: BTreeMap<SpaceId, SpaceProfile>,
     pub(crate) space_ids: Vec<SpaceId>,
+    /// Embedding models of the `embed` and `private_embed` routes.
     pub(crate) embedder: Option<Arc<dyn TextEmbedder>>,
+    pub(crate) private_embedder: Option<Arc<dyn TextEmbedder>>,
     pub(crate) router: ModelRouter,
     pub(crate) channels: BTreeMap<String, Arc<dyn DeliveryChannel>>,
     pub(crate) catalog: EntryTypeCatalog,
     /// Parts of the configuration that could not be put to use at startup.
     pub(crate) problems: Vec<String>,
+}
+
+impl Runtime {
+    pub(crate) fn is_private(&self, space_id: &SpaceId) -> bool {
+        self.profiles
+            .get(space_id)
+            .is_some_and(|profile| profile.private)
+    }
+
+    /// The embedding model for a space's text: a private space never uses
+    /// the ordinary one.
+    pub(crate) fn embedder_for(&self, space_id: &SpaceId) -> Option<Arc<dyn TextEmbedder>> {
+        if self.is_private(space_id) {
+            self.private_embedder.clone()
+        } else {
+            self.embedder.clone()
+        }
+    }
 }
 
 /// Core access-controlled operations shared by REST endpoints and MCP tools.
@@ -101,6 +125,8 @@ pub struct MnemosyneService {
     /// The ingest queue, and a signal that it has new work.
     pub(crate) jobs: Arc<TursoJobQueue>,
     pub(crate) job_changes: tokio::sync::Notify,
+    /// Woken when a proposal waits for the conflict judge.
+    pub(crate) conflict_checks: tokio::sync::Notify,
     /// The revision in force; changes wake whoever waits on it (the scheduler).
     revision_changes: tokio::sync::watch::Sender<i64>,
     /// When wrong link codes were last tried, to pause guessing.
@@ -370,6 +396,7 @@ impl MnemosyneService {
             reminder_changes: tokio::sync::Notify::new(),
             jobs,
             job_changes: tokio::sync::Notify::new(),
+            conflict_checks: tokio::sync::Notify::new(),
             link_failures: std::sync::Mutex::new(Vec::new()),
         };
         // Links written before the server stored them in full get upgraded
@@ -621,18 +648,39 @@ impl MnemosyneService {
             .unwrap_or_else(|| Utc::now().date_naive());
         let page = Page::new(request.offset, request.limit, DEFAULT_SEARCH_LIMIT);
 
-        // An unavailable embedder degrades search to lexical-only.
-        let query_embedding = match (
-            self.runtime().embedder.clone(),
-            request.query.trim().is_empty(),
-        ) {
-            (Some(provider), false) => provider.embed(&request.query).await.ok(),
-            _ => None,
+        // Private spaces are compared with a vector from the private model;
+        // the query goes to a model only when a space searched uses it. An
+        // unavailable embedder degrades search to lexical-only.
+        let runtime = self.runtime();
+        let private_spaces: BTreeSet<SpaceId> = authorized_spaces
+            .iter()
+            .filter(|space_id| runtime.is_private(space_id))
+            .cloned()
+            .collect();
+        let has_text = !request.query.trim().is_empty();
+        let embed_query = |embedder: &Option<Arc<dyn TextEmbedder>>, wanted: bool| {
+            let embedder = embedder.clone().filter(|_| wanted && has_text);
+            let query = request.query.clone();
+            async move {
+                match embedder {
+                    Some(provider) => provider.embed(&query).await.ok(),
+                    None => None,
+                }
+            }
         };
+        let query_embedding = embed_query(
+            &runtime.embedder,
+            private_spaces.len() < authorized_spaces.len(),
+        )
+        .await;
+        let private_query_embedding =
+            embed_query(&runtime.private_embedder, !private_spaces.is_empty()).await;
 
         let mut search_query =
             SearchQuery::new(authorized_spaces.clone(), request.query, as_of_date);
         search_query.query_embedding = query_embedding;
+        search_query.private_query_embedding = private_query_embedding;
+        search_query.private_spaces = private_spaces;
         search_query.entry_types = request.entry_types.into_iter().map(String::from).collect();
         search_query.include_inbox = request.include_inbox;
         search_query.include_archived = request.include_archived;
@@ -830,7 +878,13 @@ impl MnemosyneService {
         let target = self.space_target(&space_id, &repository);
         let report = self
             .pipeline
-            .propose_batch(&target, &principal_id, vec![proposal], &commit_message)
+            .propose_batch(
+                &target,
+                &principal_id,
+                vec![proposal],
+                &commit_message,
+                ConflictCheck::Later,
+            )
             .await?;
 
         let mut response = WriteInboxResponse {
@@ -844,6 +898,7 @@ impl MnemosyneService {
             duplicate_reason: None,
             conflicts_with: Vec::new(),
             refines: None,
+            conflict_check_pending: false,
             warnings: report.warnings,
         };
         if let Some(proposed) = report.proposed.into_iter().next() {
@@ -851,6 +906,10 @@ impl MnemosyneService {
             response.target_path = Some(proposed.target_path);
             response.conflicts_with = proposed.conflicts_with;
             response.refines = proposed.refines;
+            response.conflict_check_pending = proposed.conflict_check_pending;
+            if proposed.conflict_check_pending {
+                self.conflict_checks.notify_one();
+            }
         } else if let Some(duplicate) = report.duplicates.into_iter().next() {
             response.outcome = ProposalOutcome::Duplicate;
             response.duplicate_of = Some(duplicate.existing_path);
@@ -927,6 +986,7 @@ impl MnemosyneService {
                 extracted_by: extra_text(extra, keys::EXTRACTED_BY),
                 conflicts_with: extra_text_list(extra, keys::CONFLICTS_WITH),
                 refines: extra_text(extra, keys::REFINES),
+                conflict_check_pending: extra.contains_key(keys::CONFLICT_CHECK),
                 body: document.body,
             });
         }
@@ -1015,6 +1075,7 @@ impl MnemosyneService {
         } = review;
         self.apply_review_edits(&mut document, &edits)?;
 
+        document.frontmatter.extra.remove(keys::CONFLICT_CHECK);
         let recorded_target = document
             .frontmatter
             .extra
@@ -1103,7 +1164,7 @@ impl MnemosyneService {
 
         let mut reindex = vec![(destination_path.clone(), document)];
         reindex.extend(contested.iter().cloned());
-        let embeddings = self.embed_documents(&reindex).await;
+        let embeddings = self.embed_documents(&space_id, &reindex).await;
         repository.apply_batch(&operations, &commit_message)?;
         if destination_path != inbox_path {
             self.index.remove_entry(&space_id, &inbox_path).await?;
@@ -1138,6 +1199,7 @@ impl MnemosyneService {
         let archived_path = archived_path_for(repository, &inbox_path)?;
 
         document.frontmatter.extra.remove(keys::TARGET_PATH);
+        document.frontmatter.extra.remove(keys::CONFLICT_CHECK);
         document.frontmatter.status = Some(next_status.as_str().to_owned());
         set_text(
             &mut document.frontmatter.extra,
@@ -1146,7 +1208,7 @@ impl MnemosyneService {
         );
 
         let reindex = vec![(archived_path.clone(), document.clone())];
-        let embeddings = self.embed_documents(&reindex).await;
+        let embeddings = self.embed_documents(&space_id, &reindex).await;
         repository.apply_batch(
             &[
                 BatchOperation::Write {
@@ -1197,7 +1259,7 @@ impl MnemosyneService {
 
         document.body = self.with_full_links(&space_id, &document.body)?;
         let reindex = vec![(inbox_path.clone(), document.clone())];
-        let embeddings = self.embed_documents(&reindex).await;
+        let embeddings = self.embed_documents(&space_id, &reindex).await;
         repository.write(
             &inbox_path,
             &document,
@@ -1261,6 +1323,7 @@ impl MnemosyneService {
 
         let archived_path = archived_path_for(repository, &inbox_path)?;
         document.frontmatter.extra.remove(keys::TARGET_PATH);
+        document.frontmatter.extra.remove(keys::CONFLICT_CHECK);
         document.frontmatter.status = Some(LifecycleStatus::Archived.as_str().to_owned());
         set_text(
             &mut document.frontmatter.extra,
@@ -1277,7 +1340,7 @@ impl MnemosyneService {
             (target_path.clone(), target.clone()),
             (archived_path.clone(), document.clone()),
         ];
-        let embeddings = self.embed_documents(&reindex).await;
+        let embeddings = self.embed_documents(&space_id, &reindex).await;
         repository.apply_batch(
             &[
                 BatchOperation::Write {
@@ -1463,7 +1526,7 @@ impl MnemosyneService {
 
         if completed != previous {
             let reindex = vec![(path.clone(), document.clone())];
-            let embeddings = self.embed_documents(&reindex).await;
+            let embeddings = self.embed_documents(&space_id, &reindex).await;
             repository.write(&path, &document, &message)?;
             self.reindex(&space_id, &reindex, &embeddings).await?;
         }
@@ -2008,18 +2071,18 @@ impl MnemosyneService {
         SpaceTarget {
             space_id,
             repository,
-            sensitive: self
-                .runtime()
-                .profiles
-                .get(space_id)
-                .is_some_and(|profile| profile.sensitive),
+            private: self.runtime().is_private(space_id),
         }
     }
 
     /// Embeds documents before a commit; a failing embedder only costs the
     /// vectors (the entries stay lexically searchable until the next rebuild).
-    async fn embed_documents(&self, documents: &[(EntryPath, Document)]) -> Vec<Option<Vec<f32>>> {
-        let embedder = self.runtime().embedder.clone();
+    async fn embed_documents(
+        &self,
+        space_id: &SpaceId,
+        documents: &[(EntryPath, Document)],
+    ) -> Vec<Option<Vec<f32>>> {
+        let embedder = self.runtime().embedder_for(space_id);
         let mut embeddings = Vec::with_capacity(documents.len());
         for (_, document) in documents {
             let vector = match &embedder {
@@ -2338,10 +2401,18 @@ struct RuntimeInputs<'a> {
     strictness: Strictness,
 }
 
-/// The embedding route and its provider: when they change, stored vectors
-/// no longer match new ones and every space is indexed again.
-fn embedder_signature(settings: &ServiceSettings) -> Option<(TaskRoute, Option<ProviderConfig>)> {
-    let route = settings.llm.tasks.embed.clone()?;
+/// An embedding route and its provider: when they change, stored vectors
+/// no longer match new ones and every space using the route is indexed again.
+fn embedder_signature(
+    settings: &ServiceSettings,
+    private: bool,
+) -> Option<(TaskRoute, Option<ProviderConfig>)> {
+    let route = settings
+        .llm
+        .tasks
+        .routes(LlmTask::embed(private))
+        .first()
+        .cloned()?;
     let provider = settings.llm.providers.get(&route.provider).cloned();
     Some((route, provider))
 }
@@ -2371,12 +2442,26 @@ async fn build_runtime(
             Err(error) => return Err(ServerError::BadRequest(format!("models: {error}"))),
         },
     };
-    let embedder: Option<Arc<dyn TextEmbedder>> = router
-        .embedder()
-        .map(|model| Arc::new(IndexEmbedder::new(model)) as Arc<dyn TextEmbedder>);
-    let embedder_changed = previous.is_some_and(|previous| {
-        embedder_signature(&previous.settings) != embedder_signature(&settings)
-    });
+    let index_embedder = |private: bool| {
+        router
+            .embedder(private)
+            .map(|model| Arc::new(IndexEmbedder::new(model)) as Arc<dyn TextEmbedder>)
+    };
+    let embedder = index_embedder(false);
+    let private_embedder = index_embedder(true);
+    // A space is indexed again when its own embedding route changes, or
+    // when it moves between private and ordinary.
+    let vectors_changed = |space: &SpaceConfig| {
+        previous.is_some_and(|previous| {
+            let was_private = previous
+                .settings
+                .space(space.id.as_str())
+                .is_some_and(|old| old.private);
+            was_private != space.private
+                || embedder_signature(&previous.settings, space.private)
+                    != embedder_signature(&settings, space.private)
+        })
+    };
 
     let committer = settings.committer();
     let mut spaces = BTreeMap::new();
@@ -2414,7 +2499,7 @@ async fn build_runtime(
             },
         };
         let head_revision = repository.head_revision()?;
-        let needs_rebuild = embedder_changed
+        let needs_rebuild = vectors_changed(space)
             || match inputs.index.watermark(&space.id).await? {
                 Some(watermark) => watermark.head_revision != head_revision,
                 None => true,
@@ -2422,14 +2507,22 @@ async fn build_runtime(
         if needs_rebuild {
             inputs
                 .index
-                .rebuild_space(&space.id, &repository, embedder.as_deref())
+                .rebuild_space(
+                    &space.id,
+                    &repository,
+                    if space.private {
+                        private_embedder.as_deref()
+                    } else {
+                        embedder.as_deref()
+                    },
+                )
                 .await?;
         }
         spaces.insert(space.id.clone(), repository);
         profiles.insert(
             space.id.clone(),
             SpaceProfile {
-                sensitive: space.sensitive,
+                private: space.private,
                 owner_names: space.owner_names.clone(),
             },
         );
@@ -2462,6 +2555,7 @@ async fn build_runtime(
         spaces,
         profiles,
         embedder,
+        private_embedder,
         router,
         channels,
         problems,
@@ -2525,7 +2619,7 @@ fn existing_space_repositories(paths: &StatePaths) -> Vec<crate::config::SpaceCo
             Some(crate::config::SpaceConfig {
                 id: space_id,
                 path: paths.portable(&entry.path()),
-                sensitive: false,
+                private: false,
                 owner_names: Vec::new(),
             })
         })

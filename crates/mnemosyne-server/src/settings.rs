@@ -497,6 +497,6 @@ mod tests {
         .unwrap();
         assert_eq!(earlier.llm.providers.keys().collect::<Vec<_>>(), ["local"]);
         assert!(earlier.llm.tasks.embed.is_none());
-        assert_eq!(earlier.llm.tasks.extract[0].model, "qwen3");
+        assert_eq!(earlier.llm.tasks.chat[0].model, "qwen3");
     }
 }

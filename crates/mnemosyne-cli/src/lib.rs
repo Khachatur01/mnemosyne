@@ -143,6 +143,9 @@ pub struct CliWriteInboxResponse {
     pub conflicts_with: Vec<String>,
     #[serde(default)]
     pub refines: Option<String>,
+    /// The conflict judge looks at it shortly; the inbox shows what it finds.
+    #[serde(default)]
+    pub conflict_check_pending: bool,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -171,6 +174,8 @@ pub struct CliInboxItem {
     pub conflicts_with: Vec<String>,
     #[serde(default)]
     pub refines: Option<String>,
+    #[serde(default)]
+    pub conflict_check_pending: bool,
     pub body: String,
 }
 
@@ -287,7 +292,11 @@ pub struct CliIngestReport {
     pub rejected: Vec<CliRejectedItem>,
     #[serde(default)]
     pub warnings: Vec<String>,
-    pub commit: Option<String>,
+    #[serde(default)]
+    pub commits: Vec<String>,
+    /// How many parts were read when the job was stopped early.
+    #[serde(default)]
+    pub stopped_after: Option<usize>,
 }
 
 /// A source queued for extraction, and how far it got.
