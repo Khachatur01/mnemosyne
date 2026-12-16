@@ -4,7 +4,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use mnemosyne_server::{MnemosyneService, ServiceOptions, build_router, run_reminder_scheduler};
+use mnemosyne_server::{
+    MnemosyneService, ServiceOptions, build_router, run_ingest_worker, run_reminder_scheduler,
+};
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
@@ -63,6 +65,8 @@ async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let service = Arc::new(service);
+    // Ingest runs in the background: one job at a time, oldest first.
+    tokio::spawn(run_ingest_worker(service.clone()));
     if service.reminder_tick_period().is_some() {
         tokio::spawn(run_reminder_scheduler(service.clone()));
     }

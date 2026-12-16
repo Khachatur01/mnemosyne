@@ -45,6 +45,7 @@ The state directory holds:
 | `master.key` | The key that encrypts stored secrets (mode 0600). Back it up with the rest; without it, stored secrets must be entered again |
 | `policy.turso` | People and agents, memberships, hashed tokens, and the audit log |
 | `notify.turso` | Reminder preferences and the reminder and delivery log |
+| `jobs.turso` | The ingest queue (background extraction jobs) |
 | `index.turso` | The search index; a cache, rebuilt from the repositories when missing |
 | `raw/` | Content-addressed archive of ingested sources |
 | `spaces/<id>/` | One git repository per space (unless the admin gave a space another path) |
@@ -149,7 +150,8 @@ All endpoints except `/healthz` need `Authorization: Bearer <token>`.
 | `GET` | `/v1/spaces/{space}/entries/{path}` | Read an entry and its link neighborhood |
 | `GET` `POST` | `/v1/spaces/{space}/inbox` | List the inbox; propose an entry |
 | `POST` | `/v1/spaces/{space}/inbox/review` | `accept`, `edit`, `merge` or `reject` a proposal |
-| `POST` | `/v1/spaces/{space}/ingest` | Archive a source and extract proposals into the inbox |
+| `POST` | `/v1/spaces/{space}/ingest` | Queue a source for extraction into the inbox (202, a job) |
+| `GET` | `/v1/ingest/jobs`, `/v1/ingest/jobs/{id}` | Your ingest jobs and their progress; `DELETE` cancels |
 | `GET` | `/v1/commitments`, `/v1/spaces/{space}/commitments` | List commitments |
 | `POST` | `/v1/spaces/{space}/commitments/complete` | Mark a commitment done, or reopen it |
 | `GET` `PUT` | `/v1/notifications/preferences` | The caller's reminder settings |

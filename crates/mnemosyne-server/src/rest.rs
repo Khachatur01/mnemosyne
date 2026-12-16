@@ -16,12 +16,12 @@ use crate::admin::{
 };
 use crate::api_types::{
     CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse, EntryView,
-    IngestRequest, IngestResponse, LinkCodeView, LinkedAccountView, ListCommitmentsResponse,
-    ListInboxResponse, ListRemindersResponse, NotificationPreferenceUpdate,
-    NotificationPreferenceView, PageQuery, ProposalOutcome, RedeemLinkCodeRequest,
-    RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse, SearchRequest, SearchResponse,
-    SessionView, SetReminderRequest, SetReminderView, SnoozeRequest, UnlinkView,
-    UpcomingRemindersResponse, WriteInboxRequest, WriteInboxResponse,
+    IngestJobView, IngestJobsQuery, IngestJobsResponse, IngestRequest, LinkCodeView,
+    LinkedAccountView, ListCommitmentsResponse, ListInboxResponse, ListRemindersResponse,
+    NotificationPreferenceUpdate, NotificationPreferenceView, PageQuery, ProposalOutcome,
+    RedeemLinkCodeRequest, RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse,
+    SearchRequest, SearchResponse, SessionView, SetReminderRequest, SetReminderView, SnoozeRequest,
+    UnlinkView, UpcomingRemindersResponse, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphQueryParams, GraphView};
@@ -97,6 +97,11 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
             post(handle_review_inbox),
         )
         .route("/v1/spaces/{space_id}/ingest", post(handle_ingest))
+        .route("/v1/ingest/jobs", get(handle_ingest_jobs))
+        .route(
+            "/v1/ingest/jobs/{job_id}",
+            get(handle_ingest_job).delete(handle_cancel_ingest_job),
+        )
         .route("/v1/graph", get(handle_graph))
         .route("/v1/commitments", get(handle_list_commitments))
         .route(
@@ -194,10 +199,37 @@ async fn handle_ingest(
     headers: HeaderMap,
     Path(space_id): Path<String>,
     ApiJson(request): ApiJson<IngestRequest>,
-) -> Result<Json<IngestResponse>, ServerError> {
+) -> Result<(StatusCode, Json<IngestJobView>), ServerError> {
     let token = extract_bearer_token(&headers);
-    let response = service.ingest(token, &space_id, request).await?;
-    Ok(Json(response))
+    let job = service.ingest(token, &space_id, request).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn handle_ingest_jobs(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiQuery(query): ApiQuery<IngestJobsQuery>,
+) -> Result<Json<IngestJobsResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.ingest_jobs(token, query).await?))
+}
+
+async fn handle_ingest_job(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Json<IngestJobView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.ingest_job(token, &job_id).await?))
+}
+
+async fn handle_cancel_ingest_job(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Json<IngestJobView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.cancel_ingest_job(token, &job_id).await?))
 }
 
 async fn handle_list_inbox(

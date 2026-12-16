@@ -12,9 +12,7 @@ use mnemosyne_core::{
 };
 use mnemosyne_index::{IndexStorage, SearchQuery, TextEmbedder, TursoIndex, normalize_link_target};
 use mnemosyne_ingest::inbox::{ARCHIVE_FOLDER, INBOX_FOLDER, keys, validate_promoted_path};
-use mnemosyne_ingest::{
-    IndexEmbedder, IngestOptions, IngestPipeline, Proposal, SourceInput, SpaceTarget,
-};
+use mnemosyne_ingest::{IndexEmbedder, IngestPipeline, Proposal, SpaceTarget, TursoJobQueue};
 use mnemosyne_llm::{ModelRouter, ProviderConfig, TaskRoute};
 use mnemosyne_notify::{
     CommitmentDue, DeliveryChannel, DeliveryReport, DeliverySettings, ManualReminderState,
@@ -32,8 +30,8 @@ use serde_yaml_ng::Value as YamlValue;
 
 use crate::api_types::{
     CommitmentChange, CommitmentView, CompleteCommitmentRequest, CompleteCommitmentResponse,
-    DEFAULT_PAGE_SIZE, EntryEdits, EntryView, InboxItemView, IngestRequest, IngestResponse,
-    ListCommitmentsOptions, ListCommitmentsResponse, ListInboxResponse, ListRemindersResponse,
+    DEFAULT_PAGE_SIZE, EntryEdits, EntryView, InboxItemView, ListCommitmentsOptions,
+    ListCommitmentsResponse, ListInboxResponse, ListRemindersResponse,
     NotificationPreferenceUpdate, NotificationPreferenceView, PageQuery, PreferenceOrigin,
     ProposalOutcome, RemindersQueryParams, ReviewAction, ReviewInboxRequest, ReviewInboxResponse,
     SearchHitView, SearchRequest, SearchResponse, SessionSpaceView, SessionView, SpaceMemberView,
@@ -45,6 +43,8 @@ use crate::paging::Page;
 use crate::settings::{ServiceSettings, StatePaths};
 
 mod chat_link;
+mod ingest_jobs;
+pub use ingest_jobs::run_ingest_worker;
 mod reminders;
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
@@ -98,6 +98,9 @@ pub struct MnemosyneService {
     /// Woken when a set reminder is added, changed or cancelled, so the
     /// scheduler can wake for it on time.
     pub(crate) reminder_changes: tokio::sync::Notify,
+    /// The ingest queue, and a signal that it has new work.
+    pub(crate) jobs: Arc<TursoJobQueue>,
+    pub(crate) job_changes: tokio::sync::Notify,
     /// The revision in force; changes wake whoever waits on it (the scheduler).
     revision_changes: tokio::sync::watch::Sender<i64>,
     /// When wrong link codes were last tried, to pause guessing.
@@ -245,6 +248,13 @@ impl MnemosyneService {
         let index_store: Arc<dyn IndexStorage> = Arc::new(TursoIndex::open(&paths.index_db).await?);
         index_store.migrate().await?;
 
+        let jobs = Arc::new(TursoJobQueue::open(&paths.jobs_db).await?);
+        // Jobs running when the server stopped start again from the top.
+        let interrupted = jobs.requeue_interrupted().await?;
+        if interrupted > 0 {
+            eprintln!("ingest: {interrupted} interrupted jobs queued again");
+        }
+
         let notify_store: Option<Arc<dyn NotifyStorage>> = match &paths.notify_db {
             Some(path) => {
                 let store = TursoNotifyStore::open(path).await?;
@@ -358,6 +368,8 @@ impl MnemosyneService {
             runtime: std::sync::RwLock::new(Arc::new(runtime)),
             reconfigure_lock: tokio::sync::Mutex::new(()),
             reminder_changes: tokio::sync::Notify::new(),
+            jobs,
+            job_changes: tokio::sync::Notify::new(),
             link_failures: std::sync::Mutex::new(Vec::new()),
         };
         // Links written before the server stored them in full get upgraded
@@ -845,55 +857,6 @@ impl MnemosyneService {
             response.duplicate_reason = Some(duplicate.reason);
         }
         Ok(response)
-    }
-
-    /// Archives a raw source and extracts proposals from it into the inbox.
-    pub async fn ingest(
-        &self,
-        raw_token: Option<&str>,
-        raw_space_id: &str,
-        request: IngestRequest,
-    ) -> Result<IngestResponse, ServerError> {
-        let space_id = SpaceId::new(raw_space_id)?;
-        let source_kind = request.source_kind.to_string();
-        let source_reference = request.source_reference.to_string();
-        let audit_target = format!("ingest:{source_kind}:{source_reference}");
-        let authenticated = self
-            .authorize(raw_token, &space_id, Operation::WriteInbox, &audit_target)
-            .await?;
-        let repository = self.require_space(&space_id)?;
-        let profile = self
-            .runtime()
-            .profiles
-            .get(&space_id)
-            .cloned()
-            .unwrap_or_default();
-        let owner_names = if request.owner_names.is_empty() {
-            profile.owner_names
-        } else {
-            request.owner_names.into_iter().map(String::from).collect()
-        };
-
-        let source = SourceInput {
-            source_kind,
-            source_reference,
-            format: request.format,
-            payload: request.content.into_string().into_bytes(),
-            captured_at: request.captured_at.unwrap_or_else(Utc::now),
-        };
-        let report = self
-            .pipeline
-            .ingest_source(
-                &self.space_target(&space_id, &repository),
-                &authenticated.principal.principal_id,
-                source,
-                &IngestOptions {
-                    owner_names,
-                    force: request.force,
-                },
-            )
-            .await?;
-        Ok(IngestResponse { space_id, report })
     }
 
     pub async fn list_inbox(

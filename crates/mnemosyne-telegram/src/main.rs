@@ -9,6 +9,8 @@ use mnemosyne_telegram::{Bot, BotState, HttpTelegram, push_router};
 use tokio::net::TcpListener;
 
 const POLL_TIMEOUT_SECONDS: u64 = 30;
+/// The long poll while some chat waits for a message to be read.
+const PENDING_POLL_SECONDS: u64 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
@@ -98,7 +100,13 @@ async fn run(args: BotArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let polling = async {
         loop {
-            if let Err(error) = bot.poll_once(POLL_TIMEOUT_SECONDS).await {
+            // While a message is being read, poll briefly to answer soon after.
+            let timeout = if bot.waits_for_ingests() {
+                PENDING_POLL_SECONDS
+            } else {
+                POLL_TIMEOUT_SECONDS
+            };
+            if let Err(error) = bot.poll_once(timeout).await {
                 eprintln!("mnemosyne-telegram: {error}");
                 tokio::time::sleep(RETRY_DELAY).await;
             }

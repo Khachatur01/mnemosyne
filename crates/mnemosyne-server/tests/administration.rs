@@ -1065,8 +1065,14 @@ async fn a_task_falls_back_to_the_next_model_in_its_list() {
             json!({ "source_kind": "note", "source_reference": "fallback-test", "content": "We decided to take the train." }),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{report}");
-    assert_eq!(report["extracted_by"], "backup/fake-chat");
+    assert_eq!(status, StatusCode::ACCEPTED, "{report}");
+    server.service.process_ingest_queue().await.unwrap();
+    let job_id = report["job_id"].as_str().unwrap();
+    let (_, job) = server
+        .get(&admin, &format!("/v1/ingest/jobs/{job_id}"))
+        .await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["report"]["extracted_by"], "backup/fake-chat");
 
     // A provider still listed as a fallback stays.
     let (status, _) = server
@@ -1658,5 +1664,99 @@ async fn the_scheduler_wakes_at_the_delivery_time_for_commitments() {
     assert_eq!(
         report.next_wake,
         Some(Utc.with_ymd_and_hms(2030, 5, 7, 5, 0, 0).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn ingest_runs_in_the_background_and_can_be_cancelled() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    server
+        .act_ok(&admin, json!({ "action": "put_space", "space_id": "home" }))
+        .await;
+    let model_url = fake_embedding_server().await;
+    server
+        .act_ok(&admin, json!({ "action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": model_url }))
+        .await;
+    server
+        .act_ok(&admin, json!({ "action": "route_task", "task": "extract", "routes": [{ "provider": "local", "model": "fake-chat" }] }))
+        .await;
+    let submit = |reference: &'static str| {
+        let server = &server;
+        let admin = admin.clone();
+        async move {
+            let (status, job) = server
+                .post(
+                    &admin,
+                    "/v1/spaces/home/ingest",
+                    json!({ "source_kind": "note", "source_reference": reference, "content": "We decided to take the train." }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+            job["job_id"].as_str().unwrap().to_owned()
+        }
+    };
+
+    // A queued job can be cancelled before the worker gets to it.
+    let cancelled = submit("first").await;
+    let response = server
+        .http
+        .delete(format!("{}/v1/ingest/jobs/{cancelled}", server.base_url))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, job) = server
+        .get(&admin, &format!("/v1/ingest/jobs/{cancelled}"))
+        .await;
+    assert_eq!(job["state"], "cancelled");
+    let response = server
+        .http
+        .delete(format!("{}/v1/ingest/jobs/{cancelled}", server.base_url))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT, "already finished");
+
+    // The worker, as the server runs it, finishes the next one on its own.
+    tokio::spawn(mnemosyne_server::run_ingest_worker(server.service.clone()));
+    let job_id = submit("second").await;
+    let mut state = Value::Null;
+    for _ in 0..100 {
+        let (_, job) = server
+            .get(&admin, &format!("/v1/ingest/jobs/{job_id}"))
+            .await;
+        state = job["state"].clone();
+        if state == "done" {
+            assert_eq!(job["report"]["extracted_by"], "local/fake-chat");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(state, "done");
+    let (_, jobs) = server.get(&admin, "/v1/ingest/jobs?space=home").await;
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 2);
+    assert_eq!(jobs["jobs"][0]["job_id"], job_id.as_str(), "newest first");
+
+    // Someone else's job does not exist for you.
+    server
+        .act_ok(&admin, json!({ "action": "put_principal", "principal_id": "anna", "display_name": "Anna", "kind": "user" }))
+        .await;
+    server
+        .act_ok(&admin, json!({ "action": "set_membership", "space_id": "home", "principal_id": "anna", "role": "editor" }))
+        .await;
+    let issued = server
+        .act_ok(&admin, json!({ "action": "issue_token", "principal_id": "anna", "all_spaces": true, "operations": ["write_inbox"] }))
+        .await;
+    let anna = issued["issued_token"]["secret"].as_str().unwrap();
+    assert_eq!(
+        server
+            .get(anna, &format!("/v1/ingest/jobs/{job_id}"))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
     );
 }

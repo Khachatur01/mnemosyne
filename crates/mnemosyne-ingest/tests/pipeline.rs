@@ -164,6 +164,7 @@ async fn ingests_a_transcript_into_one_verified_inbox_commit() {
     let options = IngestOptions {
         owner_names: vec!["Khachatur".to_owned()],
         force: false,
+        progress: None,
     };
 
     let report = fixture
@@ -464,4 +465,56 @@ async fn refuses_secrets_unusable_answers_and_unrouted_sensitive_spaces() {
     // Nothing reached the archive for the refused sensitive source.
     let content_id = mnemosyne_store::RawContentId::from_bytes(&other_source.payload);
     assert!(!fixture.archive.exists(&content_id));
+}
+
+#[tokio::test]
+async fn progress_is_reported_per_part_and_can_stop_an_ingest() {
+    use std::sync::{Arc, Mutex};
+    let fixture = fixture(&[]).await;
+    fixture.extractor.push_answer(extraction_answer());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    let options = IngestOptions {
+        progress: Some(mnemosyne_ingest::Progress(Arc::new(move |done, total| {
+            recorder.lock().unwrap().push((done, total));
+            Box::pin(async { true })
+        }))),
+        ..IngestOptions::default()
+    };
+    fixture
+        .pipeline
+        .ingest_source(&fixture.target(), "alice", transcript_source(), &options)
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().as_slice(), [(0, 1)]);
+
+    let stop = IngestOptions {
+        progress: Some(mnemosyne_ingest::Progress(Arc::new(|_, _| {
+            Box::pin(async { false })
+        }))),
+        force: true,
+        ..IngestOptions::default()
+    };
+    let stopped = fixture
+        .pipeline
+        .ingest_source(&fixture.target(), "alice", transcript_source(), &stop)
+        .await;
+    assert!(
+        matches!(stopped, Err(IngestError::Cancelled)),
+        "{stopped:?}"
+    );
+
+    // The quick check refuses what ingest would refuse, without a model.
+    let pipeline = &fixture.pipeline;
+    assert_eq!(
+        pipeline.check_source(false, &transcript_source()).unwrap(),
+        1
+    );
+    let mut leaky = transcript_source();
+    leaky.payload = b"token: ghp_0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
+    assert!(pipeline.check_source(false, &leaky).is_err());
+    assert!(
+        pipeline.check_source(true, &transcript_source()).is_err(),
+        "no sensitive model is routed"
+    );
 }

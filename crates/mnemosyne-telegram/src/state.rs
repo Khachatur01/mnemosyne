@@ -100,6 +100,17 @@ struct StateData {
     next_update_id: i64,
     #[serde(default)]
     chats: BTreeMap<i64, LinkedChat>,
+    /// Ingest jobs whose result a chat is waiting for.
+    #[serde(default)]
+    pending_ingests: Vec<PendingIngest>,
+}
+
+/// A message being read in the background; its chat hears the result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingIngest {
+    pub chat_id: i64,
+    pub space: String,
+    pub job_id: String,
 }
 
 pub struct BotState {
@@ -215,6 +226,23 @@ impl BotState {
         if let Some(chat) = data.chats.get_mut(&chat_id) {
             chat.actions.retain(|entry| entry.id != id);
         }
+        self.save(&data)
+    }
+
+    pub fn add_pending_ingest(&self, pending: PendingIngest) -> Result<(), StateError> {
+        let mut data = self.lock();
+        data.pending_ingests.push(pending);
+        self.save(&data)
+    }
+
+    pub fn pending_ingests(&self) -> Vec<PendingIngest> {
+        self.lock().pending_ingests.clone()
+    }
+
+    pub fn forget_pending_ingest(&self, job_id: &str) -> Result<(), StateError> {
+        let mut data = self.lock();
+        data.pending_ingests
+            .retain(|pending| pending.job_id != job_id);
         self.save(&data)
     }
 

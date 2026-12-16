@@ -419,13 +419,6 @@ pub struct IngestRequest {
     pub force: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IngestResponse {
-    pub space_id: SpaceId,
-    #[serde(flatten)]
-    pub report: IngestReport,
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CommitmentsQueryParams {
     /// Optional single space or comma-separated list of space IDs.
@@ -1030,5 +1023,48 @@ pub struct UpcomingReminder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpcomingRemindersResponse {
     pub reminders: Vec<UpcomingReminder>,
+    pub page: PageInfo,
+}
+
+// ---------------------------------------------------------------------------
+// Ingest jobs
+
+/// A source queued for extraction, and how far it got.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestJobView {
+    pub job_id: String,
+    pub space_id: SpaceId,
+    /// `queued`, `running`, `done`, `failed` or `cancelled`.
+    pub state: String,
+    pub source_kind: String,
+    pub source_reference: String,
+    pub parts_done: usize,
+    pub parts_total: usize,
+    /// A running job was asked to stop; it does after its current part.
+    pub cancel_requested: bool,
+    /// What extraction proposed, once done.
+    pub report: Option<IngestReport>,
+    /// Why it failed.
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Which of your ingest jobs to list.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestJobsQuery {
+    #[serde(default)]
+    pub space: Option<SpaceId>,
+    #[serde(default)]
+    pub limit: Option<PageSize>,
+    #[serde(default)]
+    pub offset: Option<PageOffset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestJobsResponse {
+    pub jobs: Vec<IngestJobView>,
     pub page: PageInfo,
 }

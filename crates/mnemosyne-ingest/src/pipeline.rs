@@ -104,6 +104,22 @@ pub struct IngestOptions {
     pub owner_names: Vec<String>,
     /// Extract again even if entries already cite this raw payload.
     pub force: bool,
+    /// Told before each part how many are done; answering `false` stops the
+    /// ingest there (`IngestError::Cancelled`).
+    pub progress: Option<Progress>,
+}
+
+/// What a progress hook answers: whether to go on.
+pub type ProgressAnswer = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
+/// A progress hook: `(parts_done, parts_total)` in, whether to go on out.
+#[derive(Clone)]
+pub struct Progress(pub std::sync::Arc<dyn Fn(usize, usize) -> ProgressAnswer + Send + Sync>);
+
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Progress(..)")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -257,13 +273,35 @@ impl IngestPipeline {
             .clone()
     }
 
-    pub async fn ingest_source(
+    /// Checks a source as `ingest_source` would, without a model: size,
+    /// text, secrets, number of parts, an archive, extractable types and a
+    /// routed model. Returns the number of parts. Lets a queue refuse a
+    /// source at once instead of failing it later.
+    pub fn check_source(
         &self,
-        target: &SpaceTarget<'_>,
-        author: &str,
-        source: SourceInput,
-        options: &IngestOptions,
-    ) -> Result<IngestReport, IngestError> {
+        sensitive: bool,
+        source: &SourceInput,
+    ) -> Result<usize, IngestError> {
+        let parts = self.source_parts(source)?;
+        self.raw_archive.as_ref().ok_or_else(|| {
+            IngestError::NotConfigured("`raw_archive_path` is not set".to_owned())
+        })?;
+        if self.entry_types().extractable().next().is_none() {
+            return Err(IngestError::NotConfigured(
+                "no entry type may be extracted; mark one as extractable".to_owned(),
+            ));
+        }
+        self.router().chat_model(if sensitive {
+            LlmTask::Sensitive
+        } else {
+            LlmTask::Extract
+        })?;
+        Ok(parts.len())
+    }
+
+    /// The source's text split into parts, after the checks every source
+    /// must pass.
+    fn source_parts(&self, source: &SourceInput) -> Result<Vec<String>, IngestError> {
         if source.payload.len() > self.settings().max_source_bytes.get() {
             return Err(IngestError::InvalidSource(format!(
                 "source is {} bytes; the limit is {}",
@@ -288,6 +326,17 @@ impl IngestPipeline {
                 self.settings().max_parts.get()
             )));
         }
+        Ok(parts)
+    }
+
+    pub async fn ingest_source(
+        &self,
+        target: &SpaceTarget<'_>,
+        author: &str,
+        source: SourceInput,
+        options: &IngestOptions,
+    ) -> Result<IngestReport, IngestError> {
+        let parts = self.source_parts(&source)?;
         let archive = self.raw_archive.as_ref().ok_or_else(|| {
             IngestError::NotConfigured("`raw_archive_path` is not set".to_owned())
         })?;
@@ -348,6 +397,11 @@ impl IngestPipeline {
             .collect();
         let mut proposals = Vec::new();
         for (part_index, part_text) in parts.iter().enumerate() {
+            if let Some(progress) = &options.progress
+                && !(progress.0)(part_index, parts.len()).await
+            {
+                return Err(IngestError::Cancelled);
+            }
             let request = extraction_request(&ExtractionContext {
                 entry_types: &extractable,
                 owner_names: &options.owner_names,

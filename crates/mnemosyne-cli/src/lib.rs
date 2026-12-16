@@ -276,8 +276,7 @@ pub struct CliRejectedItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CliIngestResponse {
-    pub space_id: SpaceId,
+pub struct CliIngestReport {
     pub raw_content_id: String,
     pub raw_already_archived: bool,
     pub already_ingested: bool,
@@ -289,6 +288,39 @@ pub struct CliIngestResponse {
     #[serde(default)]
     pub warnings: Vec<String>,
     pub commit: Option<String>,
+}
+
+/// A source queued for extraction, and how far it got.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliIngestJob {
+    pub job_id: String,
+    pub space_id: SpaceId,
+    /// `queued`, `running`, `done`, `failed` or `cancelled`.
+    pub state: String,
+    pub source_kind: String,
+    pub source_reference: String,
+    pub parts_done: usize,
+    pub parts_total: usize,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    pub report: Option<CliIngestReport>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+impl CliIngestJob {
+    pub fn is_finished(&self) -> bool {
+        matches!(self.state.as_str(), "done" | "failed" | "cancelled")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliIngestJobs {
+    pub jobs: Vec<CliIngestJob>,
+    #[serde(default)]
+    pub page: Option<CliPageInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,11 +610,12 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
+    /// Queues a source for extraction; returns the job at once.
     pub async fn ingest(
         &self,
         space: &SpaceId,
         request: &CliIngestRequest,
-    ) -> Result<CliIngestResponse, CliError> {
+    ) -> Result<CliIngestJob, CliError> {
         let endpoint = format!("{}/v1/spaces/{space}/ingest", self.base_url);
         let response = self
             .http
@@ -873,6 +906,48 @@ impl MnemosyneRestClient {
             .post(format!("{}/v1/reminders/{event_id}/done", self.base_url))
             .bearer_auth(&self.bearer_token)
             .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Your ingest jobs, newest first.
+    pub async fn ingest_jobs(
+        &self,
+        space: Option<&SpaceId>,
+        page: CliPage,
+    ) -> Result<CliIngestJobs, CliError> {
+        let mut query_pairs = Vec::new();
+        if let Some(space) = space {
+            query_pairs.push(("space", space.to_string()));
+        }
+        page.add_to(&mut query_pairs);
+        let response = self
+            .http
+            .get(format!("{}/v1/ingest/jobs", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .query(&query_pairs)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn ingest_job(&self, job_id: &str) -> Result<CliIngestJob, CliError> {
+        let response = self
+            .http
+            .get(format!("{}/v1/ingest/jobs/{job_id}", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Cancels a queued job, or stops a running one after its current part.
+    pub async fn cancel_ingest_job(&self, job_id: &str) -> Result<CliIngestJob, CliError> {
+        let response = self
+            .http
+            .delete(format!("{}/v1/ingest/jobs/{job_id}", self.base_url))
+            .bearer_auth(&self.bearer_token)
             .send()
             .await?;
         decode_json_response(response).await

@@ -377,9 +377,18 @@ async fn a_linked_chat_captures_reviews_and_completes() {
         .say(ALICE_CHAT, "I always want a window seat.")
         .await;
     assert!(
+        answers[0].text.starts_with("Reading it for private"),
+        "{answers:?}"
+    );
+    // The server's worker reads it; the bot's next pass tells the chat.
+    harness.service.process_ingest_queue().await.unwrap();
+    harness.bot.poll_once(0).await.unwrap();
+    let answers = harness.telegram.take_sent();
+    assert!(
         answers[0].text.contains("Captured in private"),
         "{answers:?}"
     );
+    assert!(!harness.bot.waits_for_ingests());
     assert!(answers[0].text.contains("Window seat"));
     assert_eq!(
         harness.extractor.requests().len(),

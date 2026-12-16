@@ -215,7 +215,9 @@ mnemosyne-cli inbox reject private inbox/noise.md
 
 Ingesting turns raw material (notes, an email, a document, a chat export) into proposed entries. It needs `write_inbox` and a model routed to the **extract** task (see [Models](#models)); without one the server answers "not configured".
 
-In the web UI, open **Ingest**, choose one or more files (each is ingested on its own, with its format guessed from the name and changeable) or paste text, and press **Extract**. Each source gets its own report. From the CLI:
+Ingest runs in the background. Submitting checks the source at once (size, format, secrets, number of parts, a model routed) and queues it; a worker reads queued sources one at a time, oldest first, and the request returns straight away with a **job**. A job is `queued`, `running` (with progress in parts), then `done` (with its report), `failed` (with the reason) or `cancelled`. A queued job can be cancelled; a running one stops after the part it is on. Jobs survive a restart: one that was running starts again. Finished jobs are kept for 90 days, and each person sees only their own.
+
+In the web UI, open **Ingest**, choose one or more files (each becomes its own job, with its format guessed from the name and changeable) or paste text, and press **Extract**. **Your ingest jobs** below follows them while the page is open; you can leave and come back. From the CLI:
 
 ```bash
 mnemosyne-cli ingest --space private meeting-notes.txt
@@ -223,6 +225,9 @@ mnemosyne-cli ingest --space private --format markdown journal.md
 mnemosyne-cli ingest --space private --format chat-json export.json --owner Khachatur --owner Kh
 mnemosyne-cli ingest --space private letter.txt --captured-at 2026-11-02T10:00:00Z
 cat email.txt | mnemosyne-cli ingest --space private --source-kind email --source-reference "inbox/2026-12-14"
+mnemosyne-cli ingest-jobs                     # yours, newest first
+mnemosyne-cli ingest-job 3f988cc7a87a601e     # one job, with its report when done
+mnemosyne-cli cancel-ingest 3f988cc7a87a601e
 ```
 
 **When it was written.** Give the time the material was written (web UI **Written at**, `--captured-at`, `captured_at`) when it is not today, so that words like "tomorrow" in it become the right dates.
@@ -416,7 +421,8 @@ Other MCP clients take the same URL and header, often as JSON:
 | `search` | Search entries | `search` |
 | `read` | Read an entry and its links | `read` |
 | `remember` | Propose an entry (goes to the inbox, attributed `ai-inferred`) | `write_inbox` |
-| `ingest` | Propose entries from a text or transcript | `write_inbox`, an extract model |
+| `ingest` | Queue a text or transcript for extraction; returns a job at once | `write_inbox`, an extract model |
+| `ingest_jobs`, `ingest_job`, `cancel_ingest_job` | Follow, read and cancel your ingest jobs | `write_inbox` |
 | `graph` | Entries and the wikilinks between them | `read` |
 | `list_commitments` | List commitments | `list_commitments` |
 | `complete_commitment` | Mark a commitment done | `update_commitment` (not in `agent-only`) |
@@ -697,6 +703,7 @@ Everything lives in the state directory, `/var/lib/mnemosyne` on the NixOS host:
 | `master.key` | Key for the stored secrets | Yes, keep it private |
 | `policy.turso` | People, memberships, token hashes, audit log | Yes |
 | `notify.turso` | Reminder settings and the reminder log | Yes |
+| `jobs.turso` | The ingest queue: sources waiting to be read, and finished jobs for 90 days | Yes, to keep queued work |
 | `raw/` | Archived originals of ingested sources | Yes |
 | `admin.token` | The first admin's token | Optional |
 | `index.turso` | Search index | No: rebuilt from the repositories |
@@ -781,7 +788,10 @@ All endpoints except `/healthz` need `Authorization: Bearer <token>`. Every list
 | `GET` | `/v1/spaces/{space}/inbox` | | List the inbox |
 | `POST` | `/v1/spaces/{space}/inbox` | `entry_type`, `title`, `body`, `attribution`, `sources`, `target_path`, `stale_after`, `due`, `assignee`, `extra` | Propose an entry (201, or 200 with `outcome: duplicate`) |
 | `POST` | `/v1/spaces/{space}/inbox/review` | `inbox_path`, `decision`, and only what that decision takes: `accept`/`edit`: `destination_path`, `title`, `body`, `entry_type`, `stale_after` (an edit changes at least one); `merge`: `merge_into`, `body`; `reject`: nothing | Review a proposal |
-| `POST` | `/v1/spaces/{space}/ingest` | `source_kind`, `source_reference`, `format`, `content`, `captured_at`, `owner_names`, `force` | Ingest a source |
+| `POST` | `/v1/spaces/{space}/ingest` | `source_kind`, `source_reference`, `format`, `content`, `captured_at`, `owner_names`, `force` | Queue a source; answers 202 with the job |
+| `GET` | `/v1/ingest/jobs` | `space?`, `limit`, `offset` | Your ingest jobs, newest first |
+| `GET` | `/v1/ingest/jobs/{job_id}` | | One job: state, progress, report or error |
+| `DELETE` | `/v1/ingest/jobs/{job_id}` | | Cancel a queued job, or stop a running one after its part |
 | `GET` | `/v1/graph` | `spaces` (comma-separated), `include_inbox`, `include_archived` | The knowledge graph: `nodes` (`id` is `space:path`; `missing` for links to nothing), `edges`, `truncated` past 5000 nodes |
 | `GET` | `/v1/commitments` | `spaces` (comma-separated), `include_inbox`, `include_archived`, `include_completed`, `limit` | List commitments |
 | `GET` | `/v1/spaces/{space}/commitments` | as above | List one space's commitments |
@@ -850,7 +860,8 @@ List commands (`search`, `inbox list`, `commitments`, `reminders`, `admin histor
 | `mnemosyne-cli search <query> [--space S]… [--type T]… [--include-inbox] [--include-archived] [--as-of D] [--limit N]` | Search |
 | `mnemosyne-cli read <space> <path>` | Read an entry |
 | `mnemosyne-cli remember --space S --type T --title … --body … [--attribution A] [--source X]… [--target-path P] [--stale-after D] [--due D] [--assignee WHO] [--extra KEY=VALUE]…` | Propose an entry |
-| `mnemosyne-cli ingest --space S [FILE or -] [--format text\|markdown\|chat-json] [--owner NAME]… [--source-kind K] [--source-reference R] [--captured-at TIME] [--force]` | Ingest a source |
+| `mnemosyne-cli ingest --space S [FILE or -] [--format text\|markdown\|chat-json] [--owner NAME]… [--source-kind K] [--source-reference R] [--captured-at TIME] [--force]` | Queue a source; prints the job id |
+| `mnemosyne-cli ingest-jobs [--space S]`, `ingest-job ID`, `cancel-ingest ID` | Follow, read and cancel your ingest jobs |
 | `mnemosyne-cli inbox list <space>` | List the inbox |
 | `mnemosyne-cli inbox accept <space> <inbox-path> [--destination P] [--title …] [--body …] [--type T] [--stale-after D]` | Accept, optionally with edits |
 | `mnemosyne-cli inbox edit <space> <inbox-path> [same options]` | Edit, keep in the inbox |

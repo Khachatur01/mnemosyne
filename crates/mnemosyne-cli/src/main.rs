@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use mnemosyne_cli::{
-    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliError, CliIngestRequest,
+    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliError, CliIngestJob, CliIngestRequest,
     CliNotificationPreferenceUpdate, CliNotificationPreferenceView, CliPage, CliProposalOutcome,
     CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliSourceFormat,
     CliWriteInboxRequest, MnemosyneRestClient,
@@ -62,6 +62,60 @@ impl From<PageArgs> for CliPage {
             limit: page.limit,
             offset: page.offset,
         }
+    }
+}
+
+/// A job's state, and its report once done.
+fn print_ingest_job(job: &CliIngestJob) {
+    println!(
+        "Job {} into `{}`: {} ({}/{} parts)",
+        job.job_id, job.space_id, job.state, job.parts_done, job.parts_total
+    );
+    if let Some(error) = &job.error {
+        println!("! {error}");
+    }
+    let Some(report) = &job.report else {
+        return;
+    };
+    if report.already_ingested {
+        println!(
+            "Already ingested (raw {}); ingest with --force to extract again.",
+            report.raw_content_id
+        );
+        return;
+    }
+    println!(
+        "Extracted with {}: {} proposed, {} duplicate(s), {} rejected",
+        report.extracted_by.as_deref().unwrap_or("no model"),
+        report.proposed.len(),
+        report.duplicates.len(),
+        report.rejected.len()
+    );
+    for entry in &report.proposed {
+        println!(
+            "- `{}` ({}): {}",
+            entry.inbox_path, entry.entry_type, entry.title
+        );
+        for path in &entry.conflicts_with {
+            println!("    contradicts `{path}`");
+        }
+    }
+    for duplicate in &report.duplicates {
+        println!(
+            "= {} (already in `{}`, {})",
+            duplicate.title, duplicate.existing_path, duplicate.reason
+        );
+    }
+    for rejected in &report.rejected {
+        println!(
+            "x part {}: {} ({})",
+            rejected.part,
+            rejected.title.as_deref().unwrap_or("whole answer"),
+            rejected.reason
+        );
+    }
+    for warning in &report.warnings {
+        println!("! {warning}");
     }
 }
 
@@ -126,7 +180,7 @@ enum Command {
         extra: Vec<(String, serde_json::Value)>,
     },
 
-    /// Archive a file (or stdin) and extract proposed entries into the inbox.
+    /// Queue a file (or stdin) for extraction into the inbox; returns at once.
     Ingest {
         #[arg(long)]
         space: SpaceId,
@@ -194,6 +248,21 @@ enum Command {
         #[arg(long)]
         include_archived: bool,
     },
+
+    /// Your ingest jobs, newest first.
+    IngestJobs {
+        /// Only jobs for this space.
+        #[arg(long)]
+        space: Option<SpaceId>,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+
+    /// One ingest job: its state, progress and, when done, the report.
+    IngestJob { job_id: String },
+
+    /// Cancel a queued ingest job, or stop a running one after its current part.
+    CancelIngest { job_id: String },
 
     /// Set a reminder for yourself: after a wait, at a time, or on a schedule.
     Remind {
@@ -578,7 +647,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     .unwrap_or_else(|| file.display().to_string()),
                 _ => "stdin".to_owned(),
             });
-            let response = client
+            let job = client
                 .ingest(
                     &space,
                     &CliIngestRequest {
@@ -593,48 +662,52 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 )
                 .await?;
             if output_json {
-                println!("{}", serde_json::to_string_pretty(&response)?);
-            } else if response.already_ingested {
-                println!(
-                    "Already ingested (raw {}); pass --force to extract again.",
-                    response.raw_content_id
-                );
+                println!("{}", serde_json::to_string_pretty(&job)?);
             } else {
                 println!(
-                    "Ingested into `{}` from {} part(s) with {}: {} proposed, {} duplicate(s), {} rejected",
-                    response.space_id,
-                    response.parts,
-                    response.extracted_by.as_deref().unwrap_or("no model"),
-                    response.proposed.len(),
-                    response.duplicates.len(),
-                    response.rejected.len()
+                    "Queued as job {} ({} part(s)); follow it with `mnemosyne-cli ingest-job {}`.",
+                    job.job_id, job.parts_total, job.job_id
                 );
-                for entry in &response.proposed {
+            }
+        }
+        Command::IngestJobs { space, page } => {
+            let listing = client.ingest_jobs(space.as_ref(), page.into()).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&listing)?);
+            } else if listing.jobs.is_empty() {
+                println!("No ingest jobs.");
+            } else {
+                for job in &listing.jobs {
                     println!(
-                        "- `{}` ({}): {}",
-                        entry.inbox_path, entry.entry_type, entry.title
-                    );
-                    for path in &entry.conflicts_with {
-                        println!("    contradicts `{path}`");
-                    }
-                }
-                for duplicate in &response.duplicates {
-                    println!(
-                        "= {} (already in `{}`, {})",
-                        duplicate.title, duplicate.existing_path, duplicate.reason
-                    );
-                }
-                for rejected in &response.rejected {
-                    println!(
-                        "x part {}: {} ({})",
-                        rejected.part,
-                        rejected.title.as_deref().unwrap_or("whole answer"),
-                        rejected.reason
+                        "{} {} {} {}/{} {} [{}]",
+                        job.created_at.format("%Y-%m-%d %H:%M"),
+                        job.job_id,
+                        job.state,
+                        job.parts_done,
+                        job.parts_total,
+                        job.source_reference,
+                        job.space_id
                     );
                 }
-                for warning in &response.warnings {
-                    println!("! {warning}");
-                }
+                print_next_page(listing.page.and_then(|page| page.next_offset));
+            }
+        }
+        Command::IngestJob { job_id } => {
+            let job = client.ingest_job(&job_id).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&job)?);
+            } else {
+                print_ingest_job(&job);
+            }
+        }
+        Command::CancelIngest { job_id } => {
+            let job = client.cancel_ingest_job(&job_id).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&job)?);
+            } else if job.cancel_requested && job.state == "running" {
+                println!("Job {} stops after its current part.", job.job_id);
+            } else {
+                println!("Job {} is {}.", job.job_id, job.state);
             }
         }
         Command::Inbox { action } => match action {

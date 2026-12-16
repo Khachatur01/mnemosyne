@@ -5,7 +5,7 @@ Entry point for agents working in this repository.
 ## Project at a glance
 - An always-on memory and knowledge-sharing service (Rust). Knowledge lives as OKF Markdown files (YAML frontmatter) in git repositories, one per space, **outside this project**; by default under the state directory (`<state-dir>/spaces/<id>`).
 - The service is the only writer of those repositories. The index (Turso) is a rebuildable cache.
-- The server takes only `--state-dir` and `--listen`. State that is not a cache lives in Turso files there, apart from the index: configuration revisions and sealed secrets (`config.turso` + `master.key`), access and audit (`policy.turso`), reminders (`notify.turso`).
+- The server takes only `--state-dir` and `--listen`. State that is not a cache lives in Turso files there, apart from the index: configuration revisions and sealed secrets (`config.turso` + `master.key`), access and audit (`policy.turso`), reminders (`notify.turso`), the ingest queue (`jobs.turso`).
 - Design documents: [`docs/architecture.md`](docs/architecture.md) and [`docs/implementation-plan.md`](docs/implementation-plan.md). Usage: [`docs/user-guide.md`](docs/user-guide.md) (keep it in step with user-visible changes).
 
 ## Constraints

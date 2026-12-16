@@ -47,6 +47,10 @@ pub enum ServerError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// Someone stopped the work before it finished.
+    #[error("cancelled")]
+    Cancelled,
+
     #[error("configuration error: {0}")]
     Config(String),
 
@@ -105,6 +109,8 @@ impl From<IngestError> for ServerError {
             IngestError::Store(store_error) => Self::Store(store_error),
             IngestError::Index(index_error) => Self::Index(index_error),
             IngestError::Okf(okf_error) => Self::Okf(okf_error),
+            IngestError::Queue(reason) => Self::Config(format!("ingest queue: {reason}")),
+            IngestError::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -117,6 +123,7 @@ impl ServerError {
             }
             Self::Policy(PolicyError::AccessDenied { .. }) => (StatusCode::FORBIDDEN, "forbidden"),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+            Self::Cancelled => (StatusCode::CONFLICT, "cancelled"),
             Self::Policy(PolicyError::RoleInUse { .. } | PolicyError::BuiltinRole(_)) => {
                 (StatusCode::CONFLICT, "conflict")
             }

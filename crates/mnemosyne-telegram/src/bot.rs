@@ -13,7 +13,7 @@ use mnemosyne_cli::{
 use mnemosyne_core::SpaceId;
 
 use crate::api::{Button, CallbackQuery, Message, TelegramApi, TelegramError, Update};
-use crate::state::{BotState, LinkedChat, PendingAction, StateError};
+use crate::state::{BotState, LinkedChat, PendingAction, PendingIngest, StateError};
 
 /// Telegram refuses messages over 4096 characters.
 const MAX_MESSAGE_CHARS: usize = 3500;
@@ -106,7 +106,67 @@ impl Bot {
                 eprintln!("mnemosyne-telegram: {error}");
             }
         }
+        self.report_finished_ingests().await;
         Ok(updates.len())
+    }
+
+    /// Whether some chat waits for a message to be read; the bot then
+    /// polls briefly so it can answer soon after.
+    pub fn waits_for_ingests(&self) -> bool {
+        !self.state.pending_ingests().is_empty()
+    }
+
+    /// Tells each chat what was found in messages read in the background.
+    async fn report_finished_ingests(&self) {
+        for pending in self.state.pending_ingests() {
+            let Some(chat) = self.state.chat(pending.chat_id) else {
+                let _ = self.state.forget_pending_ingest(&pending.job_id);
+                continue;
+            };
+            let Ok(client) = self.client_of(&chat) else {
+                continue;
+            };
+            let job = match client.ingest_job(&pending.job_id).await {
+                Ok(job) if job.is_finished() => job,
+                Ok(_) => continue,
+                Err(error) if matches!(error.http_status(), Some(401 | 404)) => {
+                    let _ = self.state.forget_pending_ingest(&pending.job_id);
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("mnemosyne-telegram: {error}");
+                    continue;
+                }
+            };
+            let answer = match (&job.report, &job.error, job.state.as_str()) {
+                (Some(report), _, _) if report.already_ingested => {
+                    format!("Already captured in {}.", pending.space)
+                }
+                (Some(report), _, _) if report.proposed.is_empty() => format!(
+                    "Nothing new to keep from that ({} already known, {} set aside).",
+                    report.duplicates.len(),
+                    report.rejected.len()
+                ),
+                (Some(report), _, _) => {
+                    let titles: Vec<String> = report
+                        .proposed
+                        .iter()
+                        .map(|proposal| format!("• {} ({})", proposal.title, proposal.entry_type))
+                        .collect();
+                    format!(
+                        "Captured in {} for review:\n{}\nSee them with /inbox.",
+                        pending.space,
+                        titles.join("\n")
+                    )
+                }
+                (None, Some(error), _) => format!("Could not read that: {error}"),
+                (None, None, state) => format!("Reading stopped ({state})."),
+            };
+            self.reply(pending.chat_id, &answer).await;
+            if let Err(error) = self.state.forget_pending_ingest(&pending.job_id) {
+                eprintln!("mnemosyne-telegram: {error}");
+            }
+        }
     }
 
     pub async fn handle_update(&self, update: &Update) {
@@ -425,30 +485,22 @@ impl Bot {
             owner_names: Vec::new(),
             force: false,
         };
-        let report = match client.ingest(&space, &request).await {
-            Ok(report) => report,
+        let job = match client.ingest(&space, &request).await {
+            Ok(job) => job,
             Err(error) => return self.report_failure(chat_id, &error).await,
         };
-        let answer = if report.already_ingested {
-            format!("Already captured in {space}.")
-        } else if report.proposed.is_empty() {
-            format!(
-                "Nothing new to keep from that ({} already known, {} set aside).",
-                report.duplicates.len(),
-                report.rejected.len()
-            )
-        } else {
-            let titles: Vec<String> = report
-                .proposed
-                .iter()
-                .map(|proposal| format!("• {} ({})", proposal.title, proposal.entry_type))
-                .collect();
-            format!(
-                "Captured in {space} for review:\n{}\nSee them with /inbox.",
-                titles.join("\n")
-            )
-        };
-        self.reply(chat_id, &answer).await;
+        if let Err(error) = self.state.add_pending_ingest(PendingIngest {
+            chat_id,
+            space: space.to_string(),
+            job_id: job.job_id.clone(),
+        }) {
+            eprintln!("mnemosyne-telegram: {error}");
+        }
+        self.reply(
+            chat_id,
+            &format!("Reading it for {space}; I will tell you here what I find."),
+        )
+        .await;
     }
 
     async fn inbox(&self, chat_id: i64) {

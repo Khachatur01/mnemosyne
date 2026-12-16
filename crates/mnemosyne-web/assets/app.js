@@ -1757,13 +1757,13 @@ function ingestView() {
           if (!sources.length) {
             throw new Error("Choose files or paste text first.");
           }
-          // One request per source, in turn, each with its own report.
+          // Each source is queued at once; the server reads them in the
+          // background, and the job list below follows them.
           result.replaceChildren();
+          let queued = 0;
           for (const source of sources) {
-            const slot = element("div", null, spinnerNotice(`Extracting ${source.label}… this waits for the model.`));
-            result.append(element("h4", null, source.label), slot);
             try {
-              const response = await api("POST", `${spacePath(spaceId)}/ingest`, {
+              await api("POST", `${spacePath(spaceId)}/ingest`, {
                 source_kind: kindInput.value.trim() || "web",
                 source_reference: source.reference,
                 format: source.format,
@@ -1772,13 +1772,18 @@ function ingestView() {
                 captured_at: capturedInput.value ? new Date(capturedInput.value).toISOString() : null,
                 force: force.input.checked,
               });
-              slot.replaceChildren(ingestReport(spaceId, response));
+              queued += 1;
             } catch (error) {
-              slot.replaceChildren(errorNotice(error));
+              result.append(element("h4", null, source.label), errorNotice(error));
             }
+          }
+          if (queued) {
+            result.prepend(notice("success", `Queued ${queued} source${queued === 1 ? "" : "s"}. They are read in the background: you can leave this page.`));
+            contentInput.value = "";
           }
           chosenFiles = [];
           renderFiles();
+          jobs.refresh();
         });
       },
     },
@@ -1800,13 +1805,114 @@ function ingestView() {
     ),
     element("div", { class: "actions" }, submit),
   );
+  const jobs = ingestJobsCard();
   return element(
     "div",
     null,
-    viewHeader("Ingest", "Archive sources and let the model propose entries from them. Each proposal quotes its source."),
+    viewHeader("Ingest", "Archive sources and let the model propose entries from them, in the background. Each proposal quotes its source."),
     form,
     result,
+    jobs.element,
   );
+}
+
+const JOB_STATE_TONE = { queued: "", running: "accent", done: "success", failed: "danger", cancelled: "warning" };
+
+/** Your ingest jobs, newest first, following unfinished ones until they end or you leave. */
+function ingestJobsCard() {
+  const list = element("div");
+  const container = element("section", { class: "stack" }, element("h3", null, "Your ingest jobs"), list);
+  let offset = 0;
+  let timer = null;
+  const refresh = async () => {
+    clearTimeout(timer);
+    if (!state.session) {
+      return;
+    }
+    let listing;
+    try {
+      listing = await api("GET", `/v1/ingest/jobs?limit=${PAGE_SIZE}&offset=${offset}`);
+    } catch (error) {
+      list.replaceChildren(errorNotice(error));
+      return;
+    }
+    if (!listing.jobs.length && !offset) {
+      list.replaceChildren(emptyState("Nothing ingested yet."));
+      return;
+    }
+    list.replaceChildren(
+      ...listing.jobs.map(jobCard),
+      ...[
+        pageControls(
+          listing.page.offset,
+          listing.jobs.length,
+          listing.page.offset > 0,
+          listing.page.next_offset !== null && listing.page.next_offset !== undefined,
+          () => {
+            offset = Math.max(0, offset - listing.page.limit);
+            refresh();
+          },
+          () => {
+            offset = listing.page.next_offset;
+            refresh();
+          },
+        ),
+      ].filter(Boolean),
+    );
+    // Unfinished jobs are followed while this page is shown.
+    if (listing.jobs.some((job) => job.state === "queued" || job.state === "running")) {
+      timer = setTimeout(() => {
+        if (container.isConnected) {
+          refresh();
+        }
+      }, 2000);
+    }
+  };
+  const jobCard = (job) => {
+    const messageArea = element("div");
+    const progress =
+      job.state === "running" && job.parts_total
+        ? element("div", { class: "meta" }, element("progress", { max: job.parts_total, value: job.parts_done }), `part ${Math.min(job.parts_done + 1, job.parts_total)} of ${job.parts_total}`)
+        : null;
+    const cancel =
+      job.state === "queued" || (job.state === "running" && !job.cancel_requested)
+        ? element(
+            "button",
+            {
+              type: "button",
+              class: "small danger",
+              onclick: (event) =>
+                busy(event.target, messageArea, async () => {
+                  await api("DELETE", `/v1/ingest/jobs/${encodeURIComponent(job.job_id)}`);
+                  refresh();
+                }),
+            },
+            job.state === "queued" ? "Cancel" : "Stop after this part",
+          )
+        : null;
+    const proposed = job.report ? job.report.proposed.length : 0;
+    return element(
+      "article",
+      { class: "card" },
+      element("h3", null, job.source_reference),
+      element(
+        "div",
+        { class: "meta" },
+        badge(job.state, JOB_STATE_TONE[job.state]),
+        badge(job.space_id),
+        element("span", null, `queued ${formatTimestamp(job.created_at)}`),
+        job.state === "done" ? element("span", null, `${proposed} proposed`) : null,
+        job.cancel_requested && job.state === "running" ? element("span", null, "stopping after this part") : null,
+      ),
+      progress,
+      job.error ? errorNotice(new Error(job.error)) : null,
+      job.report ? details("Report", false, ingestReport(job.space_id, job.report)) : null,
+      messageArea,
+      cancel ? element("div", { class: "actions" }, cancel) : null,
+    );
+  };
+  refresh();
+  return { element: container, refresh };
 }
 
 // ---------------------------------------------------------------------------

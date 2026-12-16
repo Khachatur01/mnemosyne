@@ -248,8 +248,17 @@ async fn ingest_extracts_quoted_proposals_once() {
         owner_names: Vec::new(),
         force: false,
     };
-    // An agent-only principal may ingest: it only writes to the inbox.
-    let report = agent.ingest(&private, &request).await.unwrap();
+    // An agent-only principal may ingest: it only writes to the inbox. The
+    // source is queued at once and extracted by the worker.
+    let job = agent.ingest(&private, &request).await.unwrap();
+    assert_eq!(job.state, "queued");
+    assert_eq!(job.parts_total, 1);
+    assert!(job.report.is_none());
+    assert_eq!(server.service.process_ingest_queue().await.unwrap(), 1);
+    let job = agent.ingest_job(&job.job_id).await.unwrap();
+    assert_eq!(job.state, "done", "{job:#?}");
+    assert_eq!(job.parts_done, 1);
+    let report = job.report.clone().unwrap();
     assert_eq!(report.proposed.len(), 2, "{report:#?}");
     assert!(report.rejected.is_empty());
     assert!(report.commit.is_some());
@@ -262,6 +271,24 @@ async fn ingest_extracts_quoted_proposals_once() {
     );
 
     let owner = MnemosyneRestClient::new(&server.base_url, OWNER_TOKEN).unwrap();
+    // Jobs are their submitter's own.
+    assert_eq!(
+        owner
+            .ingest_job(&job.job_id)
+            .await
+            .unwrap_err()
+            .http_status(),
+        Some(404)
+    );
+    assert_eq!(
+        agent
+            .ingest_jobs(None, CliPage::default())
+            .await
+            .unwrap()
+            .jobs
+            .len(),
+        1
+    );
     let inbox = owner
         .list_inbox(&private, CliPage::default())
         .await
@@ -288,7 +315,9 @@ async fn ingest_extracts_quoted_proposals_once() {
     );
 
     let again = agent.ingest(&private, &request).await.unwrap();
-    assert!(again.already_ingested);
+    server.service.process_ingest_queue().await.unwrap();
+    let again = agent.ingest_job(&again.job_id).await.unwrap();
+    assert!(again.report.unwrap().already_ingested);
     assert_eq!(server.extractor.requests().len(), 1);
 
     // A sensitive space has no `sensitive` route here: refused, not sent to
@@ -492,9 +521,20 @@ async fn mcp_ingest_and_merge_tools() {
     .json()
     .await
     .unwrap();
-    let report = &reply["result"]["structuredContent"];
-    assert_eq!(report["space_id"], "private", "{reply}");
-    assert_eq!(report["parts"], 1);
+    // The job is queued at once; the worker extracts it; `ingest_job` tells.
+    let job = &reply["result"]["structuredContent"];
+    assert_eq!(job["space_id"], "private", "{reply}");
+    assert_eq!(job["state"], "queued");
+    let job_id = job["job_id"].as_str().unwrap().to_owned();
+    server.service.process_ingest_queue().await.unwrap();
+    let reply: Value = call("ingest_job", json!({ "job_id": job_id }))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let report = &reply["result"]["structuredContent"]["report"];
+    assert_eq!(report["parts"], 1, "{reply}");
     assert_eq!(report["proposed"], json!([]));
     assert!(report["commit"].is_null());
 

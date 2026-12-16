@@ -45,6 +45,8 @@ pub struct StatePaths {
     pub notify_db: Option<PathBuf>,
     /// Raw source archive; `ingest` is unavailable without it.
     pub raw_archive: Option<PathBuf>,
+    /// The ingest queue: sources waiting for extraction.
+    pub jobs_db: PathBuf,
     /// Where a new space's repository goes unless the admin names a path.
     pub spaces_dir: PathBuf,
     /// Receives the first admin's token on first start.
@@ -62,6 +64,7 @@ impl StatePaths {
             master_key: root.join("master.key"),
             notify_db: Some(root.join("notify.turso")),
             raw_archive: Some(root.join("raw")),
+            jobs_db: root.join("jobs.turso"),
             spaces_dir: root.join("spaces"),
             admin_token: root.join("admin.token"),
         }
@@ -83,6 +86,7 @@ impl StatePaths {
             master_key: state_dir.join("master.key"),
             notify_db: config.notify.db_path.clone(),
             raw_archive: config.raw_archive_path.clone(),
+            jobs_db: state_dir.join("jobs.turso"),
             spaces_dir: state_dir.join("spaces"),
             admin_token: state_dir.join("admin.token"),
         }
@@ -113,6 +117,7 @@ impl StatePaths {
             self.config_db.as_path(),
             self.master_key.as_path(),
             self.admin_token.as_path(),
+            self.jobs_db.as_path(),
         ];
         paths.extend(self.notify_db.as_deref());
         paths.extend(self.raw_archive.as_deref());

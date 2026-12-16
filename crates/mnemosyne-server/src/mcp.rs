@@ -406,8 +406,37 @@ async fn handle_tool_call(
                     .or_insert_with(|| Value::String("mcp".to_owned()));
             }
             let (space, request): (String, IngestRequest) = space_and_body("ingest", arguments)?;
-            let response = service.ingest(raw_token, &space, request).await?;
-            Ok(serde_json::to_value(response).expect("serializable IngestResponse"))
+            let job = service.ingest(raw_token, &space, request).await?;
+            Ok(serde_json::to_value(job).expect("serializable IngestJobView"))
+        }
+        "ingest_jobs" => {
+            let query: crate::api_types::IngestJobsQuery = serde_json::from_value(parsed.arguments)
+                .map_err(|error| {
+                    McpCallFailure::InvalidParams(format!(
+                        "invalid `ingest_jobs` arguments: {error}"
+                    ))
+                })?;
+            let jobs = service.ingest_jobs(raw_token, query).await?;
+            Ok(serde_json::to_value(jobs).expect("serializable IngestJobsResponse"))
+        }
+        "ingest_job" | "cancel_ingest_job" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct JobArguments {
+                job_id: String,
+            }
+            let args: JobArguments = serde_json::from_value(parsed.arguments).map_err(|error| {
+                McpCallFailure::InvalidParams(format!(
+                    "invalid `{}` arguments: {error}",
+                    parsed.name
+                ))
+            })?;
+            let job = if parsed.name == "ingest_job" {
+                service.ingest_job(raw_token, &args.job_id).await?
+            } else {
+                service.cancel_ingest_job(raw_token, &args.job_id).await?
+            };
+            Ok(serde_json::to_value(job).expect("serializable IngestJobView"))
         }
         "list_commitments" => {
             let mut args: McpListCommitmentsArgs = serde_json::from_value(parsed.arguments)
@@ -713,8 +742,38 @@ pub(crate) fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "ingest_jobs",
+            "description": "Your ingest jobs, newest first: state (queued, running, done, failed, cancelled), progress in parts, and, when done, the report.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
+                }
+            }
+        },
+        {
+            "name": "ingest_job",
+            "description": "One ingest job by `job_id`: its state, progress, and the report or error.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "job_id": { "type": "string" } },
+                "required": ["job_id"]
+            }
+        },
+        {
+            "name": "cancel_ingest_job",
+            "description": "Cancel a queued ingest job, or stop a running one after its current part.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "job_id": { "type": "string" } },
+                "required": ["job_id"]
+            }
+        },
+        {
             "name": "ingest",
-            "description": "Archive raw material (notes, a document, a chat transcript) and extract proposed entries from it into the space's review inbox. Each proposal carries verbatim source quotes; duplicates and contradictions are detected. Nothing is accepted automatically.",
+            "description": "Queue raw material (notes, a document, a chat transcript) for extraction into the space's review inbox, and return at once with a job (`job_id`, `state`). A worker extracts it in the background: proposals carry verbatim source quotes; duplicates and contradictions are detected; nothing is accepted automatically. Follow it with `ingest_job`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
