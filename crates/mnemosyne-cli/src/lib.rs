@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use mnemosyne_core::{ClaimAttribution, SpaceId};
+use mnemosyne_core::ClaimAttribution;
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -46,8 +46,6 @@ struct WireErrorResponse {
 pub struct CliSearchRequest {
     pub query: String,
     #[serde(default)]
-    pub spaces: Vec<SpaceId>,
-    #[serde(default)]
     pub entry_types: Vec<String>,
     #[serde(default)]
     pub include_inbox: bool,
@@ -63,7 +61,6 @@ pub struct CliSearchRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliSearchHit {
-    pub space_id: SpaceId,
     pub path: String,
     pub entry_type: String,
     pub title: Option<String>,
@@ -75,7 +72,6 @@ pub struct CliSearchHit {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliSearchResponse {
-    pub spaces_searched: Vec<SpaceId>,
     pub hits: Vec<CliSearchHit>,
     #[serde(default)]
     pub page: Option<CliPageInfo>,
@@ -83,7 +79,6 @@ pub struct CliSearchResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliEntryView {
-    pub space_id: SpaceId,
     pub path: String,
     pub entry_type: String,
     pub title: Option<String>,
@@ -113,9 +108,6 @@ pub struct CliWriteInboxRequest {
     pub stale_after: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<NaiveDate>,
-    /// Only for entry types with due dates: the one person reminded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assignee: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
 }
@@ -129,7 +121,6 @@ pub enum CliProposalOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliWriteInboxResponse {
-    pub space_id: SpaceId,
     pub outcome: CliProposalOutcome,
     pub inbox_path: Option<String>,
     pub target_path: Option<String>,
@@ -181,7 +172,6 @@ pub struct CliInboxItem {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliListInboxResponse {
-    pub space_id: SpaceId,
     pub items: Vec<CliInboxItem>,
     #[serde(default)]
     pub page: Option<CliPageInfo>,
@@ -216,7 +206,6 @@ pub struct CliReviewInboxRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliReviewInboxResponse {
-    pub space_id: SpaceId,
     pub previous_path: String,
     pub final_path: String,
     pub status: String,
@@ -233,7 +222,6 @@ pub struct CliMergeDraftRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliMergeDraftResponse {
-    pub space_id: SpaceId,
     pub inbox_path: String,
     pub merge_into: String,
     pub body: String,
@@ -318,7 +306,6 @@ pub struct CliIngestReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliIngestJob {
     pub job_id: String,
-    pub space_id: SpaceId,
     /// `queued`, `running`, `done`, `failed` or `cancelled`.
     pub state: String,
     pub source_kind: String,
@@ -349,15 +336,12 @@ pub struct CliIngestJobs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliCommitmentView {
-    pub space_id: SpaceId,
     pub path: String,
     pub title: Option<String>,
     pub status: String,
     pub due: Option<NaiveDate>,
     #[serde(default)]
     pub completed: Option<NaiveDate>,
-    #[serde(default)]
-    pub assignee: Option<String>,
     pub stale_after: Option<NaiveDate>,
     pub attribution: Option<ClaimAttribution>,
     pub sources: Vec<String>,
@@ -366,7 +350,6 @@ pub struct CliCommitmentView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliListCommitmentsResponse {
-    pub spaces: Vec<SpaceId>,
     pub commitments: Vec<CliCommitmentView>,
     #[serde(default)]
     pub page: Option<CliPageInfo>,
@@ -418,15 +401,12 @@ pub struct CliCompleteCommitmentRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliCompleteCommitmentResponse {
-    pub space_id: SpaceId,
     pub path: String,
     pub completed: Option<NaiveDate>,
-    pub updated_by: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliNotificationPreference {
-    pub principal_id: String,
     pub enabled: bool,
     pub channels: Vec<String>,
     pub lead_days: Vec<u32>,
@@ -436,42 +416,24 @@ pub struct CliNotificationPreference {
     /// `HH:MM` in `timezone`.
     pub deliver_at: String,
     pub timezone: String,
-    pub spaces: Vec<SpaceId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliNotificationPreferenceView {
     pub preference: CliNotificationPreference,
-    /// `default` (nothing stored, reminders off), `config`, or `user`.
+    /// `default` (nothing stored, reminders off), `config`, or `owner`.
     pub source: String,
     pub updated_at: Option<DateTime<Utc>>,
     pub available_channels: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliPrincipal {
-    pub principal_id: String,
-    pub display_name: String,
-    /// `user` or `agent`.
-    pub kind: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliSessionSpace {
-    pub space_id: SpaceId,
-    pub role: String,
-    pub operations: Vec<String>,
-}
-
-/// Who the token belongs to and what it may do.
+/// What the server offers; answering at all means the token is right.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliSessionView {
-    pub principal: CliPrincipal,
-    pub token_id: String,
-    pub token_operations: Vec<String>,
-    pub personal_operations: Vec<String>,
-    pub spaces: Vec<CliSessionSpace>,
     pub reminders_available: bool,
+    /// The entry types the server offers, as the admin API describes them.
+    #[serde(default)]
+    pub entry_types: Vec<Value>,
 }
 
 /// Changes to reminder settings; `None` keeps the current value.
@@ -493,8 +455,6 @@ pub struct CliNotificationPreferenceUpdate {
     pub deliver_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spaces: Option<Vec<SpaceId>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,10 +470,7 @@ pub struct CliDeliveryStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliReminder {
     pub event_id: String,
-    pub principal_id: String,
     /// The entry it is about, when it is about one.
-    #[serde(default)]
-    pub space_id: Option<SpaceId>,
     #[serde(default)]
     pub entry_path: Option<String>,
     pub title: String,
@@ -541,7 +498,7 @@ pub struct CliListRemindersResponse {
     pub page: Option<CliPageInfo>,
 }
 
-/// A one-time code for linking a chat account to the user.
+/// A one-time code for linking a chat account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliLinkCode {
     /// `XXXX-XXXX-XXXX`.
@@ -549,19 +506,10 @@ pub struct CliLinkCode {
     pub expires_at: DateTime<Utc>,
 }
 
-/// What redeeming a link code yields: a token for the user who made it.
+/// What redeeming a link code yields: the owner token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliLinkedAccount {
-    pub principal: CliPrincipal,
-    pub token_id: String,
-    /// The token's secret, shown only here.
     pub token: String,
-    pub operations: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliUnlink {
-    pub token_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -606,9 +554,9 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    pub async fn read_entry(&self, space: &SpaceId, path: &str) -> Result<CliEntryView, CliError> {
+    pub async fn read_entry(&self, path: &str) -> Result<CliEntryView, CliError> {
         let clean_path = path.trim_start_matches('/');
-        let endpoint = format!("{}/v1/spaces/{space}/entries/{clean_path}", self.base_url);
+        let endpoint = format!("{}/v1/entries/{clean_path}", self.base_url);
         let response = self
             .http
             .get(endpoint)
@@ -620,10 +568,9 @@ impl MnemosyneRestClient {
 
     pub async fn write_inbox(
         &self,
-        space: &SpaceId,
         request: &CliWriteInboxRequest,
     ) -> Result<CliWriteInboxResponse, CliError> {
-        let endpoint = format!("{}/v1/spaces/{space}/inbox", self.base_url);
+        let endpoint = format!("{}/v1/inbox", self.base_url);
         let response = self
             .http
             .post(endpoint)
@@ -635,12 +582,8 @@ impl MnemosyneRestClient {
     }
 
     /// Queues a source for extraction; returns the job at once.
-    pub async fn ingest(
-        &self,
-        space: &SpaceId,
-        request: &CliIngestRequest,
-    ) -> Result<CliIngestJob, CliError> {
-        let endpoint = format!("{}/v1/spaces/{space}/ingest", self.base_url);
+    pub async fn ingest(&self, request: &CliIngestRequest) -> Result<CliIngestJob, CliError> {
+        let endpoint = format!("{}/v1/ingest", self.base_url);
         let response = self
             .http
             .post(endpoint)
@@ -651,12 +594,8 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    pub async fn list_inbox(
-        &self,
-        space: &SpaceId,
-        page: CliPage,
-    ) -> Result<CliListInboxResponse, CliError> {
-        let endpoint = format!("{}/v1/spaces/{space}/inbox", self.base_url);
+    pub async fn list_inbox(&self, page: CliPage) -> Result<CliListInboxResponse, CliError> {
+        let endpoint = format!("{}/v1/inbox", self.base_url);
         let mut query_pairs = Vec::new();
         page.add_to(&mut query_pairs);
         let response = self
@@ -671,10 +610,9 @@ impl MnemosyneRestClient {
 
     pub async fn review_inbox(
         &self,
-        space: &SpaceId,
         request: &CliReviewInboxRequest,
     ) -> Result<CliReviewInboxResponse, CliError> {
-        let endpoint = format!("{}/v1/spaces/{space}/inbox/review", self.base_url);
+        let endpoint = format!("{}/v1/inbox/review", self.base_url);
         let response = self
             .http
             .post(endpoint)
@@ -685,13 +623,12 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    /// Asks the space's chat model for a merged body; changes nothing.
+    /// Asks the chat model for a merged body; changes nothing.
     pub async fn draft_merge(
         &self,
-        space: &SpaceId,
         request: &CliMergeDraftRequest,
     ) -> Result<CliMergeDraftResponse, CliError> {
-        let endpoint = format!("{}/v1/spaces/{space}/inbox/merge-draft", self.base_url);
+        let endpoint = format!("{}/v1/inbox/merge-draft", self.base_url);
         let response = self
             .http
             .post(endpoint)
@@ -704,19 +641,10 @@ impl MnemosyneRestClient {
 
     pub async fn list_commitments(
         &self,
-        spaces: &[SpaceId],
         filter: CliCommitmentsFilter,
     ) -> Result<CliListCommitmentsResponse, CliError> {
         let endpoint = format!("{}/v1/commitments", self.base_url);
         let mut query_pairs: Vec<(&str, String)> = Vec::new();
-        if !spaces.is_empty() {
-            let joined = spaces
-                .iter()
-                .map(SpaceId::as_str)
-                .collect::<Vec<_>>()
-                .join(",");
-            query_pairs.push(("spaces", joined));
-        }
         if filter.include_inbox {
             query_pairs.push(("include_inbox", "true".to_owned()));
         }
@@ -740,10 +668,9 @@ impl MnemosyneRestClient {
 
     pub async fn complete_commitment(
         &self,
-        space: &SpaceId,
         request: &CliCompleteCommitmentRequest,
     ) -> Result<CliCompleteCommitmentResponse, CliError> {
-        let endpoint = format!("{}/v1/spaces/{space}/commitments/complete", self.base_url);
+        let endpoint = format!("{}/v1/commitments/complete", self.base_url);
         let response = self
             .http
             .post(endpoint)
@@ -754,7 +681,7 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    /// A one-time code to link a chat account (users only).
+    /// A one-time code to link a chat account.
     pub async fn create_link_code(&self) -> Result<CliLinkCode, CliError> {
         let endpoint = format!("{}/v1/notifications/link-codes", self.base_url);
         let response = self
@@ -766,8 +693,8 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    /// Trades a link code for a token of the user who made it. Needs no
-    /// token: the code is the credential.
+    /// Trades a link code for the owner token. Needs no token: the code is
+    /// the credential.
     pub async fn redeem_link_code(
         base_url: &str,
         code: &str,
@@ -777,18 +704,6 @@ impl MnemosyneRestClient {
         let response = Client::new()
             .post(endpoint)
             .json(&serde_json::json!({ "code": code, "label": label }))
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    /// Revokes this token if a chat link made it.
-    pub async fn unlink_chat(&self) -> Result<CliUnlink, CliError> {
-        let endpoint = format!("{}/v1/notifications/link", self.base_url);
-        let response = self
-            .http
-            .delete(endpoint)
-            .bearer_auth(&self.bearer_token)
             .send()
             .await?;
         decode_json_response(response).await
@@ -853,16 +768,11 @@ impl MnemosyneRestClient {
     /// The knowledge graph: entries and the wikilinks between them.
     pub async fn graph(
         &self,
-        spaces: &[SpaceId],
         include_inbox: bool,
         include_archived: bool,
     ) -> Result<serde_json::Value, CliError> {
         let endpoint = format!("{}/v1/graph", self.base_url);
         let mut query_pairs: Vec<(&str, String)> = Vec::new();
-        if !spaces.is_empty() {
-            let joined: Vec<String> = spaces.iter().map(ToString::to_string).collect();
-            query_pairs.push(("spaces", joined.join(",")));
-        }
         if include_inbox {
             query_pairs.push(("include_inbox", "true".to_owned()));
         }
@@ -952,16 +862,9 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    /// Your ingest jobs, newest first.
-    pub async fn ingest_jobs(
-        &self,
-        space: Option<&SpaceId>,
-        page: CliPage,
-    ) -> Result<CliIngestJobs, CliError> {
+    /// Ingest jobs, newest first.
+    pub async fn ingest_jobs(&self, page: CliPage) -> Result<CliIngestJobs, CliError> {
         let mut query_pairs = Vec::new();
-        if let Some(space) = space {
-            query_pairs.push(("space", space.to_string()));
-        }
         page.add_to(&mut query_pairs);
         let response = self
             .http
@@ -994,12 +897,12 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    /// Admins only: configuration, principals, memberships and tokens.
+    /// The configuration in force.
     pub async fn admin_overview(&self) -> Result<serde_json::Value, CliError> {
         self.admin_get("/v1/admin", &[]).await
     }
 
-    /// Admins only: one change, as `{"action": "...", ...}` (see `POST /v1/admin/actions`).
+    /// one change, as `{"action": "...", ...}` (see `POST /v1/admin/actions`).
     pub async fn administer(
         &self,
         action: &serde_json::Value,
@@ -1015,35 +918,17 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    /// Admins only: the models a configured provider offers.
+    /// the models a configured provider offers.
     pub async fn provider_models(&self, provider: &str) -> Result<serde_json::Value, CliError> {
         self.admin_get(&format!("/v1/admin/providers/{provider}/models"), &[])
             .await
     }
 
-    /// Admins only: configuration revisions, newest first.
+    /// configuration revisions, newest first.
     pub async fn admin_history(&self, page: CliPage) -> Result<serde_json::Value, CliError> {
         let mut query = Vec::new();
         page.add_to(&mut query);
         self.admin_get("/v1/admin/history", &query).await
-    }
-
-    /// Admins only: the audit log, newest first; `outcome` is `allowed` or `denied`.
-    pub async fn admin_audit(
-        &self,
-        page: CliPage,
-        outcome: Option<&str>,
-        space: Option<&SpaceId>,
-    ) -> Result<serde_json::Value, CliError> {
-        let mut query = Vec::new();
-        if let Some(space) = space {
-            query.push(("space", space.to_string()));
-        }
-        page.add_to(&mut query);
-        if let Some(outcome) = outcome {
-            query.push(("outcome", outcome.to_owned()));
-        }
-        self.admin_get("/v1/admin/audit", &query).await
     }
 
     async fn admin_get(

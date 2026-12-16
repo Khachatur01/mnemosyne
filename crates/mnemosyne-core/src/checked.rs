@@ -106,16 +106,6 @@ macro_rules! checked_name {
 }
 
 checked_name!(
-    /// A user or agent, as named in memberships, tokens, git history and the audit log.
-    PrincipalId,
-    "principal id"
-);
-checked_name!(
-    /// A bearer token's public name (never its secret).
-    TokenId,
-    "token id"
-);
-checked_name!(
     /// A configured model provider.
     ProviderName,
     "provider name"
@@ -358,16 +348,15 @@ mod tests {
 
     #[test]
     fn names_are_lowercase_identifiers_of_their_own_kind() {
-        assert!(PrincipalId::new("anna").is_ok());
-        assert!(TokenId::new("anna-phone.2").is_ok());
         assert!(ProviderName::new("local_ollama").is_ok());
+        assert!(ChannelName::new("anna-phone.2").is_ok());
         for bad in ["", "Anna", "-x", ".x", "a b", "a/b", "ä", &"x".repeat(65)] {
             assert!(ChannelName::new(bad).is_err(), "{bad:?}");
         }
-        let parsed: Result<PrincipalId, _> = serde_json::from_str("\"Not Valid\"");
+        let parsed: Result<ProviderName, _> = serde_json::from_str("\"Not Valid\"");
         assert!(parsed.is_err());
         assert_eq!(
-            serde_json::to_string(&TokenId::new("t1").unwrap()).unwrap(),
+            serde_json::to_string(&ChannelName::new("t1").unwrap()).unwrap(),
             "\"t1\""
         );
     }

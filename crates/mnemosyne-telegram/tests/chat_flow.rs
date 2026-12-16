@@ -1,35 +1,31 @@
 //! The bot against a real `mnemosyne-server` (and its webhook channel), with
 //! a recording stand-in for Telegram: linking, capture, review, commitments,
-//! reminders pushed by the service, and unlinking.
+//! reminders pushed by the service to every linked chat, and unlinking.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use chrono::{TimeZone, Utc};
 use mnemosyne_cli::{CliNotificationPreferenceUpdate, MnemosyneRestClient};
-use mnemosyne_core::SpaceId;
-use mnemosyne_llm::{
-    HashingEmbedder, LlmTask, ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge,
-};
+use mnemosyne_llm::{HashingEmbedder, ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge};
 use mnemosyne_notify::{ChannelConfig, ChannelKind, DeliveryChannel, NotifyConfig, WebhookChannel};
 use mnemosyne_okf::{Document, Frontmatter};
-use mnemosyne_policy::{Operation, PrincipalKind, SpaceRole};
-use mnemosyne_server::{
-    MembershipConfig, MnemosyneService, PrincipalConfig, ServerConfig, SpaceConfig, TokenConfig,
-    build_router,
-};
-use mnemosyne_store::{Committer, EntryPath, SpaceRepository};
+use mnemosyne_server::{MnemosyneService, ServerConfig, build_router};
+use mnemosyne_store::{Committer, EntryPath, Vault};
 use mnemosyne_telegram::api::{
     Button, CallbackQuery, Chat, Message, TelegramApi, TelegramError, TelegramFuture, Update,
 };
+use mnemosyne_telegram::state::LinkedChat;
 use mnemosyne_telegram::{Bot, BotState, push_router};
 use serde_json::json;
 use serde_yaml_ng::Value as YamlValue;
 use tokio::net::TcpListener;
 
-const ALICE_TOKEN: &str = "mem_alice_bot_secret_00000001";
+const OWNER_TOKEN: &str = "mem_owner_bot_secret_00000001";
 const PUSH_SECRET: &str = "push-secret-for-the-bot-tests";
-const ALICE_CHAT: i64 = 100;
+const OWNER_CHAT: i64 = 100;
+/// A second chat of the same owner (a phone and a laptop, say).
+const SECOND_CHAT: i64 = 101;
 
 #[derive(Debug, Clone)]
 struct Sent {
@@ -166,9 +162,8 @@ impl Harness {
     async fn start() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let private = SpaceId::new("private").unwrap();
-        let space_path = root.join("spaces/private");
-        let repository = SpaceRepository::init_or_open(&space_path, Committer::default()).unwrap();
+        let vault_path = root.join("vault");
+        let repository = Vault::init_or_open(&vault_path, Committer::default()).unwrap();
         for (path, document) in [
             (
                 "commitments/taxes.md",
@@ -193,36 +188,12 @@ impl Harness {
         let config = ServerConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             index_db_path: root.join("state/index.turso"),
-            policy_db_path: root.join("state/policy.turso"),
+            vault_path: Some(vault_path),
             raw_archive_path: Some(root.join("raw")),
+            owner_token: Some(OWNER_TOKEN.to_owned()),
+            owner_names: Vec::new(),
             committer_name: "memory-test".to_owned(),
             committer_email: "memory-test@localhost".to_owned(),
-            spaces: vec![SpaceConfig {
-                id: private.clone(),
-                path: space_path,
-                private: false,
-                owner_names: Vec::new(),
-            }],
-            principals: vec![PrincipalConfig {
-                id: "alice".to_owned(),
-                display_name: "Alice".to_owned(),
-                kind: PrincipalKind::User,
-            }],
-            memberships: vec![MembershipConfig {
-                space: private.clone(),
-                principal: "alice".to_owned(),
-                role: SpaceRole::owner(),
-            }],
-            tokens: vec![TokenConfig {
-                id: "tok-alice".to_owned(),
-                principal: "alice".to_owned(),
-                description: None,
-                token_hash: None,
-                token_file: None,
-                raw_token: Some(ALICE_TOKEN.to_owned()),
-                spaces: BTreeSet::from([private.clone()]),
-                operations: Operation::all(),
-            }],
             llm: Default::default(),
             ingest: Default::default(),
             notify: NotifyConfig {
@@ -241,13 +212,10 @@ impl Harness {
         };
         let extractor = Arc::new(ScriptedChatModel::new("scripted", []));
         let router = ModelRouter::default()
-            .with_chat_model(
-                LlmTask::Chat,
-                Arc::new(ScriptedReaderAndJudge::new(
-                    extractor.clone(),
-                    Arc::new(ScriptedChatModel::new("judge", [])),
-                )),
-            )
+            .with_chat_model(Arc::new(ScriptedReaderAndJudge::new(
+                extractor.clone(),
+                Arc::new(ScriptedChatModel::new("judge", [])),
+            )))
             .with_embedder(Arc::new(HashingEmbedder::new(512)));
         // Secrets reach a real server through the admin API (sealed); the test
         // builds the same webhook channel directly.
@@ -294,8 +262,8 @@ impl Harness {
         }
     }
 
-    fn alice(&self) -> MnemosyneRestClient {
-        MnemosyneRestClient::new(&self.server_url, ALICE_TOKEN).unwrap()
+    fn owner(&self) -> MnemosyneRestClient {
+        MnemosyneRestClient::new(&self.server_url, OWNER_TOKEN).unwrap()
     }
 
     /// The bot's answers to one message.
@@ -305,13 +273,12 @@ impl Harness {
         self.telegram.take_sent()
     }
 
-    async fn link_alice(&self) {
-        let code = self.alice().create_link_code().await.unwrap().code;
-        let answers = self.say(ALICE_CHAT, &format!("/link {code}")).await;
-        assert!(
-            answers[0].text.starts_with("Linked to Alice"),
-            "{answers:?}"
-        );
+    async fn link(&self, chat_id: i64) {
+        let code = self.owner().create_link_code().await.unwrap().code;
+        let answers = self.say(chat_id, &format!("/link {code}")).await;
+        assert!(answers[0].text.starts_with("Linked."), "{answers:?}");
+        // The code was traded for the owner token itself.
+        assert_eq!(self.state.chat(chat_id).unwrap().token, OWNER_TOKEN);
     }
 
     async fn press(&self, chat_id: i64, button: &Button) -> String {
@@ -347,7 +314,7 @@ async fn strangers_get_instructions_and_only_private_chats_are_served() {
     assert!(harness.state.chat(200).is_none());
 
     // A group would let its members act as the user: ignored, even for /link.
-    let code = harness.alice().create_link_code().await.unwrap().code;
+    let code = harness.owner().create_link_code().await.unwrap().code;
     harness
         .telegram
         .push_message(300, "group", &format!("/link {code}"));
@@ -359,10 +326,9 @@ async fn strangers_get_instructions_and_only_private_chats_are_served() {
 #[tokio::test]
 async fn a_linked_chat_captures_reviews_and_completes() {
     let harness = Harness::start().await;
-    harness.link_alice().await;
-    let private = SpaceId::new("private").unwrap();
+    harness.link(OWNER_CHAT).await;
 
-    // Capture: one writable space, so no choice is needed.
+    // Capture: a plain message goes to the inbox.
     harness.extractor.push_answer(
         json!({ "items": [{
             "entry_type": "preference",
@@ -378,18 +344,15 @@ async fn a_linked_chat_captures_reviews_and_completes() {
         .to_string(),
     );
     let answers = harness
-        .say(ALICE_CHAT, "I always want a window seat.")
+        .say(OWNER_CHAT, "I always want a window seat.")
         .await;
-    assert!(
-        answers[0].text.starts_with("Reading it for private"),
-        "{answers:?}"
-    );
+    assert!(answers[0].text.starts_with("Reading it"), "{answers:?}");
     // The server's worker reads it; the bot's next pass tells the chat.
     harness.service.process_ingest_queue().await.unwrap();
     harness.bot.poll_once(0).await.unwrap();
     let answers = harness.telegram.take_sent();
     assert!(
-        answers[0].text.contains("Captured in private"),
+        answers[0].text.contains("Captured for review"),
         "{answers:?}"
     );
     assert!(!harness.bot.waits_for_ingests());
@@ -401,7 +364,7 @@ async fn a_linked_chat_captures_reviews_and_completes() {
     );
 
     // Review with buttons.
-    let answers = harness.say(ALICE_CHAT, "/inbox").await;
+    let answers = harness.say(OWNER_CHAT, "/inbox").await;
     assert_eq!(answers.len(), 1, "{answers:?}");
     assert!(answers[0].text.contains("Window seat"));
     let labels: Vec<&str> = answers[0]
@@ -416,19 +379,19 @@ async fn a_linked_chat_captures_reviews_and_completes() {
             .iter()
             .all(|button| button.data.len() <= 64)
     );
-    let verdict = harness.press(ALICE_CHAT, &answers[0].buttons[0]).await;
+    let verdict = harness.press(OWNER_CHAT, &answers[0].buttons[0]).await;
     assert!(verdict.starts_with("Accepted as "), "{verdict}");
-    let again = harness.press(ALICE_CHAT, &answers[0].buttons[0]).await;
+    let again = harness.press(OWNER_CHAT, &answers[0].buttons[0]).await;
     assert!(again.contains("expired"), "a button works once: {again}");
-    let answers = harness.say(ALICE_CHAT, "/inbox").await;
+    let answers = harness.say(OWNER_CHAT, "/inbox").await;
     assert!(answers[0].text.contains("Nothing waits"), "{answers:?}");
 
     // Search finds what was accepted.
-    let answers = harness.say(ALICE_CHAT, "/search window seat").await;
+    let answers = harness.say(OWNER_CHAT, "/search window seat").await;
     assert!(answers[0].text.contains("Window seat"), "{answers:?}");
 
     // Commitments with a Done button.
-    let answers = harness.say(ALICE_CHAT, "/tasks").await;
+    let answers = harness.say(OWNER_CHAT, "/tasks").await;
     assert_eq!(answers.len(), 2, "{answers:?}");
     let taxes = answers
         .iter()
@@ -436,31 +399,30 @@ async fn a_linked_chat_captures_reviews_and_completes() {
         .unwrap();
     assert!(taxes.text.contains("due 2027-03-10"));
     assert_eq!(
-        harness.press(ALICE_CHAT, &taxes.buttons[0]).await,
+        harness.press(OWNER_CHAT, &taxes.buttons[0]).await,
         "Marked done."
     );
     let open = harness
-        .alice()
-        .list_commitments(&[private], Default::default())
+        .owner()
+        .list_commitments(Default::default())
         .await
         .unwrap();
     assert_eq!(open.commitments.len(), 1);
     assert_eq!(open.commitments[0].title.as_deref(), Some("Renew visa"));
 
-    // /space names the only choice and refuses others.
-    let answers = harness.say(ALICE_CHAT, "/space").await;
-    assert!(answers[0].text.contains("private"), "{answers:?}");
-    let answers = harness.say(ALICE_CHAT, "/space elsewhere").await;
-    assert!(answers[0].text.contains("cannot capture"), "{answers:?}");
+    // The session says the chat is linked and whether reminders work.
+    let answers = harness.say(OWNER_CHAT, "/status").await;
+    assert!(answers[0].text.contains("is linked"), "{answers:?}");
+    assert!(answers[0].text.contains("Reminders are on"), "{answers:?}");
 }
 
 #[tokio::test]
 async fn the_service_pushes_reminders_with_complete_and_snooze_buttons() {
     let harness = Harness::start().await;
-    harness.link_alice().await;
+    harness.link(OWNER_CHAT).await;
 
     harness
-        .alice()
+        .owner()
         .update_notification_preferences(&CliNotificationPreferenceUpdate {
             enabled: Some(true),
             channels: Some(vec!["telegram".to_owned()]),
@@ -482,26 +444,26 @@ async fn the_service_pushes_reminders_with_complete_and_snooze_buttons() {
         .iter()
         .find(|message| message.text.contains("Renew visa"))
         .unwrap_or_else(|| panic!("no reminder in {sent:?}"));
-    assert_eq!(reminder.chat_id, ALICE_CHAT);
+    assert_eq!(reminder.chat_id, OWNER_CHAT);
     assert!(reminder.text.starts_with("Due today"), "{}", reminder.text);
     assert_eq!(reminder.buttons[0].label, "Complete");
     assert_eq!(reminder.buttons[1].label, "Snooze 10 min");
     assert_eq!(
-        harness.press(ALICE_CHAT, &reminder.buttons[1]).await,
+        harness.press(OWNER_CHAT, &reminder.buttons[1]).await,
         "Snoozed for 10 minutes."
     );
     assert_eq!(
-        harness.press(ALICE_CHAT, &reminder.buttons[0]).await,
+        harness.press(OWNER_CHAT, &reminder.buttons[0]).await,
         "Marked done."
     );
 }
 
 #[tokio::test]
-async fn the_reminder_endpoint_checks_its_secret_and_knows_its_users() {
+async fn the_reminder_endpoint_checks_its_secret_and_reaches_every_linked_chat() {
     let harness = Harness::start().await;
     let client = reqwest::Client::new();
     let body = json!({
-        "event": { "principal_id": "alice", "space_id": "private", "entry_path": "commitments/visa.md" },
+        "event": { "event_id": "ev-1", "kind": "due_today", "entry_path": "commitments/visa.md" },
         "message": "Due today: Renew visa",
     });
     let url = format!("{}/reminders", harness.push_url);
@@ -536,7 +498,9 @@ async fn the_reminder_endpoint_checks_its_secret_and_knows_its_users() {
     assert_eq!(unlinked.status(), 404);
     assert!(harness.telegram.sent().is_empty());
 
-    harness.link_alice().await;
+    // Every linked chat belongs to the one owner, so each gets the reminder.
+    harness.link(OWNER_CHAT).await;
+    harness.link(SECOND_CHAT).await;
     let delivered = client
         .post(&url)
         .bearer_auth(PUSH_SECRET)
@@ -545,34 +509,40 @@ async fn the_reminder_endpoint_checks_its_secret_and_knows_its_users() {
         .await
         .unwrap();
     assert_eq!(delivered.status(), 200);
-    assert_eq!(harness.telegram.sent().len(), 1);
+    let delivered: serde_json::Value = delivered.json().await.unwrap();
+    assert_eq!(delivered["delivered_to"], 2);
+    let sent = harness.telegram.take_sent();
+    let chats: Vec<i64> = sent.iter().map(|message| message.chat_id).collect();
+    assert_eq!(chats, [OWNER_CHAT, SECOND_CHAT]);
+    assert!(
+        sent.iter()
+            .all(|message| message.buttons[0].label == "Complete")
+    );
 }
 
 #[tokio::test]
-async fn unlinking_revokes_the_token_and_a_revoked_link_is_noticed() {
+async fn unlinking_forgets_the_token_and_a_refused_token_is_noticed() {
     let harness = Harness::start().await;
-    harness.link_alice().await;
-    let token = harness.state.chat(ALICE_CHAT).unwrap().token;
-    let chat_client = MnemosyneRestClient::new(&harness.server_url, &token).unwrap();
-    assert!(chat_client.session().await.is_ok());
+    harness.link(OWNER_CHAT).await;
 
-    let answers = harness.say(ALICE_CHAT, "/unlink").await;
+    // Unlinking is local: the token is the owner's, so the service keeps it.
+    let answers = harness.say(OWNER_CHAT, "/unlink").await;
     assert!(answers[0].text.contains("Unlinked"), "{answers:?}");
-    assert!(harness.state.chat(ALICE_CHAT).is_none());
-    assert_eq!(
-        chat_client.session().await.unwrap_err().http_status(),
-        Some(401)
-    );
+    assert!(harness.state.chat(OWNER_CHAT).is_none());
+    assert!(harness.owner().session().await.is_ok());
+    let answers = harness.say(OWNER_CHAT, "/tasks").await;
+    assert!(answers[0].text.contains("not linked"), "{answers:?}");
 
-    // Linking again, then an admin-style revocation behind the bot's back.
-    harness.link_alice().await;
-    let token = harness.state.chat(ALICE_CHAT).unwrap().token;
-    MnemosyneRestClient::new(&harness.server_url, &token)
-        .unwrap()
-        .unlink_chat()
-        .await
+    // A token the service no longer takes (the owner token was replaced)
+    // ends the link, with a word on how to link again.
+    harness
+        .state
+        .link(
+            OWNER_CHAT,
+            LinkedChat::new("mem_replaced_owner_token_0000002".to_owned()),
+        )
         .unwrap();
-    let answers = harness.say(ALICE_CHAT, "/tasks").await;
-    assert!(answers[0].text.contains("revoked"), "{answers:?}");
-    assert!(harness.state.chat(ALICE_CHAT).is_none());
+    let answers = harness.say(OWNER_CHAT, "/tasks").await;
+    assert!(answers[0].text.contains("no longer accepts"), "{answers:?}");
+    assert!(harness.state.chat(OWNER_CHAT).is_none());
 }

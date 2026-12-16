@@ -282,8 +282,8 @@ mod tests {
     fn only_v1_paths_without_dot_segments_are_forwarded() {
         assert!(is_forwardable("/healthz"));
         assert!(is_forwardable("/v1/session"));
-        assert!(is_forwardable("/v1/spaces/private/entries/people/sam.md"));
-        assert!(is_forwardable("/v1/spaces/private/entries/notes/v1.2.md"));
+        assert!(is_forwardable("/v1/entries/people/sam.md"));
+        assert!(is_forwardable("/v1/entries/notes/v1.2.md"));
 
         assert!(!is_forwardable("/"));
         assert!(!is_forwardable("/v2/session"));
@@ -291,9 +291,9 @@ mod tests {
         assert!(!is_forwardable("/mcp"));
         assert!(!is_forwardable("/v1/../mcp"));
         assert!(!is_forwardable("/v1/%2e%2E/mcp"));
-        assert!(!is_forwardable("/v1/spaces/./x"));
-        assert!(!is_forwardable("/v1/spaces/.%2e/x"));
-        assert!(!is_forwardable("/v1/spaces\\..\\mcp"));
-        assert!(!is_forwardable("/v1/spaces%5c..%5cmcp"));
+        assert!(!is_forwardable("/v1/entries/./x"));
+        assert!(!is_forwardable("/v1/entries/.%2e/x"));
+        assert!(!is_forwardable("/v1/entries\\..\\mcp"));
+        assert!(!is_forwardable("/v1/entries%5c..%5cmcp"));
     }
 }

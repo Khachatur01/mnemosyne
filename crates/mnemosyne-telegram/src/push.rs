@@ -51,8 +51,8 @@ async fn receive_reminder(
     };
     match state.bot.send_reminder(&reminder).await {
         Ok(chats) => Json(json!({ "delivered_to": chats })).into_response(),
-        // The service retries failures, so a user who links later still gets it.
-        Err(error @ PushError::NotLinked(_)) => failure(StatusCode::NOT_FOUND, &error.to_string()),
+        // The service retries failures, so a chat linked later still gets it.
+        Err(error @ PushError::NotLinked) => failure(StatusCode::NOT_FOUND, &error.to_string()),
         Err(error) => failure(StatusCode::BAD_GATEWAY, &error.to_string()),
     }
 }

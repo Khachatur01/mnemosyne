@@ -1,12 +1,12 @@
 //! What the service keeps where, and the settings document stored as
 //! versioned revisions in `config.turso` and changed through the admin API.
 //!
-//! Access (principals, memberships, tokens) is not part of the document: it
-//! lives in the policy database, next to the audit log.
+//! Access is not part of the document: one owner token, in `admin.token`,
+//! may do everything.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use mnemosyne_core::{
     CheckedValueError, EmailAddress, EntryType, Line, RESERVED_FOLDERS, seed_types,
@@ -18,7 +18,7 @@ use mnemosyne_store::Committer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{ServerConfig, SpaceConfig};
+use crate::config::ServerConfig;
 use crate::error::ServerError;
 
 /// Name under which a provider's API key is kept in the secret store.
@@ -34,11 +34,9 @@ pub fn channel_secret_name(channel: &str) -> String {
 /// Files and folders of one service instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatePaths {
-    /// The state directory; relative space paths are inside it, so the whole
-    /// directory can move without breaking them.
+    /// The state directory.
     pub root: PathBuf,
     pub index_db: PathBuf,
-    pub policy_db: PathBuf,
     pub config_db: PathBuf,
     pub master_key: PathBuf,
     /// Reminder state; reminders are off without it.
@@ -47,9 +45,9 @@ pub struct StatePaths {
     pub raw_archive: Option<PathBuf>,
     /// The ingest queue: sources waiting for extraction.
     pub jobs_db: PathBuf,
-    /// Where a new space's repository goes unless the admin names a path.
-    pub spaces_dir: PathBuf,
-    /// Receives the first admin's token on first start.
+    /// The knowledge vault: one git repository of OKF entries.
+    pub vault: PathBuf,
+    /// The owner token, written on first start; every client uses it.
     pub admin_token: PathBuf,
 }
 
@@ -59,61 +57,47 @@ impl StatePaths {
         Self {
             root: root.to_path_buf(),
             index_db: root.join("index.turso"),
-            policy_db: root.join("policy.turso"),
             config_db: root.join("config.turso"),
             master_key: root.join("master.key"),
             notify_db: Some(root.join("notify.turso")),
             raw_archive: Some(root.join("raw")),
             jobs_db: root.join("jobs.turso"),
-            spaces_dir: root.join("spaces"),
+            vault: root.join("vault"),
             admin_token: root.join("admin.token"),
         }
     }
 
-    /// Paths for a [`ServerConfig`]: its own files, with the configuration
-    /// database and master key next to the policy database.
+    /// Paths for a [`ServerConfig`]: its own files, with the rest next to
+    /// the index.
     pub fn for_server_config(config: &ServerConfig) -> Self {
-        let state_dir = config
-            .policy_db_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
+        let state_dir = config.state_dir();
         Self {
             root: state_dir.clone(),
             index_db: config.index_db_path.clone(),
-            policy_db: config.policy_db_path.clone(),
             config_db: state_dir.join("config.turso"),
             master_key: state_dir.join("master.key"),
             notify_db: config.notify.db_path.clone(),
             raw_archive: config.raw_archive_path.clone(),
             jobs_db: state_dir.join("jobs.turso"),
-            spaces_dir: state_dir.join("spaces"),
+            vault: config.vault(),
             admin_token: state_dir.join("admin.token"),
         }
     }
 
-    /// Where a space repository is: a relative path is inside the state directory.
-    pub fn resolve(&self, path: &Path) -> PathBuf {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root.join(path)
-        }
+    /// Where an earlier build kept its access database; removed on upgrade.
+    pub fn retired_policy_db(&self) -> PathBuf {
+        self.root.join("policy.turso")
     }
 
-    /// How to store a repository path: relative when inside the state
-    /// directory, so moving the directory keeps it valid.
-    pub fn portable(&self, path: &Path) -> PathBuf {
-        path.strip_prefix(&self.root)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|_| path.to_path_buf())
+    /// Where an earlier build kept one repository per space.
+    pub fn retired_spaces_dir(&self) -> PathBuf {
+        self.root.join("spaces")
     }
 
-    /// State that must never end up inside a space repository.
+    /// State that must never end up inside the vault.
     fn protected(&self) -> Vec<&Path> {
         let mut paths = vec![
             self.index_db.as_path(),
-            self.policy_db.as_path(),
             self.config_db.as_path(),
             self.master_key.as_path(),
             self.admin_token.as_path(),
@@ -188,8 +172,9 @@ pub struct ServiceSettings {
     pub committer_name: Line,
     #[serde(default = "default_committer_email")]
     pub committer_email: EmailAddress,
+    /// Names the owner goes by in sources, used to attribute statements.
     #[serde(default)]
-    pub spaces: Vec<SpaceConfig>,
+    pub owner_names: Vec<String>,
     /// Every entry type on offer, in order.
     #[serde(rename = "types")]
     pub entry_types: Vec<EntryType>,
@@ -203,7 +188,8 @@ pub struct ServiceSettings {
 
 /// The stored document as read. Revisions before entry types became data
 /// have no `types`, only the custom ones under `entry_types`; they get the
-/// seed types followed by those.
+/// seed types followed by those. Revisions from before the single vault
+/// list `spaces`; their owner names are kept.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredSettings {
@@ -212,7 +198,9 @@ struct StoredSettings {
     #[serde(default = "default_committer_email")]
     committer_email: EmailAddress,
     #[serde(default)]
-    spaces: Vec<SpaceConfig>,
+    owner_names: Vec<String>,
+    #[serde(default, rename = "spaces")]
+    earlier_spaces: Vec<EarlierSpace>,
     types: Option<Vec<EntryType>>,
     #[serde(default, rename = "entry_types")]
     earlier_custom_types: Vec<EntryType>,
@@ -222,6 +210,13 @@ struct StoredSettings {
     ingest: IngestSettings,
     #[serde(default)]
     reminders: ReminderSettings,
+}
+
+/// A space as earlier revisions stored it; only its owner names matter now.
+#[derive(Deserialize)]
+struct EarlierSpace {
+    #[serde(default)]
+    owner_names: Vec<String>,
 }
 
 impl TryFrom<StoredSettings> for ServiceSettings {
@@ -241,10 +236,18 @@ impl TryFrom<StoredSettings> for ServiceSettings {
             Value::Null => LlmConfig::default(),
             llm => serde_json::from_value(llm).map_err(|error| format!("llm: {error}"))?,
         };
+        let mut owner_names = stored.owner_names;
+        for space in stored.earlier_spaces {
+            for name in space.owner_names {
+                if !owner_names.contains(&name) {
+                    owner_names.push(name);
+                }
+            }
+        }
         Ok(Self {
             committer_name: stored.committer_name,
             committer_email: stored.committer_email,
-            spaces: stored.spaces,
+            owner_names,
             entry_types,
             llm,
             ingest: stored.ingest,
@@ -289,7 +292,7 @@ impl Default for ServiceSettings {
         Self {
             committer_name: default_committer_name(),
             committer_email: default_committer_email(),
-            spaces: Vec::new(),
+            owner_names: Vec::new(),
             entry_types: seed_types(),
             llm: LlmConfig::default(),
             ingest: IngestSettings::default(),
@@ -299,7 +302,7 @@ impl Default for ServiceSettings {
 }
 
 impl ServiceSettings {
-    /// The settings part of a [`ServerConfig`] (everything but paths and access).
+    /// The settings part of a [`ServerConfig`] (everything but paths and the token).
     pub fn from_server_config(config: &ServerConfig) -> Result<Self, ServerError> {
         let checked = |what: &str, error: CheckedValueError| {
             ServerError::Config(format!("configuration `{what}`: {error}"))
@@ -311,7 +314,7 @@ impl ServiceSettings {
                 .map_err(|error| checked("committer_name", error))?,
             committer_email: EmailAddress::new(&config.committer_email)
                 .map_err(|error| checked("committer_email", error))?,
-            spaces: config.spaces.clone(),
+            owner_names: config.owner_names.clone(),
             entry_types: seed_types(),
             llm: config.llm.clone(),
             ingest: config.ingest.clone(),
@@ -334,12 +337,6 @@ impl ServiceSettings {
         }
     }
 
-    pub fn space(&self, space_id: &str) -> Option<&SpaceConfig> {
-        self.spaces
-            .iter()
-            .find(|space| space.id.as_str() == space_id)
-    }
-
     /// A copy with stored secrets filled in, for building models and channels.
     pub fn with_secrets(&self, secrets: &BTreeMap<String, String>) -> Self {
         let mut resolved = self.clone();
@@ -353,7 +350,7 @@ impl ServiceSettings {
     }
 
     /// Checks what serde cannot: unique names, routes naming known
-    /// providers, and space repositories clear of each other and of state.
+    /// providers, and the vault clear of the service's own state.
     pub fn validate(&self, paths: &StatePaths) -> Result<(), ServerError> {
         let invalid = |message: String| Err(ServerError::BadRequest(message));
         if self.entry_types.is_empty() {
@@ -372,36 +369,13 @@ impl ServiceSettings {
             }
         }
 
-        let mut space_ids = BTreeSet::new();
-        for space in &self.spaces {
-            if !space_ids.insert(space.id.as_str()) {
-                return invalid(format!("space `{}` is defined twice", space.id));
-            }
-            let plain = space
-                .path
-                .components()
-                .all(|component| matches!(component, Component::Normal(_) | Component::RootDir));
-            if !plain || space.path.as_os_str().is_empty() {
+        for protected in paths.protected() {
+            if protected.starts_with(&paths.vault) || paths.vault.starts_with(protected) {
                 return invalid(format!(
-                    "space `{}`: the repository path must be absolute, or relative to the state directory without `.` or `..`",
-                    space.id
+                    "the vault `{}` overlaps the service's own state at `{}`",
+                    paths.vault.display(),
+                    protected.display()
                 ));
-            }
-            let resolved = paths.resolve(&space.path);
-            for protected in paths.protected() {
-                if protected.starts_with(&resolved) || resolved.starts_with(protected) {
-                    return invalid(format!(
-                        "space `{}`: `{}` overlaps the service's own state at `{}`",
-                        space.id,
-                        resolved.display(),
-                        protected.display()
-                    ));
-                }
-            }
-            for other in &self.spaces {
-                if other.id != space.id && paths.resolve(&other.path).starts_with(&resolved) {
-                    return invalid(format!("spaces `{}` and `{}` overlap", space.id, other.id));
-                }
             }
         }
 
@@ -498,5 +472,19 @@ mod tests {
         assert_eq!(earlier.llm.providers.keys().collect::<Vec<_>>(), ["local"]);
         assert!(earlier.llm.tasks.embed.is_none());
         assert_eq!(earlier.llm.tasks.chat[0].model, "qwen3");
+    }
+
+    #[test]
+    fn earlier_revisions_with_spaces_keep_their_owner_names() {
+        let earlier: ServiceSettings = serde_json::from_value(json!({
+            "spaces": [
+                { "id": "private", "path": "spaces/private", "private": true, "owner_names": ["Khachatur"] },
+                { "id": "work", "path": "spaces/work", "owner_names": ["Khach", "Khachatur"] }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(earlier.owner_names, ["Khachatur", "Khach"]);
+        let stored = serde_json::to_value(&earlier).unwrap();
+        assert!(stored.get("spaces").is_none());
     }
 }

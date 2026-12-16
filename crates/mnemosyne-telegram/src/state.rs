@@ -1,7 +1,11 @@
-//! What the bot remembers between runs: which chats are linked to which
-//! users (with the token the service gave for each), the pending button
-//! actions, and how far it has read Telegram's updates. One JSON file,
-//! readable by the bot's user only, replaced atomically on each change.
+//! What the bot remembers between runs: which chats are linked (with the
+//! owner token the service gave for each), the pending button actions, and
+//! how far it has read Telegram's updates. One JSON file, readable by the
+//! bot's user only, replaced atomically on each change.
+//!
+//! Files written before the service became single-user stay readable: the
+//! fields they carry that no longer exist (principal, token id, display
+//! name, default space, the space of an action) are ignored on reading.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -35,15 +39,12 @@ pub enum StateError {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingAction {
     Accept {
-        space: String,
         inbox_path: String,
     },
     Reject {
-        space: String,
         inbox_path: String,
     },
     Complete {
-        space: String,
         path: String,
     },
     /// Bring a sent reminder back in ten minutes.
@@ -62,33 +63,19 @@ struct PendingEntry {
     action: PendingAction,
 }
 
-/// A chat linked to a user, with the token the service issued for it.
+/// A linked chat, with the owner token the service gave when its code was
+/// redeemed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedChat {
-    pub principal_id: String,
-    pub display_name: String,
-    pub token_id: String,
     pub token: String,
-    /// Where plain messages are captured; unset when the user has one choice.
-    #[serde(default)]
-    pub default_space: Option<String>,
     #[serde(default)]
     actions: Vec<PendingEntry>,
 }
 
 impl LinkedChat {
-    pub fn new(
-        principal_id: String,
-        display_name: String,
-        token_id: String,
-        token: String,
-    ) -> Self {
+    pub fn new(token: String) -> Self {
         Self {
-            principal_id,
-            display_name,
-            token_id,
             token,
-            default_space: None,
             actions: Vec::new(),
         }
     }
@@ -109,7 +96,6 @@ struct StateData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingIngest {
     pub chat_id: i64,
-    pub space: String,
     pub job_id: String,
 }
 
@@ -154,14 +140,9 @@ impl BotState {
         self.lock().chats.get(&chat_id).cloned()
     }
 
-    /// The chats linked to one user (a user may link several).
-    pub fn chats_of(&self, principal_id: &str) -> Vec<(i64, LinkedChat)> {
-        self.lock()
-            .chats
-            .iter()
-            .filter(|(_, chat)| chat.principal_id == principal_id)
-            .map(|(chat_id, chat)| (*chat_id, chat.clone()))
-            .collect()
+    /// Every linked chat: all of them belong to the one owner.
+    pub fn linked_chats(&self) -> Vec<i64> {
+        self.lock().chats.keys().copied().collect()
     }
 
     /// Links a chat, replacing any earlier link; returns that one.
@@ -177,14 +158,6 @@ impl BotState {
         let removed = data.chats.remove(&chat_id);
         self.save(&data)?;
         Ok(removed)
-    }
-
-    pub fn set_default_space(&self, chat_id: i64, space: &str) -> Result<(), StateError> {
-        let mut data = self.lock();
-        if let Some(chat) = data.chats.get_mut(&chat_id) {
-            chat.default_space = Some(space.to_owned());
-        }
-        self.save(&data)
     }
 
     /// Keeps an action for a button and returns the id to put in its data.
@@ -281,13 +254,8 @@ mod tests {
 
     use super::*;
 
-    fn alice() -> LinkedChat {
-        LinkedChat::new(
-            "alice".into(),
-            "Alice".into(),
-            "tok".into(),
-            "secret".into(),
-        )
+    fn owner() -> LinkedChat {
+        LinkedChat::new("secret".into())
     }
 
     #[test]
@@ -296,13 +264,12 @@ mod tests {
         let path = directory.path().join("nested/state.json");
         let state = BotState::open(&path).unwrap();
         assert_eq!(state.next_update_id(), 0);
-        state.link(7, alice()).unwrap();
+        state.link(7, owner()).unwrap();
         state.set_next_update_id(42).unwrap();
         let id = state
             .remember_action(
                 7,
                 PendingAction::Complete {
-                    space: "private".into(),
                     path: "commitments/x.md".into(),
                 },
             )
@@ -314,9 +281,8 @@ mod tests {
 
         let reopened = BotState::open(&path).unwrap();
         assert_eq!(reopened.next_update_id(), 42);
-        assert_eq!(reopened.chat(7).unwrap().principal_id, "alice");
-        assert_eq!(reopened.chats_of("alice").len(), 1);
-        assert!(reopened.chats_of("bob").is_empty());
+        assert_eq!(reopened.chat(7).unwrap().token, "secret");
+        assert_eq!(reopened.linked_chats(), [7]);
         assert!(reopened.pending_action(7, &id).is_some());
         reopened.forget_action(7, &id).unwrap();
         assert!(reopened.pending_action(7, &id).is_none());
@@ -325,13 +291,41 @@ mod tests {
     }
 
     #[test]
+    fn a_file_from_before_the_single_user_service_still_opens() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        fs::write(
+            &path,
+            r#"{
+              "next_update_id": 3,
+              "chats": { "7": {
+                "principal_id": "alice", "display_name": "Alice",
+                "token_id": "tok", "token": "secret", "default_space": "private",
+                "actions": [{ "id": "ab", "action":
+                  { "kind": "complete", "space": "private", "path": "commitments/x.md" } }]
+              } },
+              "pending_ingests": [{ "chat_id": 7, "space": "private", "job_id": "job-1" }]
+            }"#,
+        )
+        .unwrap();
+        let state = BotState::open(&path).unwrap();
+        assert_eq!(state.chat(7).unwrap().token, "secret");
+        assert_eq!(
+            state.pending_action(7, "ab"),
+            Some(PendingAction::Complete {
+                path: "commitments/x.md".into()
+            })
+        );
+        assert_eq!(state.pending_ingests()[0].job_id, "job-1");
+    }
+
+    #[test]
     fn old_actions_expire_and_a_damaged_file_is_refused() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.json");
         let state = BotState::open(&path).unwrap();
-        state.link(1, alice()).unwrap();
+        state.link(1, owner()).unwrap();
         let action = || PendingAction::Reject {
-            space: "private".into(),
             inbox_path: "inbox/x.md".into(),
         };
         let first = state.remember_action(1, action()).unwrap();

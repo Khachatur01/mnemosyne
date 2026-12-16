@@ -1,19 +1,15 @@
-// Mnemosyne web UI: the administration section, for admins only. Every change
-// goes through `POST api/v1/admin/actions` and takes effect at once on the
-// server. Builds on the helpers in app.js; like it, adds all text through
-// `element()` and never through `innerHTML`.
+// Mnemosyne web UI: the administration section. Every change goes through
+// `POST api/v1/admin/actions` and takes effect at once on the server. Builds
+// on the helpers in app.js; like it, adds all text through `element()` and
+// never through `innerHTML`.
 //
 // Forms offer only what the server would accept: choices come from the
-// server's own catalog (adapters, roles, entry types, operations), fields an
-// option does not take are hidden, and actions that would be refused are
-// disabled with the reason next to them. The server checks everything again.
+// server's own catalog (adapters, tasks, channel kinds), fields an option
+// does not take are hidden, and actions that would be refused are disabled
+// with the reason next to them. The server checks everything again.
 "use strict";
 
 const ADMIN_TABS = [
-  ["spaces", "Spaces"],
-  ["people", "People"],
-  ["roles", "Roles"],
-  ["tokens", "Tokens"],
   ["types", "Entry types"],
   ["models", "Models"],
   ["reminders", "Reminders"],
@@ -21,32 +17,10 @@ const ADMIN_TABS = [
   ["history", "History"],
 ];
 
-const OPERATION_HINTS = {
-  search: "search entries",
-  read: "read entries",
-  list_commitments: "list commitments",
-  write_inbox: "propose entries and ingest",
-  review_inbox: "review the inbox",
-  update_commitment: "complete commitments",
-  manage_space: "manage a space",
-  manage_notifications: "own reminder settings (users only)",
-  administer: "administer the server (admins only)",
-};
-
-const TOKEN_PRESETS = {
-  user: ["search", "read", "list_commitments", "write_inbox", "review_inbox", "update_commitment", "manage_notifications"],
-  agent: ["search", "read", "list_commitments", "write_inbox"],
-  reader: ["search", "read", "list_commitments", "manage_notifications"],
-};
-
 const TASK_HINTS = {
-  chat: "Reads text from ordinary spaces: extracts entries from ingested sources and checks proposals for duplicates and contradictions.",
-  private_chat: "The same work for spaces marked private. Never borrows another route's models, so list only models you trust with private text (typically local ones). Without it, ingest into private spaces is refused.",
-  embed: "Vectors for ordinary spaces: search by meaning and near-duplicate detection. Changing it re-indexes those spaces.",
-  private_embed: "Vectors for spaces marked private. Without it, private spaces get no vectors and search there matches words only.",
+  chat: "Reads text: extracts entries from ingested sources, checks proposals for duplicates and contradictions, and drafts merged text.",
+  embed: "Vectors for search by meaning and near-duplicate detection. Changing it re-indexes the vault.",
 };
-
-const adminState = { issuedToken: null };
 
 // ---------------------------------------------------------------------------
 // Plumbing
@@ -57,10 +31,7 @@ async function administer(action) {
     "success",
     outcome.revision ? `${outcome.summary}. Configuration revision ${outcome.revision}.` : `${outcome.summary}.`,
   );
-  if (outcome.issued_token) {
-    adminState.issuedToken = outcome.issued_token;
-  }
-  // Spaces, types and permissions may have changed for the signed-in admin too.
+  // Entry types and reminders may have changed; the session lists both.
   state.session = await api("GET", "/v1/session");
   render();
   return outcome;
@@ -149,680 +120,8 @@ function secretUpdate(input, clearBox) {
   return input.value.trim() ? { set: input.value.trim() } : undefined;
 }
 
-function copyButton(text) {
-  const button = element("button", { type: "button", class: "small" }, "Copy");
-  button.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      button.textContent = "Copied";
-    } catch {
-      button.textContent = "Select and copy it";
-    }
-  });
-  return button;
-}
-
-function issuedTokenNotice() {
-  const issued = adminState.issuedToken;
-  if (!issued) {
-    return null;
-  }
-  const dismiss = element("button", { type: "button", class: "small" }, "I saved it");
-  const box = notice(
-    "warning",
-    element("strong", null, `Secret for token “${issued.token_id}”. `),
-    "It is shown only now; the server keeps only its hash.",
-    element("pre", null, element("code", { class: "secret" }, issued.secret)),
-    element("div", { class: "actions" }, copyButton(issued.secret), dismiss),
-  );
-  dismiss.addEventListener("click", () => {
-    adminState.issuedToken = null;
-    box.remove();
-  });
-  return box;
-}
-
-function findPrincipal(overview, principalId) {
-  return overview.principals.find((principal) => principal.principal_id === principalId);
-}
-
-function principalOptions(principals) {
-  return principals.map((principal) => [principal.principal_id, `${principal.display_name} (${principal.principal_id})`]);
-}
-
-/** Roles a principal may hold: agents never own a space. */
-function roleOptions(overview, principal) {
-  return overview.roles
-    .filter((role) => !(role.name === "owner" && principal && principal.kind === "agent"))
-    .map((role) => [role.name, `${role.name} — ${role.description}`]);
-}
-
-function adminCount(overview) {
-  return overview.principals.filter((principal) => principal.admin && principal.kind === "user").length;
-}
-
-function ownerCount(overview, spaceId) {
-  return overview.memberships.filter((membership) => membership.space_id === spaceId && membership.role === "owner").length;
-}
-
-function fieldset(legend, ...children) {
-  return element("fieldset", null, element("legend", null, legend), ...children);
-}
-
 const IDENTIFIER_PATTERN = "[a-z0-9][a-z0-9._\\-]*";
 const IDENTIFIER_HINT = "Lowercase letters, digits, “.”, “_” or “-”.";
-
-// ---------------------------------------------------------------------------
-// Spaces
-
-function spacesTab(overview) {
-  const parts = [];
-  if (!overview.settings.spaces.length) {
-    parts.push(notice("info", "No spaces yet. Add one below; each space is its own git repository."));
-  }
-  parts.push(pagedList(overview.settings.spaces, (space) => {
-    const messageArea = element("div");
-    const members = overview.memberships.filter((membership) => membership.space_id === space.id);
-    const owners = ownerCount(overview, space.id);
-    const memberRow = (membership) => {
-      const principal = findPrincipal(overview, membership.principal_id);
-      const soleOwner = membership.role === "owner" && owners === 1;
-      const roles = select(roleOptions(overview, principal), membership.role, {
-        "aria-label": `Role of ${membership.principal_id}`,
-        disabled: soleOwner,
-        title: soleOwner ? "The only owner; make someone else owner first." : null,
-      });
-      roles.addEventListener("change", () =>
-        busy(roles, messageArea, () =>
-          administer({ action: "set_membership", space_id: space.id, principal_id: membership.principal_id, role: roles.value }),
-        ),
-      );
-      return element(
-        "li",
-        { class: "row-inline" },
-        element("span", null, principal ? principal.display_name : membership.principal_id, " ", element("span", { class: "path" }, membership.principal_id)),
-        roles,
-        actionButton("Remove", { action: "remove_membership", space_id: space.id, principal_id: membership.principal_id }, {
-          tone: "danger",
-          messageArea,
-          blockedBecause: soleOwner ? "only owner" : null,
-        }),
-      );
-    };
-
-    const candidates = overview.principals.filter((principal) => !members.some((member) => member.principal_id === principal.principal_id));
-    const newMember = select(principalOptions(candidates), candidates.length ? candidates[0].principal_id : "", { "aria-label": "Person" });
-    const newRole = element("select", { "aria-label": "Role" });
-    const syncNewRole = () => {
-      const principal = findPrincipal(overview, newMember.value);
-      const preferred = principal && principal.kind === "agent" ? "agent-only" : "editor";
-      newRole.replaceChildren(
-        ...roleOptions(overview, principal).map(([value, text]) => element("option", { value, selected: value === preferred }, text)),
-      );
-    };
-    newMember.addEventListener("change", syncNewRole);
-    syncNewRole();
-    const addMember = actionForm(
-      { class: "row-inline" },
-      () => ({ action: "set_membership", space_id: space.id, principal_id: newMember.value, role: newRole.value }),
-      "Add member",
-      newMember,
-      newRole,
-    );
-
-    const isPrivate = checkbox("Private: its text reaches only the private_chat and private_embed models", space.private);
-    const ownerNames = listEditor(space.owner_names, "A name the owner goes by", "Add name");
-    const editForm = actionForm(
-      { class: "stack" },
-      () => ({
-        action: "put_space",
-        space_id: space.id,
-        private: isPrivate.input.checked,
-        owner_names: ownerNames.values(),
-      }),
-      "Save",
-      isPrivate.label,
-      labelled("Owner names", ownerNames.element, "Used to tell the owner's statements from other people's."),
-    );
-
-    return (
-      element(
-        "article",
-        { class: "card" },
-        element("h3", null, space.id),
-        element(
-          "div",
-          { class: "meta" },
-          element("span", { class: "path" }, space.path),
-          space.private ? badge("private", "warning") : null,
-          badge(`${members.length} member${members.length === 1 ? "" : "s"}`),
-        ),
-        members.length
-          ? pagedList(members, memberRow, { tag: "ul", attributes: { class: "plain" }, size: 10 })
-          : element("p", { class: "hint" }, "No members: nobody can read this space."),
-        candidates.length ? addMember : null,
-        messageArea,
-        details("Settings", false, editForm),
-        details("Restructure", false, restructurePanel(overview, space)),
-        element(
-          "div",
-          { class: "actions" },
-          actionButton("Remove space", { action: "remove_space", space_id: space.id }, {
-            tone: "danger",
-            messageArea,
-            confirm: `Remove “${space.id}”? Its memberships end; the repository stays at ${space.path}.`,
-          }),
-        ),
-      )
-    );
-  }));
-
-  const spaceId = textInput("", { required: true, placeholder: "family", pattern: "[a-z0-9][a-z0-9_\\-]*", maxlength: 64 });
-  const path = textInput("", { class: "path", placeholder: `${overview.spaces_dir}/<id>`, pattern: "/.*" });
-  const isPrivate = checkbox("Private: its text reaches only the private_chat and private_embed models", false);
-  const ownerNames = listEditor([], "A name the owner goes by", "Add name");
-  const users = overview.principals.filter((principal) => principal.kind === "user");
-  const owner = select(principalOptions(users), state.session.principal.principal_id);
-  parts.push(
-    sectionCard(
-      "Add a space",
-      "Creates a git repository (or adopts an existing one at the path) and makes the chosen person its owner.",
-      actionForm(
-        { class: "stack" },
-        () => ({
-          action: "put_space",
-          space_id: spaceId.value.trim(),
-          path: path.value.trim() || null,
-          private: isPrivate.input.checked,
-          owner_names: ownerNames.values(),
-          owner: owner.value,
-        }),
-        "Add space",
-        element("div", { class: "row" }, labelled("Id", spaceId, "Lowercase letters, digits, “_” and “-”."), labelled("Owner", owner)),
-        labelled("Repository path", path, "Absolute, or relative to the state directory; leave empty for spaces/<id>."),
-        labelled("Owner names", ownerNames.element),
-        isPrivate.label,
-      ),
-    ),
-  );
-  return parts;
-}
-
-// ---------------------------------------------------------------------------
-// Restructuring a space
-
-const SPACE_ID_PATTERN = "[a-z0-9][a-z0-9_\\-]*";
-
-/** Rename, and move entries out: each rewrites the links that lead to what changes, in every space. */
-function restructurePanel(overview, space) {
-  const otherSpaces = overview.settings.spaces.filter((candidate) => candidate.id !== space.id);
-
-  const newId = textInput("", { required: true, pattern: SPACE_ID_PATTERN, maxlength: 64, placeholder: "household", "aria-label": "New id" });
-  newId.addEventListener("input", () => {
-    const taken = overview.settings.spaces.some((candidate) => candidate.id === newId.value.trim());
-    newId.setCustomValidity(taken ? "A space with this id exists" : "");
-  });
-  const rename = actionForm(
-    { class: "stack" },
-    () => {
-      const target = newId.value.trim();
-      return confirm(
-        `Rename “${space.id}” to “${target}”? Links to it in every space, its folder, members, tokens, reminders and settings follow. Bookmarks, chat links, scripts and agent prompts that name “${space.id}” do not.`,
-      )
-        ? { action: "rename_space", space_id: space.id, new_id: target }
-        : null;
-    },
-    "Rename space",
-    labelled("New id", newId, "Lowercase letters, digits, “-” or “_”."),
-  );
-
-  const parts = [element("h4", null, "Rename"), rename, element("h4", null, "Move entries to another space")];
-  if (!otherSpaces.length) {
-    parts.push(element("p", { class: "hint" }, "Add another space to move entries into."));
-  } else if (!mayInSpace(space.id, "read")) {
-    parts.push(element("p", { class: "hint" }, "To choose entries, make yourself a member who may read this space."));
-  } else {
-    parts.push(moveEntriesForm(space, otherSpaces));
-  }
-  return element("div", { class: "stack" }, ...parts);
-}
-
-/** Pick entries (filter by folder or title) and the space they move to. */
-function moveEntriesForm(space, otherSpaces) {
-  const target = select(otherSpaces.map((candidate) => [candidate.id, candidate.id]), otherSpaces[0].id, { "aria-label": "Move to" });
-  const filter = element("input", { type: "search", placeholder: "Filter by folder or title, such as people/", "aria-label": "Filter entries" });
-  const listArea = element("div");
-  const chosen = new Set();
-  const count = element("span", { class: "hint" }, "No entries chosen.");
-  let entries = [];
-  const showCount = () => {
-    count.textContent = chosen.size ? `${chosen.size} entr${chosen.size === 1 ? "y" : "ies"} chosen.` : "No entries chosen.";
-  };
-  const showList = () => {
-    const needle = filter.value.trim().toLowerCase();
-    const shown = entries.filter((entry) => !needle || `${entry.path} ${entry.title || ""}`.toLowerCase().includes(needle));
-    const selectShown = element("button", {
-      type: "button",
-      class: "small",
-      onclick: () => {
-        for (const entry of shown) {
-          chosen.add(entry.path);
-        }
-        showCount();
-        showList();
-      },
-    }, `Choose all ${shown.length} shown`);
-    const clear = element("button", {
-      type: "button",
-      class: "small",
-      onclick: () => {
-        chosen.clear();
-        showCount();
-        showList();
-      },
-    }, "Clear");
-    listArea.replaceChildren(
-      element("div", { class: "actions" }, selectShown, clear),
-      pagedList(
-        shown,
-        (entry) => {
-          const box = checkbox("", chosen.has(entry.path));
-          box.input.addEventListener("change", () => {
-            if (box.input.checked) {
-              chosen.add(entry.path);
-            } else {
-              chosen.delete(entry.path);
-            }
-            showCount();
-          });
-          box.label.append(element("span", { class: "path" }, entry.path), entry.title ? ` — ${entry.title}` : "");
-          return element("li", null, box.label);
-        },
-        { tag: "ul", attributes: { class: "plain" }, size: 15 },
-      ),
-    );
-  };
-  filter.addEventListener("input", showList);
-  // The entry list loads when asked for, not for every space card at once.
-  const load = element("button", {
-    type: "button",
-    class: "small",
-    onclick: () => {
-      listArea.replaceChildren(element("p", { class: "hint" }, "Loading entries…"));
-      api("GET", `/v1/graph?spaces=${encodeURIComponent(space.id)}&include_inbox=true&include_archived=true`)
-        .then((graph) => {
-          entries = graph.nodes.filter((node) => !node.missing && node.path !== "index.md");
-          showList();
-        })
-        .catch((error) => listArea.replaceChildren(errorNotice(error)));
-    },
-  }, "Choose entries…");
-  listArea.append(load);
-
-  return actionForm(
-    { class: "stack" },
-    () => {
-      if (!chosen.size) {
-        throw new Error("Choose at least one entry.");
-      }
-      return confirm(`Move ${chosen.size} entr${chosen.size === 1 ? "y" : "ies"} from “${space.id}” to “${target.value}”? Links to them in every space are rewritten, and their reminders follow.`)
-        ? { action: "move_entries", from: space.id, to: target.value, paths: [...chosen] }
-        : null;
-    },
-    "Move entries",
-    labelled("Move to", target, "Entries keep their paths; the target must not have them already."),
-    filter,
-    listArea,
-    count,
-  );
-}
-
-// ---------------------------------------------------------------------------
-// People
-
-function principalForm(overview, principal) {
-  const isNew = !principal;
-  const principalId = textInput(principal ? principal.principal_id : "", {
-    required: true,
-    placeholder: "anna",
-    pattern: IDENTIFIER_PATTERN,
-    maxlength: 64,
-    readonly: !isNew,
-  });
-  const displayName = textInput(principal ? principal.display_name : "", { required: true, maxlength: 300 });
-  const kind = select([["user", "User (a person)"], ["agent", "Agent (an AI client)"]], principal ? principal.kind : "user", { disabled: !isNew });
-  const admin = checkbox("Admin: may change configuration and access", principal ? principal.admin : false);
-  const adminHint = element("span", { class: "hint" });
-  // Agents cannot be admins, and the last admin stays an admin.
-  const syncAdmin = () => {
-    const lastAdmin = principal && principal.admin && adminCount(overview) === 1;
-    if (kind.value === "agent") {
-      admin.input.checked = false;
-      admin.input.disabled = true;
-      adminHint.textContent = "Agents cannot be admins.";
-    } else if (lastAdmin) {
-      admin.input.checked = true;
-      admin.input.disabled = true;
-      adminHint.textContent = "The last admin; make someone else admin first.";
-    } else {
-      admin.input.disabled = false;
-      adminHint.textContent = "";
-    }
-  };
-  // An agent may work for one user: it then manages that user's reminders.
-  const users = overview.principals.filter((candidate) => candidate.kind === "user");
-  const worksFor = select(
-    [["", "Nobody"], ...users.map((user) => [user.principal_id, `${user.display_name} (${user.principal_id})`])],
-    principal ? overview.agent_owners[principal.principal_id] || "" : "",
-    { "aria-label": "Works for" },
-  );
-  const worksForLabel = labelled("Works for", worksFor, "It may then set and manage this person's reminders (never their settings).");
-  const syncKind = () => {
-    syncAdmin();
-    worksForLabel.hidden = kind.value !== "agent";
-  };
-  kind.addEventListener("change", syncKind);
-  syncKind();
-  return actionForm(
-    { class: "stack" },
-    () => {
-      const action = {
-        action: "put_principal",
-        principal_id: principalId.value.trim(),
-        display_name: displayName.value.trim(),
-        kind: kind.value,
-        admin: admin.input.checked,
-      };
-      if (kind.value === "agent" && worksFor.value) {
-        action.acts_for = worksFor.value;
-      }
-      return action;
-    },
-    isNew ? "Add" : "Save",
-    element(
-      "div",
-      { class: "row" },
-      labelled("Id", principalId, isNew ? `${IDENTIFIER_HINT} Used in git history and the audit log.` : "Ids do not change."),
-      labelled("Display name", displayName),
-      labelled("Kind", kind),
-    ),
-    element("div", { class: "row-inline" }, admin.label, adminHint),
-    worksForLabel,
-  );
-}
-
-function peopleTab(overview) {
-  const parts = [];
-  parts.push(pagedList(overview.principals, (principal) => {
-    const messageArea = element("div");
-    const memberships = overview.memberships.filter((membership) => membership.principal_id === principal.principal_id);
-    const tokens = overview.tokens.filter((token) => token.principal_id === principal.principal_id && !token.revoked_at);
-    const isMe = principal.principal_id === state.session.principal.principal_id;
-    const lastAdmin = principal.admin && adminCount(overview) === 1;
-    const soleOwnerOf = memberships.filter((membership) => membership.role === "owner" && ownerCount(overview, membership.space_id) === 1);
-    let blockedBecause = null;
-    if (isMe) {
-      blockedBecause = "you cannot remove yourself";
-    } else if (lastAdmin) {
-      blockedBecause = "the last admin";
-    }
-    return (
-      element(
-        "article",
-        { class: "card" },
-        element("h3", null, principal.display_name, " ", element("span", { class: "path" }, principal.principal_id)),
-        element(
-          "div",
-          { class: "meta" },
-          badge(principal.kind, principal.kind === "agent" ? "" : "accent"),
-          principal.admin ? badge("admin", "warning") : null,
-          overview.agent_owners[principal.principal_id] ? element("span", null, `works for ${overview.agent_owners[principal.principal_id]}`) : null,
-          isMe ? badge("you", "success") : null,
-          element("span", null, memberships.length ? memberships.map((membership) => `${membership.space_id} (${membership.role})`).join(", ") : "no spaces"),
-          element("span", null, `${tokens.length} active token${tokens.length === 1 ? "" : "s"}`),
-        ),
-        messageArea,
-        details("Edit", false, principalForm(overview, principal)),
-        element(
-          "div",
-          { class: "actions" },
-          actionButton("Remove", { action: "remove_principal", principal_id: principal.principal_id }, {
-            tone: "danger",
-            messageArea,
-            blockedBecause,
-            confirm: `Remove ${principal.display_name}? Their memberships end and their tokens are revoked.${
-              soleOwnerOf.length ? ` They are the only owner of ${soleOwnerOf.map((membership) => membership.space_id).join(", ")}.` : ""
-            }`,
-          }),
-        ),
-      )
-    );
-  }));
-  parts.push(sectionCard("Add a person or agent", "Then give them a role in a space (Spaces) and a token (Tokens).", principalForm(overview, null)));
-  return parts;
-}
-
-// ---------------------------------------------------------------------------
-// Roles
-
-function roleForm(overview, role) {
-  const isNew = !role;
-  const name = textInput(role ? role.name : "", {
-    required: true,
-    placeholder: "reviewer",
-    pattern: "[a-z][a-z0-9_\\-]*",
-    maxlength: 64,
-    readonly: !isNew,
-  });
-  const description = textInput(role ? role.description : "", { required: true, maxlength: 300, placeholder: "What people with this role do" });
-  const boxes = overview.catalog.space_operations.map((operation) => ({
-    operation,
-    ...checkbox(`${operation} — ${OPERATION_HINTS[operation] || ""}`, role ? role.operations.includes(operation) : false),
-  }));
-  const form = actionForm(
-    { class: "stack" },
-    () => ({
-      action: "put_role",
-      name: name.value.trim(),
-      description: description.value.trim(),
-      operations: boxes.filter((box) => box.input.checked).map((box) => box.operation),
-    }),
-    isNew ? "Add role" : "Save role",
-    element("div", { class: "row" }, labelled("Name", name, isNew ? "Lowercase; starts with a letter." : "Names do not change."), labelled("Description", description)),
-    fieldset("Grants, inside each space it is held", element("div", { class: "stack" }, boxes.map((box) => box.label))),
-  );
-  // A role must grant something.
-  const sync = () => {
-    form.submitButton.disabled = !boxes.some((box) => box.input.checked);
-  };
-  for (const box of boxes) {
-    box.input.addEventListener("change", sync);
-  }
-  sync();
-  return form;
-}
-
-function rolesTab(overview) {
-  const parts = [
-    element(
-      "p",
-      { class: "hint" },
-      "A role is what a person may do inside a space. A token may narrow it further, never widen it. Personal settings and administration are granted on tokens, not roles.",
-    ),
-  ];
-  parts.push(pagedList(overview.roles, (role) => {
-    const messageArea = element("div");
-    const holders = overview.memberships.filter((membership) => membership.role === role.name).length;
-    return (
-      element(
-        "article",
-        { class: "card" },
-        element("h3", null, role.name, " ", role.builtin ? badge("built in", "accent") : null),
-        element("p", { class: "snippet" }, role.description),
-        element("div", { class: "meta" }, role.operations.map((operation) => badge(operation)), element("span", null, `held ${holders} time${holders === 1 ? "" : "s"}`)),
-        messageArea,
-        role.builtin
-          ? element("p", { class: "hint" }, "Built in: grants every operation inside a space and cannot change.")
-          : [
-              details("Edit", false, roleForm(overview, role)),
-              element(
-                "div",
-                { class: "actions" },
-                actionButton("Remove role", { action: "remove_role", name: role.name }, {
-                  tone: "danger",
-                  messageArea,
-                  blockedBecause: holders ? `held by ${holders}; reassign them first` : null,
-                  confirm: `Remove role “${role.name}”?`,
-                }),
-              ),
-            ],
-      )
-    );
-  }));
-  parts.push(sectionCard("Add a role", null, roleForm(overview, null)));
-  return parts;
-}
-
-// ---------------------------------------------------------------------------
-// Tokens
-
-function tokensTab(overview) {
-  const parts = [issuedTokenNotice()];
-  const active = overview.tokens.filter((token) => !token.revoked_at);
-  const revoked = overview.tokens.filter((token) => token.revoked_at);
-  const tokenCard = (token) => {
-    const messageArea = element("div");
-    const isCurrent = token.token_id === state.session.token_id;
-    return element(
-      "article",
-      { class: "card" },
-      element("h3", null, token.token_id, " ", element("span", { class: "hint" }, `for ${token.principal_id}`)),
-      element(
-        "div",
-        { class: "meta" },
-        token.revoked_at ? badge(`revoked ${formatTimestamp(token.revoked_at)}`, "danger") : badge("active", "success"),
-        isCurrent ? badge("this session", "accent") : null,
-        element("span", null, token.all_spaces ? "all spaces" : token.allowed_spaces.join(", ")),
-        element("span", null, `created ${formatTimestamp(token.created_at)}`),
-      ),
-      token.description ? element("p", { class: "snippet" }, token.description) : null,
-      element("div", { class: "meta" }, token.allowed_operations.map((operation) => badge(operation, operation === "administer" ? "warning" : ""))),
-      messageArea,
-      token.revoked_at
-        ? null
-        : element(
-            "div",
-            { class: "actions" },
-            actionButton("Revoke", { action: "revoke_token", token_id: token.token_id }, {
-              tone: "danger",
-              messageArea,
-              blockedBecause: isCurrent ? "the token you are signed in with" : null,
-              confirm: `Revoke token “${token.token_id}”? Anything using it stops working.`,
-            }),
-          ),
-    );
-  };
-  parts.push(pagedList(active, tokenCard));
-
-  const principal = select(principalOptions(overview.principals), overview.principals.length ? overview.principals[0].principal_id : "");
-  const tokenId = textInput("", { placeholder: "Generated if empty", pattern: IDENTIFIER_PATTERN, maxlength: 64 });
-  const description = textInput("", { placeholder: "Laptop CLI, coding agent over MCP, …", maxlength: 300 });
-  const allSpaces = checkbox("All spaces this principal is a member of, including future ones", true);
-  const spaceBoxes = overview.settings.spaces.map((space) => ({ spaceId: space.id, ...checkbox(space.id, false) }));
-  const spacePicker = element("div", { class: "choices" }, spaceBoxes.map((box) => box.label));
-  const operationBoxes = overview.catalog.operations.map((operation) => ({
-    operation,
-    ...checkbox(`${operation} — ${OPERATION_HINTS[operation] || ""}`, TOKEN_PRESETS.user.includes(operation)),
-  }));
-  const problem = element("p", { class: "hint" });
-  let sync = () => {};
-  const presetButtons = [
-    ["user", "Person"],
-    ["agent", "AI agent"],
-    ["reader", "Read only"],
-    ["admin", "Everything"],
-  ].map(([name, text]) => {
-    const button = element("button", { type: "button", class: "small" }, text);
-    button.addEventListener("click", () => {
-      for (const box of operationBoxes) {
-        if (!box.input.disabled) {
-          box.input.checked = name === "admin" || TOKEN_PRESETS[name].includes(box.operation);
-        }
-      }
-      sync();
-    });
-    return button;
-  });
-
-  const form = actionForm(
-    { class: "stack" },
-    () => ({
-      action: "issue_token",
-      principal_id: principal.value,
-      token_id: tokenId.value.trim() || null,
-      description: description.value.trim() || null,
-      all_spaces: allSpaces.input.checked,
-      spaces: allSpaces.input.checked ? [] : spaceBoxes.filter((box) => box.input.checked).map((box) => box.spaceId),
-      operations: operationBoxes.filter((box) => box.input.checked).map((box) => box.operation),
-    }),
-    "Issue token",
-    element("div", { class: "row" }, labelled("For", principal), labelled("Token id", tokenId), labelled("Description", description)),
-    fieldset("Spaces", allSpaces.label, spacePicker),
-    fieldset("Operations", element("div", { class: "actions" }, presetButtons), element("div", { class: "stack" }, operationBoxes.map((box) => box.label))),
-    problem,
-  );
-
-  // Operations the holder could never use are unavailable; the button waits
-  // for at least one operation and a space choice.
-  sync = () => {
-    const holder = findPrincipal(overview, principal.value);
-    for (const box of operationBoxes) {
-      const unusable =
-        (box.operation === "manage_notifications" && holder && holder.kind === "agent" && !overview.agent_owners[holder.principal_id]) ||
-        (box.operation === "administer" && !(holder && holder.kind === "user" && holder.admin));
-      box.input.disabled = unusable;
-      if (unusable) {
-        box.input.checked = false;
-      }
-    }
-    spacePicker.hidden = allSpaces.input.checked;
-    const hasOperation = operationBoxes.some((box) => box.input.checked);
-    const hasScope = allSpaces.input.checked || spaceBoxes.some((box) => box.input.checked);
-    form.submitButton.disabled = !principal.value || !hasOperation || !hasScope;
-    if (!principal.value) {
-      problem.textContent = "Add a person or agent first.";
-    } else if (!hasOperation) {
-      problem.textContent = "Choose at least one operation.";
-    } else if (!hasScope) {
-      problem.textContent = "Choose spaces, or all spaces.";
-    } else {
-      problem.textContent = "";
-    }
-  };
-  principal.addEventListener("change", () => {
-    const holder = findPrincipal(overview, principal.value);
-    for (const box of operationBoxes) {
-      box.input.checked = TOKEN_PRESETS[holder && holder.kind === "agent" ? "agent" : "user"].includes(box.operation);
-    }
-    sync();
-  });
-  for (const control of [allSpaces.input, ...spaceBoxes.map((box) => box.input), ...operationBoxes.map((box) => box.input)]) {
-    control.addEventListener("change", sync);
-  }
-  sync();
-
-  parts.push(
-    sectionCard(
-      "Issue a token",
-      "A token signs in the web UI, the CLI or an MCP client. What it may do is the overlap of its operations and the holder's role in each space.",
-      form,
-    ),
-  );
-  if (revoked.length) {
-    parts.push(details(`Revoked tokens (${revoked.length})`, false, pagedList(revoked, tokenCard)));
-  }
-  return parts;
-}
 
 // ---------------------------------------------------------------------------
 // Entry types
@@ -836,7 +135,7 @@ function entryTypeForm(definition) {
     maxlength: 300,
     placeholder: "Step-by-step instructions for recurring tasks",
   });
-  const dueDates = checkbox("Due dates: entries can have a due date and an assignee, be completed, and get reminders", definition ? definition.due_dates : false);
+  const dueDates = checkbox("Due dates: entries can have a due date, be completed, and get reminders", definition ? definition.due_dates : false);
   const extractable = checkbox("Extractable: extraction from sources may propose this type", definition ? definition.extractable : true);
   const schedules = checkbox("Schedules: entries can carry a repeating reminder (such as every Saturday at 9:00)", definition ? definition.schedules : false);
   // Folders the service reserves are never accepted.
@@ -856,7 +155,7 @@ function entryTypeForm(definition) {
     }),
     isNew ? "Add type" : "Save type",
     element("div", { class: "row" }, labelled("Name", name, isNew ? IDENTIFIER_HINT : "Names do not change."), labelled("Folder", folder, "Accepted entries go here; not inbox or archive.")),
-    labelled("Description", description, "Shown to people, and to the model when it extracts entries."),
+    labelled("Description", description, "Shown in pickers, and to the model when it extracts entries."),
     dueDates.label,
     extractable.label,
     schedules.label,
@@ -1030,7 +329,7 @@ function taskRoutes(overview, task) {
 
 /** One model in a task's list: provider, model and the options its adapter takes. */
 function routeEditor(overview, task, capable, route) {
-  const isEmbed = task === "embed" || task === "private_embed";
+  const isEmbed = task === "embed";
   const provider = select(
     capable.map(([name, config]) => [name, `${name} (${adapterById(overview, config.adapter).label})`]),
     route ? route.provider : capable[0][0],
@@ -1131,7 +430,7 @@ function routeEditor(overview, task, capable, route) {
  *  routes take fallbacks; embedding routes take one model. */
 function routeRow(overview, task) {
   const routes = taskRoutes(overview, task);
-  const isEmbed = task === "embed" || task === "private_embed";
+  const isEmbed = task === "embed";
   const capable = Object.entries(overview.settings.llm.providers).filter(([, provider]) => {
     const descriptor = adapterById(overview, provider.adapter);
     return descriptor && (isEmbed ? descriptor.serves_embeddings : descriptor.serves_chat);
@@ -1309,7 +608,7 @@ function channelForm(overview, channel) {
           }
         : { action: "put_channel", name: nameInput.value.trim(), kind: "log" },
     name ? "Save channel" : "Add channel",
-    element("div", { class: "row" }, labelled("Name", nameInput, "Users pick channels by this name."), labelled("Kind", kind)),
+    element("div", { class: "row" }, labelled("Name", nameInput, "Reminder settings pick channels by this name."), labelled("Kind", kind)),
     webhookFields,
   );
 }
@@ -1322,7 +621,7 @@ function remindersAdminTab(overview) {
   const parts = [
     sectionCard(
       "Schedule",
-      "Reminders are sent on time: the scheduler wakes when the next one is due (a set reminder, a routine's schedule, or someone's delivery time for commitment reminders). The tick is the longest it waits in between, and when failed deliveries are retried.",
+      "Reminders are sent on time: the scheduler wakes when the next one is due (a set reminder, a routine's schedule, or the delivery time for commitment reminders). The tick is the longest it waits in between, and when failed deliveries are retried.",
       actionForm(
         { class: "stack" },
         () => ({
@@ -1373,7 +672,7 @@ function remindersAdminTab(overview) {
 }
 
 // ---------------------------------------------------------------------------
-// General: git identity and ingestion thresholds
+// General: owner names, git identity and ingestion thresholds
 
 function generalTab(overview) {
   const settings = overview.settings;
@@ -1393,10 +692,21 @@ function generalTab(overview) {
   const inputs = Object.fromEntries(
     Object.entries(fields).map(([key, [, min, max, step]]) => [key, numberInput(ingest[key], { min, max, step, required: true })]),
   );
+  const ownerNames = listEditor(settings.owner_names, "Sam", "Add name");
   return [
     sectionCard(
+      "Owner names",
+      "Names the owner goes by in sources, so extraction can tell the owner's own statements from others'. Ingest may add more per source.",
+      actionForm(
+        { class: "stack" },
+        () => ({ action: "set_owner_names", names: ownerNames.values() }),
+        "Save",
+        labelled("Names", ownerNames.element),
+      ),
+    ),
+    sectionCard(
       "Git identity",
-      "Author of the commits the service makes in space repositories. The person who made a change is in each commit message.",
+      "Author of the commits the service makes in the vault repository.",
       actionForm(
         { class: "stack" },
         () => ({ action: "set_committer", name: committerName.value.trim(), email: committerEmail.value.trim() }),
@@ -1421,31 +731,10 @@ function generalTab(overview) {
 }
 
 // ---------------------------------------------------------------------------
-// History and audit
+// History
 
-async function historyTab(route, overview) {
-  const deniedOnly = route.query.has("denied");
-  const spaceFilter = route.query.get("space") || "";
-  const auditQuery = new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(offsetFrom(route, "audit_offset")) });
-  if (deniedOnly) {
-    auditQuery.set("outcome", "denied");
-  }
-  if (spaceFilter) {
-    auditQuery.set("space", spaceFilter);
-  }
-  const [history, audit] = await Promise.all([
-    api("GET", `/v1/admin/history?limit=${PAGE_SIZE}&offset=${offsetFrom(route, "history_offset")}`),
-    api("GET", `/v1/admin/audit?${auditQuery}`),
-  ]);
-  const denied = checkbox("Denied only", deniedOnly);
-  const space = select(
-    [["", "All spaces"], ...overview.settings.spaces.map((candidate) => [candidate.id, candidate.id])],
-    spaceFilter,
-    { "aria-label": "Space" },
-  );
-  const applyFilters = () => navigate(routeHref("admin/history", { denied: denied.input.checked, space: space.value }));
-  denied.input.addEventListener("change", applyFilters);
-  space.addEventListener("change", applyFilters);
+async function historyTab(route) {
+  const history = await api("GET", `/v1/admin/history?limit=${PAGE_SIZE}&offset=${offsetFrom(route, "history_offset")}`);
   return [
     element("h3", null, "Configuration changes"),
     element(
@@ -1457,40 +746,11 @@ async function historyTab(route, overview) {
           null,
           element("strong", null, `#${revision.revision} `),
           revision.summary,
-          element("div", { class: "meta" }, element("span", null, formatTimestamp(revision.created_at)), element("span", null, `by ${revision.created_by}`)),
+          element("div", { class: "meta" }, element("span", null, formatTimestamp(revision.created_at))),
         ),
       ),
     ),
     pager(history.page, history.revisions.length, "history_offset"),
-    element("div", { class: "view-header" }, element("h3", null, "Audit log"), element("div", { class: "filters" }, space, denied.label)),
-    audit.events.length
-      ? element(
-          "div",
-          { class: "table-scroll" },
-          element(
-            "table",
-            { class: "audit" },
-            element("thead", null, element("tr", null, ["When", "Who", "Operation", "Space", "Target", "Outcome"].map((heading) => element("th", null, heading)))),
-            element(
-              "tbody",
-              null,
-              audit.events.map((event) =>
-                element(
-                  "tr",
-                  { class: event.outcome === "denied" ? "denied" : null },
-                  element("td", null, formatTimestamp(event.occurred_at)),
-                  element("td", null, event.principal_id || "—"),
-                  element("td", null, event.operation),
-                  element("td", null, event.space_id || "—"),
-                  element("td", { class: "path" }, event.target_path || ""),
-                  element("td", null, event.outcome, event.reason ? element("div", { class: "hint" }, event.reason) : null),
-                ),
-              ),
-            ),
-          ),
-        )
-      : emptyState("Nothing logged."),
-    pager(audit.page, audit.events.length, "audit_offset"),
   ];
 }
 
@@ -1498,10 +758,7 @@ async function historyTab(route, overview) {
 // The view
 
 async function adminView(route) {
-  const tab = ADMIN_TABS.some(([name]) => name === route.segments[0]) ? route.segments[0] : "spaces";
-  if (tab !== "tokens") {
-    adminState.issuedToken = null;
-  }
+  const tab = ADMIN_TABS.some(([name]) => name === route.segments[0]) ? route.segments[0] : ADMIN_TABS[0][0];
   const tabs = element(
     "nav",
     { class: "tabs", "aria-label": "Administration" },
@@ -1509,16 +766,12 @@ async function adminView(route) {
   );
   const overview = await api("GET", "/v1/admin");
   const builders = {
-    spaces: spacesTab,
-    people: peopleTab,
-    roles: rolesTab,
-    tokens: tokensTab,
     types: typesTab,
     models: modelsTab,
     reminders: remindersAdminTab,
     general: generalTab,
   };
-  const body = tab === "history" ? await historyTab(route, overview) : builders[tab](overview);
+  const body = tab === "history" ? await historyTab(route) : builders[tab](overview);
   return element(
     "div",
     { class: "admin" },

@@ -253,7 +253,7 @@ function graphCanvas(graph, options) {
     if (!filter) {
       return true;
     }
-    return `${node.title || ""} ${node.path}`.toLowerCase().includes(filter);
+    return `${node.title || ""} ${node.id}`.toLowerCase().includes(filter);
   };
 
   const draw = () => {
@@ -323,7 +323,7 @@ function graphCanvas(graph, options) {
       if (dimmed(node) && !always) {
         continue;
       }
-      const label = node.title || node.path.replace(/\.md$/, "").split("/").pop();
+      const label = node.title || node.id.replace(/\.md$/, "").split("/").pop();
       context.globalAlpha = node.missing ? 0.7 : 1;
       context.fillStyle = node.missing ? muted : text;
       context.fillText(label.length > 40 ? `${label.slice(0, 39)}…` : label, node.x, node.y + radiusOf(node) + 2 / view.scale);
@@ -396,8 +396,8 @@ function graphCanvas(graph, options) {
     }
     const bounds = frame.getBoundingClientRect();
     tooltip.replaceChildren(
-      element("strong", null, node.title || node.path),
-      element("div", { class: "hint" }, node.missing ? `${node.space_id}: not written yet` : `${node.entry_type} · ${node.space_id}:${node.path}`),
+      element("strong", null, node.title || node.id),
+      element("div", { class: "hint" }, node.missing ? "Not written yet" : `${node.entry_type} · ${node.id}`),
       element("div", { class: "hint" }, `${node.degree} link${node.degree === 1 ? "" : "s"}`),
     );
     tooltip.hidden = false;
@@ -451,7 +451,7 @@ function graphCanvas(graph, options) {
     }
     panning = null;
     if (!moved && node && !node.missing) {
-      navigate(entryHref(node.space_id, node.path));
+      navigate(entryHref(node.id));
     }
     if (!moved && !node) {
       hovered = nodeAt(event.clientX, event.clientY);
@@ -516,8 +516,6 @@ function graphCanvas(graph, options) {
 }
 
 async function graphView(route) {
-  const spaces = spacesAllowing("read");
-  const space = route.query.get("space") || "";
   const focusId = route.query.get("focus") || "";
   const depth = route.query.get("depth") || "1";
   const showInbox = route.query.has("inbox");
@@ -526,7 +524,6 @@ async function graphView(route) {
   const hideMissing = route.query.has("no_missing");
   const hiddenTypes = new Set((route.query.get("hide") || "").split(",").filter(Boolean));
 
-  const spaceSelect = select(spaceOptions(spaces, true), space, { "aria-label": "Space" });
   const depthSelect = select(LOCAL_DEPTHS, depth, { "aria-label": "Depth" });
   const filterInput = element("input", { type: "search", placeholder: "Highlight titles…", "aria-label": "Highlight" });
   const inbox = checkbox("Inbox", showInbox);
@@ -535,7 +532,6 @@ async function graphView(route) {
   const missing = checkbox("Missing links", !hideMissing);
   const apply = (changes) => {
     const parameters = {
-      space: spaceSelect.value,
       focus: focusId,
       depth: focusId && depthSelect.value !== "1" ? depthSelect.value : "",
       inbox: inbox.input.checked,
@@ -547,14 +543,11 @@ async function graphView(route) {
     };
     navigate(routeHref("graph", parameters));
   };
-  for (const control of [spaceSelect, depthSelect, inbox.input, archived.input, orphans.input, missing.input]) {
+  for (const control of [depthSelect, inbox.input, archived.input, orphans.input, missing.input]) {
     control.addEventListener("change", () => apply({}));
   }
 
   const query = new URLSearchParams();
-  if (space) {
-    query.set("spaces", space);
-  }
   if (showInbox) {
     query.set("include_inbox", "true");
   }
@@ -627,7 +620,6 @@ async function graphView(route) {
     element(
       "div",
       { class: "filters" },
-      spaces.length > 1 ? spaceSelect : null,
       element("div", { class: "grow" }, filterInput),
       inbox.label,
       archived.label,
@@ -638,12 +630,12 @@ async function graphView(route) {
       ? element(
           "div",
           { class: "filters" },
-          element("span", null, "Around ", entryLink(focusNode.space_id, focusNode.path, focusNode.title || focusNode.path), ":"),
+          element("span", null, "Around ", entryLink(focusNode.id, focusNode.title || focusNode.id), ":"),
           depthSelect,
-          element("a", { href: routeHref("graph", { space }) }, "Show the whole graph"),
+          element("a", { href: routeHref("graph") }, "Show the whole graph"),
         )
       : null,
-    graph.truncated ? notice("warning", "The graph is too large to draw whole; pick a space to see all of it.") : null,
+    graph.truncated ? notice("warning", "The graph is too large to draw whole; some entries are left out.") : null,
     legend,
     drawn
       ? element("div", { class: "graph-panel" }, drawn.frame, element("div", { class: "graph-toolbar" }, element("span", { class: "hint" }, summary), drawn.controls))

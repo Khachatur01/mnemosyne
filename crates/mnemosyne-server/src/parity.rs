@@ -7,11 +7,11 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
     ("/healthz", &[]),
     ("/v1/session", &["whoami"]),
     ("/v1/search", &["search"]),
-    ("/v1/spaces/{space_id}/entries/{*entry_path}", &["read"]),
-    ("/v1/spaces/{space_id}/inbox", &["review_inbox", "remember"]),
-    ("/v1/spaces/{space_id}/inbox/review", &["review_inbox"]),
-    ("/v1/spaces/{space_id}/inbox/merge-draft", &["review_inbox"]),
-    ("/v1/spaces/{space_id}/ingest", &["ingest"]),
+    ("/v1/entries/{*entry_path}", &["read"]),
+    ("/v1/inbox", &["review_inbox", "remember"]),
+    ("/v1/inbox/review", &["review_inbox"]),
+    ("/v1/inbox/merge-draft", &["review_inbox"]),
+    ("/v1/ingest", &["ingest"]),
     ("/v1/ingest/jobs", &["ingest_jobs"]),
     (
         "/v1/ingest/jobs/{job_id}",
@@ -19,14 +19,9 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
     ),
     ("/v1/graph", &["graph"]),
     ("/v1/commitments", &["list_commitments"]),
-    ("/v1/spaces/{space_id}/commitments", &["list_commitments"]),
-    (
-        "/v1/spaces/{space_id}/commitments/complete",
-        &["complete_commitment"],
-    ),
+    ("/v1/commitments/complete", &["complete_commitment"]),
     ("/v1/notifications/preferences", &["reminder_settings"]),
     ("/v1/notifications/link-codes", &["link_chat"]),
-    ("/v1/notifications/link", &[]),
     ("/v1/link-codes/redeem", &[]),
     ("/v1/reminders", &["list_reminders", "set_reminder"]),
     ("/v1/reminders/upcoming", &["upcoming_reminders"]),
@@ -36,7 +31,6 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
     ("/v1/admin", &["admin_overview"]),
     ("/v1/admin/actions", &["administer"]),
     ("/v1/admin/history", &["admin_history"]),
-    ("/v1/admin/audit", &["audit_log"]),
     (
         "/v1/admin/providers/{provider}/models",
         &["provider_models"],
@@ -47,12 +41,8 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
 const REST_ONLY: &[(&str, &str)] = &[
     ("/healthz", "liveness probe for monitoring, no data"),
     (
-        "/v1/notifications/link",
-        "a chat bot signs its own link out; no MCP client holds a link token",
-    ),
-    (
         "/v1/link-codes/redeem",
-        "chat bots trade a code for a token; they have no MCP session and the code is the credential",
+        "chat bots trade a code for the owner token; they have no MCP session and the code is the credential",
     ),
 ];
 

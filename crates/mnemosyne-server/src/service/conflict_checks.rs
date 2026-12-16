@@ -16,31 +16,28 @@ use crate::error::ServerError;
 const IDLE_CHECK: Duration = Duration::from_secs(600);
 
 impl MnemosyneService {
-    /// Runs every pending conflict check, space by space. Returns how many
-    /// proposals were checked. A failed check keeps its mark for next time.
+    /// Runs every pending conflict check. Returns how many proposals were
+    /// checked. A failed check keeps its mark for next time.
     pub async fn run_pending_conflict_checks(&self) -> Result<usize, ServerError> {
         let mut checked = 0;
-        let runtime = self.runtime();
-        for (space_id, repository) in &runtime.spaces {
-            let pending: Vec<_> = repository
-                .read_all_entries()?
-                .into_iter()
-                .filter(|(path, document)| {
-                    path.as_str().starts_with(INBOX_FOLDER)
-                        && document
-                            .frontmatter
-                            .extra
-                            .contains_key(keys::CONFLICT_CHECK)
-                })
-                .map(|(path, _)| path)
-                .collect();
-            let target = self.space_target(space_id, repository);
-            for path in pending {
-                match self.pipeline.check_conflicts(&target, &path).await {
-                    Ok(Some(_)) => checked += 1,
-                    Ok(None) => {}
-                    Err(error) => eprintln!("conflict check of {space_id}/{path}: {error}"),
-                }
+        let vault = self.vault();
+        let pending: Vec<_> = vault
+            .read_all_entries()?
+            .into_iter()
+            .filter(|(path, document)| {
+                path.as_str().starts_with(INBOX_FOLDER)
+                    && document
+                        .frontmatter
+                        .extra
+                        .contains_key(keys::CONFLICT_CHECK)
+            })
+            .map(|(path, _)| path)
+            .collect();
+        for path in pending {
+            match self.pipeline.check_conflicts(&vault, &path).await {
+                Ok(Some(_)) => checked += 1,
+                Ok(None) => {}
+                Err(error) => eprintln!("conflict check of {path}: {error}"),
             }
         }
         Ok(checked)

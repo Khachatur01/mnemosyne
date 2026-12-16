@@ -718,44 +718,10 @@ details.editor[open] > summary {
   margin-bottom: 0.75rem;
 }
 
-code.secret {
-  font-size: 0.95rem;
-  user-select: all;
-  word-break: break-all;
-  white-space: pre-wrap;
-}
-
 ol.history {
   display: grid;
   gap: 0.5rem;
   padding-left: 1.4rem;
-}
-
-.table-scroll {
-  overflow-x: auto;
-}
-
-table.audit {
-  border-collapse: collapse;
-  font-size: 0.875rem;
-  width: 100%;
-}
-
-table.audit th,
-table.audit td {
-  border-bottom: 1px solid var(--border);
-  padding: 0.35rem 0.5rem;
-  text-align: left;
-  vertical-align: top;
-}
-
-table.audit th {
-  color: var(--text-muted);
-  font-weight: 600;
-}
-
-table.audit tr.denied td {
-  color: var(--danger);
 }
 
 fieldset > .actions {
@@ -886,10 +852,4 @@ input:invalid:not(:placeholder-shown) {
   font-weight: 600;
   color: var(--text-muted);
   margin-bottom: 0.25rem;
-}
-
-/* A link into a space the reader cannot open. */
-.link-closed {
-  border-bottom: 1px dotted var(--text-muted);
-  cursor: help;
 }

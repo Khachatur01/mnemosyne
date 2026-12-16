@@ -7,13 +7,12 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use chrono::NaiveDate;
-use mnemosyne_core::{EntryTypeName, ProviderName, SpaceId};
-use mnemosyne_policy::Operation;
+use mnemosyne_core::{EntryTypeName, ProviderName};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::admin::{AdminAction, AuditLogQueryParams, HistoryQueryParams};
+use crate::admin::{AdminAction, HistoryQueryParams};
 use crate::api_types::{
     CompleteCommitmentRequest, DEFAULT_PAGE_SIZE, IngestRequest, ListCommitmentsOptions,
     MergeDraftRequest, NotificationPreferenceUpdate, PageQuery, RemindersQueryParams,
@@ -42,10 +41,7 @@ async fn handle_mcp_get(
     headers: HeaderMap,
 ) -> Result<StatusCode, ServerError> {
     let token = extract_bearer_token(&headers);
-    service
-        .policy()
-        .authenticate(token, Operation::Read, None, Some("mcp:stream"))
-        .await?;
+    service.authenticate(token)?;
     Ok(StatusCode::METHOD_NOT_ALLOWED)
 }
 
@@ -54,10 +50,7 @@ async fn handle_mcp_delete(
     headers: HeaderMap,
 ) -> Result<StatusCode, ServerError> {
     let token = extract_bearer_token(&headers);
-    service
-        .policy()
-        .authenticate(token, Operation::Read, None, Some("mcp:session-close"))
-        .await?;
+    service.authenticate(token)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -67,12 +60,9 @@ async fn handle_mcp_post(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let token = extract_bearer_token(&headers);
-    // Authenticate at the HTTP gateway boundary so missing, malformed, or
-    // revoked tokens always receive HTTP 401 and an audit entry.
-    service
-        .policy()
-        .authenticate(token, Operation::Read, None, Some("mcp:http"))
-        .await?;
+    // Authenticate at the HTTP gateway boundary so a missing or wrong token
+    // always receives HTTP 401.
+    service.authenticate(token)?;
 
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
@@ -281,10 +271,6 @@ fn empty_json_object() -> Value {
 struct McpSearchArgs {
     query: String,
     #[serde(default)]
-    space: Option<SpaceId>,
-    #[serde(default)]
-    spaces: Vec<SpaceId>,
-    #[serde(default)]
     entry_types: Vec<EntryTypeName>,
     #[serde(default)]
     include_inbox: bool,
@@ -301,17 +287,12 @@ struct McpSearchArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct McpReadArgs {
-    space: String,
     path: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct McpListCommitmentsArgs {
-    #[serde(default)]
-    space: Option<SpaceId>,
-    #[serde(default)]
-    spaces: Vec<SpaceId>,
     #[serde(default)]
     include_inbox: bool,
     #[serde(default)]
@@ -324,26 +305,12 @@ struct McpListCommitmentsArgs {
     offset: Option<PageOffset>,
 }
 
-/// Splits `space` off a tool's arguments and parses the rest as the REST
-/// body type, so MCP and REST accept and refuse exactly the same requests.
-fn space_and_body<T: DeserializeOwned>(
-    tool: &str,
-    arguments: Value,
-) -> Result<(String, T), McpCallFailure> {
-    let Value::Object(mut fields) = arguments else {
-        return Err(McpCallFailure::InvalidParams(format!(
-            "`{tool}` arguments must be an object"
-        )));
-    };
-    let Some(Value::String(space)) = fields.remove("space") else {
-        return Err(McpCallFailure::InvalidParams(format!(
-            "`{tool}` needs `space`"
-        )));
-    };
-    let body = serde_json::from_value(Value::Object(fields)).map_err(|error| {
+/// Parses a tool's arguments as the REST body type, so MCP and REST accept
+/// and refuse exactly the same requests.
+fn body<T: DeserializeOwned>(tool: &str, arguments: Value) -> Result<T, McpCallFailure> {
+    serde_json::from_value(arguments).map_err(|error| {
         McpCallFailure::InvalidParams(format!("invalid `{tool}` arguments: {error}"))
-    })?;
-    Ok((space, body))
+    })
 }
 
 async fn handle_tool_call(
@@ -357,21 +324,15 @@ async fn handle_tool_call(
 
     match parsed.name.as_str() {
         "search" => {
-            let mut args: McpSearchArgs =
+            let args: McpSearchArgs =
                 serde_json::from_value(parsed.arguments).map_err(|error| {
                     McpCallFailure::InvalidParams(format!("invalid `search` arguments: {error}"))
                 })?;
-            if let Some(single_space) = args.space.take()
-                && !args.spaces.contains(&single_space)
-            {
-                args.spaces.insert(0, single_space);
-            }
             let response = service
                 .search(
                     raw_token,
                     SearchRequest {
                         query: args.query,
-                        spaces: args.spaces,
                         entry_types: args.entry_types,
                         include_inbox: args.include_inbox,
                         include_archived: args.include_archived,
@@ -387,15 +348,19 @@ async fn handle_tool_call(
             let args: McpReadArgs = serde_json::from_value(parsed.arguments).map_err(|error| {
                 McpCallFailure::InvalidParams(format!("invalid `read` arguments: {error}"))
             })?;
-            let response = service
-                .read_entry(raw_token, &args.space, &args.path)
-                .await?;
+            let response = service.read_entry(raw_token, &args.path).await?;
             Ok(serde_json::to_value(response).expect("serializable EntryView"))
         }
         "remember" => {
-            let (space, request): (String, WriteInboxRequest) =
-                space_and_body("remember", parsed.arguments)?;
-            let response = service.write_inbox(raw_token, &space, request).await?;
+            // What an agent writes is its inference unless it says otherwise.
+            let mut arguments = parsed.arguments;
+            if let Some(fields) = arguments.as_object_mut() {
+                fields
+                    .entry("attribution")
+                    .or_insert_with(|| Value::String("ai-inferred".to_owned()));
+            }
+            let request: WriteInboxRequest = body("remember", arguments)?;
+            let response = service.write_inbox(raw_token, request).await?;
             Ok(serde_json::to_value(response).expect("serializable WriteInboxResponse"))
         }
         "ingest" => {
@@ -405,8 +370,8 @@ async fn handle_tool_call(
                     .entry("source_kind")
                     .or_insert_with(|| Value::String("mcp".to_owned()));
             }
-            let (space, request): (String, IngestRequest) = space_and_body("ingest", arguments)?;
-            let job = service.ingest(raw_token, &space, request).await?;
+            let request: IngestRequest = body("ingest", arguments)?;
+            let job = service.ingest(raw_token, request).await?;
             Ok(serde_json::to_value(job).expect("serializable IngestJobView"))
         }
         "ingest_jobs" => {
@@ -439,22 +404,15 @@ async fn handle_tool_call(
             Ok(serde_json::to_value(job).expect("serializable IngestJobView"))
         }
         "list_commitments" => {
-            let mut args: McpListCommitmentsArgs = serde_json::from_value(parsed.arguments)
-                .map_err(|error| {
+            let args: McpListCommitmentsArgs =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
                     McpCallFailure::InvalidParams(format!(
                         "invalid `list_commitments` arguments: {error}"
                     ))
                 })?;
-            if let Some(single_space) = args.space.take()
-                && !args.spaces.contains(&single_space)
-            {
-                args.spaces.insert(0, single_space);
-            }
-            let explicit = (!args.spaces.is_empty()).then_some(args.spaces.as_slice());
             let response = service
                 .list_commitments(
                     raw_token,
-                    explicit,
                     ListCommitmentsOptions {
                         include_inbox: args.include_inbox,
                         include_archived: args.include_archived,
@@ -470,8 +428,6 @@ async fn handle_tool_call(
             #[serde(deny_unknown_fields)]
             struct GraphArguments {
                 #[serde(default)]
-                spaces: Vec<SpaceId>,
-                #[serde(default)]
                 include_inbox: bool,
                 #[serde(default)]
                 include_archived: bool,
@@ -483,7 +439,6 @@ async fn handle_tool_call(
             let graph = service
                 .knowledge_graph(
                     raw_token,
-                    &args.spaces,
                     GraphOptions {
                         include_inbox: args.include_inbox,
                         include_archived: args.include_archived,
@@ -493,11 +448,8 @@ async fn handle_tool_call(
             Ok(serde_json::to_value(graph).expect("serializable GraphView"))
         }
         "complete_commitment" => {
-            let (space, request): (String, CompleteCommitmentRequest) =
-                space_and_body("complete_commitment", parsed.arguments)?;
-            let response = service
-                .complete_commitment(raw_token, &space, request)
-                .await?;
+            let request: CompleteCommitmentRequest = body("complete_commitment", parsed.arguments)?;
+            let response = service.complete_commitment(raw_token, request).await?;
             Ok(serde_json::to_value(response).expect("serializable CompleteCommitmentResponse"))
         }
         "review_inbox" => {
@@ -512,22 +464,20 @@ async fn handle_tool_call(
                     McpCallFailure::InvalidParams("`review_inbox` needs an `action`".to_owned())
                 })?;
             if action == "list" {
-                let (space, page): (String, PageQuery) = space_and_body("review_inbox", arguments)?;
-                let response = service.list_inbox(raw_token, &space, page).await?;
+                let page: PageQuery = body("review_inbox", arguments)?;
+                let response = service.list_inbox(raw_token, page).await?;
                 return Ok(serde_json::to_value(response).expect("serializable ListInboxResponse"));
             }
             if action == "draft_merge" {
-                let (space, request): (String, MergeDraftRequest) =
-                    space_and_body("review_inbox", arguments)?;
-                let response = service.draft_merge(raw_token, &space, request).await?;
+                let request: MergeDraftRequest = body("review_inbox", arguments)?;
+                let response = service.draft_merge(raw_token, request).await?;
                 return Ok(serde_json::to_value(response).expect("serializable MergeDraftResponse"));
             }
             if let Some(fields) = arguments.as_object_mut() {
                 fields.insert("decision".to_owned(), Value::String(action));
             }
-            let (space, request): (String, ReviewInboxRequest) =
-                space_and_body("review_inbox", arguments)?;
-            let response = service.review_inbox(raw_token, &space, request).await?;
+            let request: ReviewInboxRequest = body("review_inbox", arguments)?;
+            let response = service.review_inbox(raw_token, request).await?;
             Ok(serde_json::to_value(response).expect("serializable ReviewInboxResponse"))
         }
         "whoami" => {
@@ -677,14 +627,6 @@ async fn handle_tool_call(
             let history = service.admin_history(raw_token, args).await?;
             Ok(serde_json::to_value(history).expect("serializable HistoryPage"))
         }
-        "audit_log" => {
-            let args: AuditLogQueryParams =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!("invalid `audit_log` arguments: {error}"))
-                })?;
-            let audit = service.admin_audit_log(raw_token, args).await?;
-            Ok(serde_json::to_value(audit).expect("serializable AuditPage"))
-        }
         unknown => Err(McpCallFailure::UnknownTool(unknown.to_owned())),
     }
 }
@@ -693,13 +635,11 @@ pub(crate) fn tool_definitions() -> Value {
     json!([
         {
             "name": "search",
-            "description": "Search reviewed knowledge entries across authorized spaces with BM25, semantic, lifecycle, and staleness ranking.",
+            "description": "Search reviewed knowledge entries with BM25, semantic, lifecycle, and staleness ranking.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search text (empty string lists by type/space filter)." },
-                    "space": { "type": "string", "description": "Optional single space slug." },
-                    "spaces": { "type": "array", "items": { "type": "string" }, "description": "Optional list of space slugs to search." },
+                    "query": { "type": "string", "description": "Search text (empty string lists by type filter)." },
                     "entry_types": { "type": "array", "items": { "type": "string" }, "description": "Filter by OKF entry `type` values." },
                     "include_inbox": { "type": "boolean", "default": false },
                     "include_archived": { "type": "boolean", "default": false },
@@ -712,23 +652,21 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "read",
-            "description": "Read an OKF entry (or `index.md`) and its outgoing wikilinks and incoming backlinks from a space.",
+            "description": "Read an OKF entry (or `index.md`) and its outgoing wikilinks and incoming backlinks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "space": { "type": "string", "description": "Space slug." },
-                    "path": { "type": "string", "description": "Relative Markdown entry path inside the space (e.g. `people/sam.md` or `index.md`)." }
+                    "path": { "type": "string", "description": "Markdown entry path in the vault (e.g. `people/sam.md` or `index.md`)." }
                 },
-                "required": ["space", "path"]
+                "required": ["path"]
             }
         },
         {
             "name": "remember",
-            "description": "Propose a new memory entry into a space's review inbox with provenance and claim attribution. Exact and near-duplicates of existing entries are reported instead of saved (`outcome: duplicate`); the entry is saved at once, and the chat model then compares it with related entries in the background, marking contradictions and refinements for the reviewer (`conflict_check_pending`).",
+            "description": "Propose a new memory entry into the review inbox with provenance and claim attribution. Exact and near-duplicates of existing entries are reported instead of saved (`outcome: duplicate`); the entry is saved at once, and the chat model then compares it with related entries in the background, marking contradictions and refinements for the reviewer (`conflict_check_pending`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "space": { "type": "string", "description": "Target space slug." },
                     "entry_type": { "type": "string", "description": "An entry type the server offers; `whoami` lists them (entry_types)." },
                     "title": { "type": "string", "description": "Short entry title." },
                     "body": { "type": "string", "description": "Markdown body (supports `[[wikilinks]]`)." },
@@ -741,10 +679,9 @@ pub(crate) fn tool_definitions() -> Value {
                     "target_path": { "type": "string", "description": "Optional destination path once promoted out of `inbox/`." },
                     "stale_after": { "type": "string", "format": "date", "description": "Optional `YYYY-MM-DD` review date." },
                     "due": { "type": "string", "format": "date", "description": "Optional `YYYY-MM-DD` due date; only for entry types with due dates (see `whoami`)." },
-                    "assignee": { "type": "string", "description": "Only for entry types with due dates: the one person reminded (principal id or display name)." },
                     "extra": { "type": "object", "description": "Fields of your own (lowercase names); fields the service sets, such as status or due, cannot be set here." }
                 },
-                "required": ["space", "entry_type", "title", "body"]
+                "required": ["entry_type", "title", "body"]
             }
         },
         {
@@ -753,7 +690,6 @@ pub(crate) fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "space": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
                     "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
                 }
@@ -779,30 +715,27 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "ingest",
-            "description": "Queue raw material (notes, a document, a chat transcript) for extraction into the space's review inbox, and return at once with a job (`job_id`, `state`). A worker extracts it in the background: proposals carry verbatim source quotes; duplicates and contradictions are detected; nothing is accepted automatically. Follow it with `ingest_job`.",
+            "description": "Queue raw material (notes, a document, a chat transcript) for extraction into the review inbox, and return at once with a job (`job_id`, `state`). A worker extracts it in the background: proposals carry verbatim source quotes; duplicates and contradictions are detected; nothing is accepted automatically. Follow it with `ingest_job`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "space": { "type": "string", "description": "Target space slug." },
                     "content": { "type": "string", "description": "The raw text, or a JSON transcript `{\"messages\": [{\"speaker\", \"text\", \"sent_at\"}]}` when `format` is `chat-json`." },
                     "source_reference": { "type": "string", "description": "Stable locator for the material, such as a conversation id or file name; recorded as provenance." },
                     "source_kind": { "type": "string", "description": "Kind of source (default `mcp`)." },
                     "format": { "type": "string", "enum": ["text", "markdown", "chat-json"], "default": "text" },
                     "captured_at": { "type": "string", "format": "date-time", "description": "When the material was written; relative dates are resolved against it." },
-                    "owner_names": { "type": "array", "items": { "type": "string" }, "description": "Names the space owner goes by in the material." },
+                    "owner_names": { "type": "array", "items": { "type": "string" }, "description": "Names the owner goes by in the material (default: those configured)." },
                     "force": { "type": "boolean", "default": false, "description": "Extract again even if this exact material was ingested before." }
                 },
-                "required": ["space", "content", "source_reference"]
+                "required": ["content", "source_reference"]
             }
         },
         {
             "name": "list_commitments",
-            "description": "List open commitment entries (soonest due first) across authorized spaces; done, inbox and archived ones only on request.",
+            "description": "List open commitment entries (soonest due first); done, inbox and archived ones only on request.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "space": { "type": "string", "description": "Optional single space slug." },
-                    "spaces": { "type": "array", "items": { "type": "string" }, "description": "Optional list of space slugs." },
                     "include_inbox": { "type": "boolean", "default": false },
                     "include_archived": { "type": "boolean", "default": false },
                     "include_completed": { "type": "boolean", "default": false, "description": "Also list commitments marked done." },
@@ -813,11 +746,10 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "graph",
-            "description": "The knowledge graph: entries (nodes, `space:path` ids) and the wikilinks between them (edges), across the spaces you may read. Links resolve by path or, when unique, by file name; a link to nothing is a `missing` node. Inbox and archived entries are left out unless asked for.",
+            "description": "The knowledge graph: entries (nodes, their paths as ids) and the wikilinks between them (edges). Links resolve by path or, when unique, by file name; a link to nothing is a `missing` node. Inbox and archived entries are left out unless asked for.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "spaces": { "type": "array", "items": { "type": "string" }, "description": "Space slugs; default: every space you may read." },
                     "include_inbox": { "type": "boolean" },
                     "include_archived": { "type": "boolean" }
                 }
@@ -829,21 +761,19 @@ pub(crate) fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "space": { "type": "string", "description": "Space slug." },
                     "path": { "type": "string", "description": "Commitment entry path, such as `commitments/file-taxes.md`." },
                     "completed_on": { "type": "string", "format": "date", "description": "`YYYY-MM-DD` it was done (default: today)." },
                     "reopen": { "type": "boolean", "default": false }
                 },
-                "required": ["space", "path"]
+                "required": ["path"]
             }
         },
         {
             "name": "review_inbox",
-            "description": "List pending inbox items in a space (`action: \"list\"`), or review one: `accept` (promote, with optional edits), `edit` (change it and keep it in the inbox), `merge` (fold it into the existing entry `merge_into`), or `reject` (archive it). `draft_merge` changes nothing: the space's chat model writes a combined body for `merge_into`, to check and pass as `body` to `merge`.",
+            "description": "List pending inbox items (`action: \"list\"`), or review one: `accept` (promote, with optional edits), `edit` (change it and keep it in the inbox), `merge` (fold it into the existing entry `merge_into`), or `reject` (archive it). `draft_merge` changes nothing: the chat model writes a combined body for `merge_into`, to check and pass as `body` to `merge`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "space": { "type": "string", "description": "Space slug." },
                     "action": { "type": "string", "enum": ["list", "accept", "edit", "merge", "draft_merge", "reject"] },
                     "inbox_path": { "type": "string", "description": "Path under `inbox/` (required for every action except `list`)." },
                     "merge_into": { "type": "string", "description": "Existing entry path to merge into (`merge` and `draft_merge`)." },
@@ -855,17 +785,17 @@ pub(crate) fn tool_definitions() -> Value {
                     "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts (`list` only)." },
                     "stale_after": { "type": "string", "format": "date", "description": "Optional edited `YYYY-MM-DD` staleness date." }
                 },
-                "required": ["space", "action"]
+                "required": ["action"]
             }
         },
         {
             "name": "whoami",
-            "description": "Who this token belongs to, the spaces it may use with the role in each and the operations allowed there, its personal operations, and whether it may administer.",
+            "description": "Check the token, and what the server offers: whether reminders are available and the entry types `remember` takes.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "reminder_settings",
-            "description": "Users only: with no arguments, show your commitment reminder settings and the channels the server offers; with any of the fields, change them (fields left out keep their value; saving turns reminders on unless `enabled` is false).",
+            "description": "With no arguments, show the commitment reminder settings and the channels the server offers; with any of the fields, change them (fields left out keep their value; saving turns reminders on unless `enabled` is false).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -877,19 +807,18 @@ pub(crate) fn tool_definitions() -> Value {
                     "overdue_horizon_days": { "type": "integer", "minimum": 0, "description": "Stop overdue reminders N days after the due date." },
                     "deliver_at": { "type": "string", "description": "Local time `HH:MM`." },
                     "timezone": { "type": "string", "description": "IANA time zone, such as `Asia/Yerevan`." },
-                    "spaces": { "type": "array", "items": { "type": "string" }, "description": "Only these spaces; empty for every space you can read." }
                 },
                 "additionalProperties": false
             }
         },
         {
             "name": "link_chat",
-            "description": "Users only: a one-time code (valid 15 minutes) to link a chat account, such as Telegram, to you. Send it to the chat bot as `/link <code>`. The bot then acts for you with at most your current access, never administration.",
+            "description": "A one-time code (valid 15 minutes) to link a chat account, such as Telegram. Send it to the chat bot as `/link <code>`; the bot then acts with the owner token.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "list_reminders",
-            "description": "Users only: your commitment reminders, newest first, with how each channel delivered them.",
+            "description": "Sent reminders, newest first, with how each channel delivered them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -900,7 +829,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "set_reminder",
-            "description": "Set a reminder for yourself (an agent: for the user it works for). Exactly one of `in` (`10m`, `2h30m`, `3d`), `at` (`2026-12-16T18:30`, read in `timezone` or the user's own; or with an offset) or `cron` (five fields, such as `45 9 * * MON-FRI`, read in `timezone` or the user's own). It is delivered on `channels` or the user's reminder channels. `link` names an entry as `space/path`.",
+            "description": "Set a reminder. Exactly one of `in` (`10m`, `2h30m`, `3d`), `at` (`2026-12-16T18:30`, read in `timezone` or the owner's; or with an offset) or `cron` (five fields, such as `45 9 * * MON-FRI`, read in `timezone` or the owner's). It is delivered on `channels` or the owner's reminder channels. `link` names an entry by path.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -909,7 +838,7 @@ pub(crate) fn tool_definitions() -> Value {
                     "at": { "type": "string", "description": "A time to come: `2026-12-16T18:30`, or RFC 3339 with an offset." },
                     "cron": { "type": "string", "description": "A repeating schedule: minute hour day-of-month month day-of-week." },
                     "timezone": { "type": "string", "description": "IANA time zone for `at` or `cron`, such as `Asia/Yerevan`." },
-                    "link": { "type": "string", "description": "An entry it is about: `space/path`." },
+                    "link": { "type": "string", "description": "An entry it is about, by path (`people/sam` or `people/sam.md`)." },
                     "channels": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["message"]
@@ -959,18 +888,18 @@ pub(crate) fn tool_definitions() -> Value {
         {
             "name": "admin_overview",
 
-            "description": "Admins only: the configuration in force (spaces, model providers and task routes, reminder channels and schedule, ingest thresholds, git identity), principals, memberships, tokens (never secrets), stored secret names and the vocabularies the `administer` tool accepts.",
+            "description": "The configuration in force (model providers and task routes, reminder channels and schedule, ingest thresholds, git identity, owner names, entry types), stored secret names (never secrets) and the vocabularies the `administer` tool accepts.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "administer",
-            "description": "Admins only: make one change; it takes effect at once, without a restart. `action` picks the change and the other fields are its arguments:\n- put_space {space_id, path?, private?, owner_names?, owner?}: add a space (git repository, created if missing; owner defaults to you) or change one. A private space's text reaches only the private_chat and private_embed routes.\n- remove_space {space_id}: detach it (the repository stays on disk).\n- put_principal {principal_id, display_name, kind: user|agent, admin?}; remove_principal {principal_id}.\n- set_membership {space_id, principal_id, role: a role name from admin_overview.roles}; remove_membership {space_id, principal_id}.\n- issue_token {principal_id, operations[], spaces[] | all_spaces: true, token_id?, description?}: the secret is returned once.\n- revoke_token {token_id}.\n- put_model_provider {name, adapter, base_url?, timeout_seconds? | no_timeout?: true (wait as long as the model needs), max_retries?, api_key?: {\"set\": \"...\"} | \"clear\", options?: {key: bool}}: `admin_overview` lists the adapters (catalog.adapters) and what each takes; settings an adapter does not take are refused. remove_model_provider {name}.\n- route_task {task: chat|private_chat|embed|private_embed, routes: [{provider, model, max_output_tokens?, reasoning_effort?: low|medium|high|max, dimensions?}, ...]}: models in the order to try them; later ones answer when earlier ones fail. `embed` and `private_embed` take at most one; an empty list unroutes. Options the provider's adapter does not support are refused.\n- put_channel {name, kind: log|webhook, url?, timeout_seconds?, bearer_token?: {\"set\": \"...\"} | \"clear\"}; remove_channel {name}.\n- set_reminder_schedule {tick_seconds?, max_attempts?, max_delivery_age_hours?}.\n- set_ingest_settings {settings: {max_part_chars, max_parts, max_source_bytes, duplicate_similarity, related_similarity, max_neighbors, min_confidence}}.\n- set_committer {name, email}.\n- put_entry_type {name, folder, description, due_dates?, extractable?}; remove_entry_type {name}: entry types, all editable and removable (not the last one). `due_dates` gives entries due dates, assignees, completion and reminders; `extractable` (default true) lets extraction propose the type.\n- move_entries {from, to, paths[]}: move entries to another space under the same paths; every link to them, in every space, is rewritten and their reminders follow.\n- rename_space {space_id, new_id}: rename a space everywhere (links in all spaces, its default folder, memberships, token scopes, reminders, settings).\n- put_role {name, description, operations[]}: a role and the space operations it grants (`owner` is built in); remove_role {name} (only when nobody holds it). Use set_membership to give someone a role.",
+            "description": "Make one change; it takes effect at once, without a restart. `action` picks the change and the other fields are its arguments:\n- put_model_provider {name, adapter, base_url?, timeout_seconds? | no_timeout?: true (wait as long as the model needs), max_retries?, api_key?: {\"set\": \"...\"} | \"clear\", options?: {key: bool}}: `admin_overview` lists the adapters (catalog.adapters) and what each takes; settings an adapter does not take are refused. remove_model_provider {name}.\n- route_task {task: chat|embed, routes: [{provider, model, max_output_tokens?, reasoning_effort?: low|medium|high|max, dimensions?}, ...]}: models in the order to try them; later ones answer when earlier ones fail. `embed` takes at most one; an empty list unroutes. Options the provider's adapter does not support are refused.\n- put_channel {name, kind: log|webhook, url?, timeout_seconds?, bearer_token?: {\"set\": \"...\"} | \"clear\"}; remove_channel {name}.\n- set_reminder_schedule {tick_seconds?, max_attempts?, max_delivery_age_hours?}.\n- set_ingest_settings {settings: {max_part_chars, max_parts, max_source_bytes, duplicate_similarity, related_similarity, max_neighbors, min_confidence}}.\n- set_committer {name, email}.\n- set_owner_names {names[]}: the names the owner goes by, so extraction knows who \"I\" is.\n- put_entry_type {name, folder, description, due_dates?, extractable?}; remove_entry_type {name}: entry types, all editable and removable (not the last one). `due_dates` gives entries due dates, completion and reminders; `extractable` (default true) lets extraction propose the type.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["put_space", "remove_space", "put_principal", "remove_principal", "set_membership", "remove_membership", "issue_token", "revoke_token", "put_model_provider", "remove_model_provider", "route_task", "put_channel", "remove_channel", "set_reminder_schedule", "set_ingest_settings", "set_committer", "put_entry_type", "remove_entry_type", "put_role", "remove_role", "move_entries", "rename_space"]
+                        "enum": ["put_model_provider", "remove_model_provider", "route_task", "put_channel", "remove_channel", "set_reminder_schedule", "set_ingest_settings", "set_committer", "set_owner_names", "put_entry_type", "remove_entry_type"]
                     }
                 },
                 "required": ["action"],
@@ -979,7 +908,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "provider_models",
-            "description": "Admins only: the models a configured provider offers, asked of the provider itself, to pick a model for `route_task`. A route may still name a model the list lacks.",
+            "description": "The models a configured provider offers, asked of the provider itself, to pick a model for `route_task`. A route may still name a model the list lacks.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "provider": { "type": "string", "description": "A provider name from admin_overview (settings.llm.providers)." } },
@@ -988,25 +917,12 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "admin_history",
-            "description": "Admins only: configuration revisions, newest first, with who made each and why.",
+            "description": "Configuration revisions, newest first, with why each was made.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
                     "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." }
-                }
-            }
-        },
-        {
-            "name": "audit_log",
-            "description": "Admins only: the security audit log (allowed and denied requests), newest first.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
-                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." },
-                    "space": { "type": "string" },
-                    "outcome": { "type": "string", "enum": ["allowed", "denied"] }
                 }
             }
         }

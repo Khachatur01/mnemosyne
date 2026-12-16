@@ -14,14 +14,14 @@ use tokio::net::TcpListener;
 #[command(
     name = "mnemosyne-server",
     version,
-    about = "Always-on memory and knowledge-sharing service (REST + MCP over HTTP)",
-    long_about = "Always-on memory and knowledge-sharing service (REST + MCP over HTTP).\n\n\
+    about = "Always-on personal memory service (REST + MCP over HTTP)",
+    long_about = "Always-on personal memory service (REST + MCP over HTTP).\n\n\
         All configuration lives in the state directory and changes through the admin API \
-        (web UI, REST `/v1/admin`, MCP `administer`). On first start the server creates an \
-        admin and writes its token to `<state-dir>/admin.token`."
+        (web UI, REST `/v1/admin`, MCP `administer`). On first start the server \
+        writes the owner token to `<state-dir>/admin.token`; every client uses it."
 )]
 struct ServerArgs {
-    /// Directory for all state: databases, space repositories, master key.
+    /// Directory for all state: databases, the vault, master key.
     #[arg(long, env = "MNEMOSYNE_STATE_DIR")]
     state_dir: PathBuf,
 
@@ -35,8 +35,8 @@ struct ServerArgs {
 
 #[derive(Debug, Subcommand)]
 enum ServerCommand {
-    /// Write a new admin token to `<state-dir>/admin.token`, creating an admin
-    /// if none is left. Stop the server first.
+    /// Write a new owner token to `<state-dir>/admin.token`; the old one stops
+    /// working. Stop the server first.
     ResetAdminToken,
 }
 
@@ -53,17 +53,14 @@ async fn main() -> ExitCode {
 async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ServerCommand::ResetAdminToken) = args.command {
         let path = MnemosyneService::reset_admin_token(&args.state_dir).await?;
-        eprintln!("wrote a new admin token to {}", path.display());
+        eprintln!("wrote a new owner token to {}", path.display());
         return Ok(());
     }
 
     let (service, admin_token) =
         MnemosyneService::open(&args.state_dir, ServiceOptions::default()).await?;
     if let Some(path) = admin_token {
-        eprintln!(
-            "first start: created the `admin` user; its token is in {}",
-            path.display()
-        );
+        eprintln!("first start: the owner token is in {}", path.display());
     }
     let service = Arc::new(service);
     // Ingest runs in the background: one job at a time, oldest first.

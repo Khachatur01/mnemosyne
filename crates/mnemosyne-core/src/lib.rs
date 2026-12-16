@@ -7,7 +7,7 @@ mod lifecycle;
 
 pub use checked::{
     ChannelName, CheckedValueError, EmailAddress, EntryTypeName, FolderName, Fraction, HttpUrl,
-    Line, PrincipalId, ProviderName, Text, TokenId,
+    Line, ProviderName, Text,
 };
 pub use claim::{ClaimAttribution, UnknownClaimAttribution};
 pub use entry_types::{EntryType, EntryTypeCatalog, RESERVED_FOLDERS, seed_types};

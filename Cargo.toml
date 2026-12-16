@@ -8,7 +8,6 @@ members = [
   "crates/mnemosyne-llm",
   "crates/mnemosyne-ingest",
   "crates/mnemosyne-notify",
-  "crates/mnemosyne-policy",
   "crates/mnemosyne-server",
   "crates/mnemosyne-cli",
   "crates/mnemosyne-web",
@@ -50,7 +49,6 @@ mnemosyne-index = { path = "crates/mnemosyne-index" }
 mnemosyne-llm = { path = "crates/mnemosyne-llm" }
 mnemosyne-ingest = { path = "crates/mnemosyne-ingest" }
 mnemosyne-notify = { path = "crates/mnemosyne-notify" }
-mnemosyne-policy = { path = "crates/mnemosyne-policy" }
 mnemosyne-server = { path = "crates/mnemosyne-server" }
 mnemosyne-cli = { path = "crates/mnemosyne-cli" }
 mnemosyne-web = { path = "crates/mnemosyne-web" }

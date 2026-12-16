@@ -319,8 +319,7 @@ mod tests {
     fn open_vault() -> (tempfile::TempDir, Vault) {
         let directory = tempfile::tempdir().unwrap();
         let vault =
-            Vault::init_or_open(&directory.path().join("vault"), Committer::default())
-                .unwrap();
+            Vault::init_or_open(&directory.path().join("vault"), Committer::default()).unwrap();
         (directory, vault)
     }
 

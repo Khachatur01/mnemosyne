@@ -157,8 +157,8 @@ function entryPathSegments(path) {
   return path.split("/").map(encodeURIComponent).join("/");
 }
 
-function entryHref(spaceId, path) {
-  return `#/entry/${encodeURIComponent(spaceId)}/${entryPathSegments(path)}`;
+function entryHref(path) {
+  return `#/entry/${entryPathSegments(path)}`;
 }
 
 function routeHref(name, parameters) {
@@ -305,28 +305,15 @@ function linkTargetPath(target) {
   return trimmed.endsWith(".md") ? trimmed : `${trimmed}.md`;
 }
 
-/** Where a link written in an entry of `spaceId` leads: `{space, path}`, or
- *  `null` when it leads into a space the reader cannot read. The full form is
- *  `[[space/path]]`; a first segment that is not a readable space means the
- *  entry's own space. `links`, when the server sent it with the entry, decides. */
-function linkDestination(spaceId, target, links) {
+/** The entry path a link written in an entry leads to. `links`, when the
+ *  server sent it with the entry, decides: it resolves `[[name]]` links the
+ *  browser cannot. */
+function linkDestination(target, links) {
   const written = target.trim();
-  if (links && Object.prototype.hasOwnProperty.call(links, written)) {
-    const leadsTo = links[written];
-    return leadsTo ? splitFullPath(leadsTo) : null;
+  if (links && Object.prototype.hasOwnProperty.call(links, written) && links[written]) {
+    return links[written];
   }
-  const trimmed = written.replace(/^\.\//, "").replace(/^\/+/, "");
-  const slash = trimmed.indexOf("/");
-  if (slash > 0 && mayInSpace(trimmed.slice(0, slash), "read")) {
-    return { space: trimmed.slice(0, slash), path: linkTargetPath(trimmed.slice(slash + 1)) };
-  }
-  return { space: spaceId, path: linkTargetPath(trimmed) };
-}
-
-/** Splits a full `space/path` as the server returns it. */
-function splitFullPath(full) {
-  const slash = full.indexOf("/");
-  return { space: full.slice(0, slash), path: linkTargetPath(full.slice(slash + 1)) };
+  return linkTargetPath(written);
 }
 
 // ---------------------------------------------------------------------------
@@ -378,9 +365,6 @@ async function api(method, path, body) {
 
 function describeError(error) {
   if (error instanceof ApiError) {
-    if (error.status === 403) {
-      return `Not allowed: ${error.message}`;
-    }
     if (error.status === 503 && error.code === "not_configured") {
       return `Not available on this server: ${error.message}`;
     }
@@ -393,26 +377,12 @@ function errorNotice(error) {
   return notice("error", describeError(error));
 }
 
-const spacePath = (spaceId) => `/v1/spaces/${encodeURIComponent(spaceId)}`;
-
 // ---------------------------------------------------------------------------
 // Session
 
-function spacesAllowing(operation) {
-  if (!state.session) {
-    return [];
-  }
-  return state.session.spaces
-    .filter((space) => space.operations.includes(operation))
-    .map((space) => space.space_id);
-}
-
-function mayInSpace(spaceId, operation) {
-  return spacesAllowing(operation).includes(spaceId);
-}
-
-function mayManageReminders() {
-  return Boolean(state.session && state.session.personal_operations.includes("manage_notifications"));
+/** Whether this server delivers reminders; the owner token may do everything else. */
+function remindersAvailable() {
+  return Boolean(state.session && state.session.reminders_available);
 }
 
 function signOut(message) {
@@ -493,7 +463,7 @@ function browserTimeZone() {
 const INLINE_PATTERN =
   /(`[^`\n]+`)|(\[\[[^\]\n]+\]\])|(\*\*[^*\n]+\*\*)|(\*[^*\s][^*\n]*\*)|(_[^_\s][^_\n]*_)|(\[[^\]\n]+\]\([^)\s]+\))/g;
 
-function renderInline(text, spaceId, links) {
+function renderInline(text, links) {
   const nodes = [];
   let position = 0;
   for (const match of text.matchAll(INLINE_PATTERN)) {
@@ -508,19 +478,15 @@ function renderInline(text, spaceId, links) {
       const [targetPart, label] = inner.split("|", 2);
       const target = targetPart.split("#", 1)[0];
       const text = (label || targetPart).trim();
-      const destination = target.trim() && spaceId ? linkDestination(spaceId, target, links) : undefined;
-      if (destination === undefined) {
-        nodes.push(token);
-      } else if (destination === null) {
-        // A space the reader cannot open: the text stays, the link does not.
-        nodes.push(element("span", { class: "link-closed", title: "In a space you cannot read" }, text));
+      if (target.trim()) {
+        nodes.push(element("a", { href: entryHref(linkDestination(target, links)) }, text));
       } else {
-        nodes.push(element("a", { href: entryHref(destination.space, destination.path) }, text));
+        nodes.push(token);
       }
     } else if (match[3]) {
-      nodes.push(element("strong", null, renderInline(token.slice(2, -2), spaceId, links)));
+      nodes.push(element("strong", null, renderInline(token.slice(2, -2), links)));
     } else if (match[4] || match[5]) {
-      nodes.push(element("em", null, renderInline(token.slice(1, -1), spaceId, links)));
+      nodes.push(element("em", null, renderInline(token.slice(1, -1), links)));
     } else if (match[6]) {
       const split = token.lastIndexOf("](");
       const label = token.slice(1, split);
@@ -539,7 +505,7 @@ function renderInline(text, spaceId, links) {
   return nodes;
 }
 
-function renderMarkdown(markdown, spaceId, links) {
+function renderMarkdown(markdown, links) {
   const container = element("div", { class: "body" });
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
   let paragraph = [];
@@ -548,7 +514,7 @@ function renderMarkdown(markdown, spaceId, links) {
 
   const flushParagraph = () => {
     if (paragraph.length) {
-      container.append(element("p", null, renderInline(paragraph.join(" "), spaceId, links)));
+      container.append(element("p", null, renderInline(paragraph.join(" "), links)));
       paragraph = [];
     }
   };
@@ -560,7 +526,7 @@ function renderMarkdown(markdown, spaceId, links) {
   };
   const flushQuote = () => {
     if (quote.length) {
-      container.append(element("blockquote", null, renderInline(quote.join(" "), spaceId, links)));
+      container.append(element("blockquote", null, renderInline(quote.join(" "), links)));
       quote = [];
     }
   };
@@ -592,7 +558,7 @@ function renderMarkdown(markdown, spaceId, links) {
     if (heading) {
       flushAll();
       const level = Math.min(heading[1].length + 2, 6);
-      container.append(element(`h${level}`, null, renderInline(heading[2], spaceId, links)));
+      container.append(element(`h${level}`, null, renderInline(heading[2], links)));
       continue;
     }
     if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
@@ -624,13 +590,13 @@ function renderMarkdown(markdown, spaceId, links) {
           "li",
           null,
           task ? `${bullet[1].trim() ? "☑" : "☐"} ` : null,
-          renderInline(content, spaceId, links),
+          renderInline(content, links),
         ),
       );
       continue;
     }
     if (list && /^\s{2,}\S/.test(line)) {
-      list.lastElementChild.append(" ", ...renderInline(line.trim(), spaceId, links));
+      list.lastElementChild.append(" ", ...renderInline(line.trim(), links));
       continue;
     }
     flushList();
@@ -663,13 +629,8 @@ function staleBadge(staleAfter) {
   return null;
 }
 
-function entryLink(spaceId, path, text) {
-  return element("a", { href: entryHref(spaceId, path) }, text || path);
-}
-
-function spaceOptions(spaceIds, includeAll) {
-  const options = spaceIds.map((spaceId) => [spaceId, spaceId]);
-  return includeAll ? [["", "All spaces"], ...options] : options;
+function entryLink(path, text) {
+  return element("a", { href: entryHref(path) }, text || path);
 }
 
 function viewHeader(title, lede, ...extra) {
@@ -681,19 +642,12 @@ function viewHeader(title, lede, ...extra) {
   );
 }
 
-function splitList(text) {
-  return text
-    .split(/[\n,]/)
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
-
 /** The entry types this server offers, in the admin's order, from the session. */
 function entryTypes() {
   return (state.session && state.session.entry_types) || [];
 }
 
-/** Whether entries of type `name` have due dates, assignees and reminders. */
+/** Whether entries of type `name` have due dates and reminders. */
 function hasDueDates(name) {
   return entryTypes().some((definition) => definition.name === name && definition.due_dates);
 }
@@ -707,12 +661,6 @@ function hasSchedules(name) {
 function entryTypeSelect(selected, anyText, attributes) {
   const options = entryTypes().map((definition) => [definition.name, definition.name]);
   return select(anyText ? [["", anyText], ...options] : options, selected, attributes);
-}
-
-/** The members of a space the caller belongs to, for choosing a person. */
-function spaceMembers(spaceId) {
-  const space = state.session.spaces.find((candidate) => candidate.space_id === spaceId);
-  return space ? space.members : [];
 }
 
 /**
@@ -746,10 +694,10 @@ function listEditor(initialValues, placeholder, addText) {
 let pickerCounter = 0;
 
 /**
- * An entry picker for one space: type part of a title, then choose from the
+ * An entry picker: type part of a title, then choose from the
  * matching entries. Its value is an entry path.
  */
-function entryPicker(spaceId, initialPath, attributes) {
+function entryPicker(initialPath, attributes) {
   pickerCounter += 1;
   const listId = `entry-picker-${pickerCounter}`;
   const options = element("datalist", { id: listId });
@@ -772,7 +720,7 @@ function entryPicker(spaceId, initialPath, attributes) {
     }
     pending = setTimeout(async () => {
       try {
-        const response = await api("POST", "/v1/search", { query, spaces: [spaceId], limit: 10 });
+        const response = await api("POST", "/v1/search", { query, limit: 10 });
         options.replaceChildren(
           ...response.hits.map((hit) => element("option", { value: hit.path }, hit.title || hit.path)),
         );
@@ -795,7 +743,7 @@ function signInView() {
     spellcheck: "false",
     required: true,
     autofocus: true,
-    placeholder: "Paste your access token",
+    placeholder: "Paste the owner token",
   });
   const keep = checkbox("Keep me signed in on this device", false);
   const messageArea = element("div");
@@ -822,7 +770,7 @@ function signInView() {
         });
       },
     },
-    labelled("Access token", tokenInput, "A token from the memory server configuration. It is sent only to this server."),
+    labelled("Owner token", tokenInput, "The token in admin.token in the server's state directory. It is sent only to this server."),
     keep.label,
     element("div", { class: "actions" }, submit),
     messageArea,
@@ -844,28 +792,17 @@ function signInView() {
 // Layout
 
 function navigationItems() {
-  const items = [];
-  if (spacesAllowing("search").length) {
-    items.push(["search", "Search"]);
-  }
-  if (spacesAllowing("read").length && VIEWS.graph) {
+  // The owner token may do everything; only what the server offers varies.
+  const items = [["search", "Search"]];
+  if (VIEWS.graph) {
     items.push(["graph", "Graph"]);
   }
-  if (spacesAllowing("review_inbox").length) {
-    items.push(["inbox", "Inbox"]);
-  }
-  if (spacesAllowing("list_commitments").length) {
-    items.push(["commitments", "Commitments"]);
-  }
-  if (spacesAllowing("write_inbox").length) {
-    items.push(["remember", "Remember"]);
-    items.push(["ingest", "Ingest"]);
-  }
-  if (mayManageReminders() && state.session.reminders_available) {
+  items.push(["inbox", "Inbox"], ["commitments", "Commitments"], ["remember", "Remember"], ["ingest", "Ingest"]);
+  if (remindersAvailable()) {
     items.push(["reminders", "Reminders"]);
   }
-  items.push(["account", mayManageReminders() ? "Settings" : "Account"]);
-  if (state.session.admin && VIEWS.admin) {
+  items.push(["account", "Settings"]);
+  if (VIEWS.admin) {
     items.push(["admin", "Admin"]);
   }
   return items;
@@ -877,7 +814,6 @@ function defaultRoute() {
 }
 
 function layout(routeName, content) {
-  const session = state.session;
   const nav = element(
     "nav",
     { class: "nav", "aria-label": "Sections" },
@@ -897,7 +833,6 @@ function layout(routeName, content) {
     element(
       "div",
       { class: "who" },
-      element("span", null, session.principal.display_name),
       element("button", { type: "button", class: "small", onclick: () => signOut() }, "Sign out"),
     ),
   );
@@ -908,9 +843,7 @@ function layout(routeName, content) {
 // Search
 
 async function searchView(route) {
-  const spaces = spacesAllowing("search");
   const query = route.query.get("q") || "";
-  const space = route.query.get("space") || "";
   const entryType = route.query.get("type") || "";
   const queryInput = element("input", {
     type: "search",
@@ -919,7 +852,6 @@ async function searchView(route) {
     "aria-label": "Search query",
     autofocus: !query,
   });
-  const spaceSelect = select(spaceOptions(spaces, true), space, { "aria-label": "Space" });
   const typeSelect = select(
     [["", "Any type"], ...entryTypes().map((definition) => [definition.name, definition.name])],
     entryType,
@@ -943,7 +875,6 @@ async function searchView(route) {
         navigate(
           routeHref("search", {
             q: queryInput.value.trim(),
-            space: spaceSelect.value,
             type: typeSelect.value,
             inbox: inbox.input.checked,
             archived: archived.input.checked,
@@ -953,7 +884,6 @@ async function searchView(route) {
       },
     },
     element("div", { class: "grow" }, queryInput),
-    spaceSelect,
     typeSelect,
     inbox.label,
     archived.label,
@@ -961,7 +891,7 @@ async function searchView(route) {
     element("button", { type: "submit", class: "primary" }, "Search"),
   );
   const results = element("div");
-  const view = element("div", null, viewHeader("Search", "Reviewed knowledge across your spaces."), form, results);
+  const view = element("div", null, viewHeader("Search", "Reviewed knowledge in your vault."), form, results);
   if (!query) {
     results.append(emptyState("Search titles and text of your entries. Inbox and archived entries are left out unless you tick them."));
     return view;
@@ -970,7 +900,6 @@ async function searchView(route) {
   try {
     const response = await api("POST", "/v1/search", {
       query,
-      spaces: space ? [space] : [],
       entry_types: entryType ? [entryType] : [],
       include_inbox: route.query.has("inbox"),
       include_archived: route.query.has("archived"),
@@ -987,14 +916,14 @@ async function searchView(route) {
         element(
           "article",
           { class: "card" },
-          element("h3", null, entryLink(hit.space_id, hit.path, hit.title || hit.path)),
+          element("h3", null, entryLink(hit.path, hit.title || hit.path)),
           element(
             "div",
             { class: "meta" },
             badge(hit.entry_type, "accent"),
             hit.status !== "active" ? statusBadge(hit.status) : null,
             staleBadge(hit.stale_after),
-            element("span", { class: "path" }, `${hit.space_id}:${hit.path}`),
+            element("span", { class: "path" }, hit.path),
           ),
           hit.snippet ? element("p", { class: "snippet" }, hit.snippet) : null,
         ),
@@ -1010,10 +939,7 @@ async function searchView(route) {
 // ---------------------------------------------------------------------------
 // Entry
 
-function completionButton(spaceId, path, completed, messageArea) {
-  if (!mayInSpace(spaceId, "update_commitment")) {
-    return null;
-  }
+function completionButton(path, completed, messageArea) {
   const button = element(
     "button",
     {
@@ -1021,7 +947,7 @@ function completionButton(spaceId, path, completed, messageArea) {
       class: completed ? "" : "primary",
       onclick: () =>
         busy(button, messageArea, async () => {
-          const response = await api("POST", `${spacePath(spaceId)}/commitments/complete`, {
+          const response = await api("POST", "/v1/commitments/complete", {
             path,
             completed_on: completed ? null : localToday(),
             reopen: Boolean(completed),
@@ -1052,12 +978,11 @@ function formatExtraValue(value) {
 }
 
 async function entryView(route) {
-  const [spaceId, ...pathSegments] = route.segments;
-  const path = pathSegments.join("/");
-  if (!spaceId || !path) {
+  const path = route.segments.join("/");
+  if (!path) {
     return notice("error", "This link does not name an entry.");
   }
-  const entry = await api("GET", `${spacePath(spaceId)}/entries/${entryPathSegments(path)}`);
+  const entry = await api("GET", `/v1/entries/${entryPathSegments(path)}`);
   const messageArea = element("div");
   const fields = element("dl", { class: "fields" });
   const addField = (name, value) => {
@@ -1065,7 +990,6 @@ async function entryView(route) {
       fields.append(element("dt", null, name), element("dd", null, value));
     }
   };
-  addField("Space", spaceId);
   addField("Path", element("span", { class: "path" }, entry.path));
   addField("Author", entry.author);
   addField("Stale after", entry.stale_after);
@@ -1082,19 +1006,17 @@ async function entryView(route) {
 
   const isCommitment = hasDueDates(entry.entry_type);
   const completed = isCommitment ? entry.extra.completed : null;
-  const linkList = (title, paths) =>
+  // Outgoing links are listed as written; `links` says where each leads.
+  const linkList = (title, written) =>
     element(
       "div",
       null,
       element("h4", null, title),
-      paths.length
+      written.length
         ? element(
             "ul",
             null,
-            paths.map((full) => {
-              const destination = splitFullPath(full);
-              return element("li", null, entryLink(destination.space, destination.path, full));
-            }),
+            written.map((target) => element("li", null, entryLink(linkDestination(target, entry.links), target))),
           )
         : element("p", { class: "hint" }, "None"),
     );
@@ -1119,13 +1041,13 @@ async function entryView(route) {
     ),
     messageArea,
     isCommitment && !["inbox", "archived"].includes(entry.status)
-      ? element("div", { class: "actions" }, completionButton(spaceId, entry.path, completed, messageArea))
+      ? element("div", { class: "actions" }, completionButton(entry.path, completed, messageArea))
       : null,
-    element("div", { class: "card" }, renderMarkdown(entry.body, spaceId, entry.links)),
+    element("div", { class: "card" }, renderMarkdown(entry.body, entry.links)),
     fields,
     element("div", { class: "links" }, linkList("Links to", entry.outgoing_links), linkList("Linked from", entry.backlinks)),
     VIEWS.graph && entry.status !== "inbox"
-      ? element("p", null, element("a", { href: routeHref("graph", { focus: `${entry.space_id}:${entry.path}` }) }, "Show in the graph"))
+      ? element("p", null, element("a", { href: routeHref("graph", { focus: entry.path }) }, "Show in the graph"))
       : null,
   );
 }
@@ -1133,7 +1055,7 @@ async function entryView(route) {
 // ---------------------------------------------------------------------------
 // Inbox
 
-function inboxEditor(spaceId, item, reload) {
+function inboxEditor(item, reload) {
   const titleInput = element("input", { type: "text", value: item.title || "", required: true, maxlength: 300 });
   const offered = entryTypes().some((definition) => definition.name === item.entry_type);
   // A type the server no longer offers stays selectable only as it is.
@@ -1145,7 +1067,7 @@ function inboxEditor(spaceId, item, reload) {
     value: item.target_path || "",
     class: "path",
     pattern: "[^\\s]+\\.md",
-    title: "A path inside the space ending in .md, not under inbox/ or archive/",
+    title: "A path inside the vault ending in .md, not under inbox/ or archive/",
   });
   const staleInput = element("input", { type: "date", value: item.stale_after || "" });
   const bodyInput = element("textarea", { class: "tall", required: true });
@@ -1191,7 +1113,7 @@ function inboxEditor(spaceId, item, reload) {
       return;
     }
     busy(button, messageArea, async () => {
-      const response = await api("POST", `${spacePath(spaceId)}/inbox/review`, {
+      const response = await api("POST", `/v1/inbox/review`, {
         inbox_path: item.path,
         decision,
         ...changes(),
@@ -1217,8 +1139,8 @@ function inboxEditor(spaceId, item, reload) {
   );
 }
 
-function mergeEditorFor(spaceId, item, reload) {
-  const picker = entryPicker(spaceId, item.refines || "", { required: true });
+function mergeEditorFor(item, reload) {
+  const picker = entryPicker(item.refines || "", { required: true });
   const bodyInput = element("textarea", { class: "tall", placeholder: "Leave empty to append this proposal's text to the entry." });
   const messageArea = element("div");
   const mergeButton = element("button", { type: "submit", class: "primary" }, "Merge");
@@ -1228,7 +1150,7 @@ function mergeEditorFor(spaceId, item, reload) {
     const ready = picker.input.value.trim() !== "" && picker.input.checkValidity();
     draftButton.disabled = !ready;
     draftButton.title = ready
-      ? "The space's chat model combines both texts; nothing changes until you merge."
+      ? "The chat model combines both texts; nothing changes until you merge."
       : "Choose the entry to merge into first.";
   };
   picker.input.addEventListener("input", syncDraft);
@@ -1237,7 +1159,7 @@ function mergeEditorFor(spaceId, item, reload) {
   draftButton.addEventListener("click", () =>
     busy(draftButton, messageArea, async () => {
       messageArea.replaceChildren(spinnerNotice("The model is combining both texts; slow models can take a few minutes…"));
-      const draft = await api("POST", `${spacePath(spaceId)}/inbox/merge-draft`, {
+      const draft = await api("POST", `/v1/inbox/merge-draft`, {
         inbox_path: item.path,
         merge_into: picker.input.value.trim(),
       });
@@ -1254,7 +1176,7 @@ function mergeEditorFor(spaceId, item, reload) {
       onsubmit: (event) => {
         event.preventDefault();
         busy(mergeButton, messageArea, async () => {
-          const response = await api("POST", `${spacePath(spaceId)}/inbox/review`, {
+          const response = await api("POST", `/v1/inbox/review`, {
             inbox_path: item.path,
             decision: "merge",
             merge_into: picker.input.value.trim(),
@@ -1265,14 +1187,14 @@ function mergeEditorFor(spaceId, item, reload) {
         });
       },
     },
-    labelled("Merge into", picker.element, "An existing entry in this space."),
+    labelled("Merge into", picker.element, "An existing entry."),
     labelled("Merged text (optional)", bodyInput, "Write it, or let the model draft it."),
     element("div", { class: "actions" }, mergeButton, draftButton),
     messageArea,
   );
 }
 
-function inboxCard(spaceId, item, reload) {
+function inboxCard(item, reload) {
   const messageArea = element("div");
   const editorArea = element("div");
   const toggleEditor = (build) => {
@@ -1280,12 +1202,12 @@ function inboxCard(spaceId, item, reload) {
     editorArea.replaceChildren();
     editorArea.dataset.open = open ? "" : build.name;
     if (!open) {
-      editorArea.append(build(spaceId, item, reload));
+      editorArea.append(build(item, reload));
     }
   };
   const decide = (decision, button) =>
     busy(button, messageArea, async () => {
-      const response = await api("POST", `${spacePath(spaceId)}/inbox/review`, { inbox_path: item.path, decision });
+      const response = await api("POST", `/v1/inbox/review`, { inbox_path: item.path, decision });
       setFlash("success", decision === "accept" ? `Accepted as ${response.final_path}.` : "Rejected and archived.");
       reload();
     });
@@ -1294,8 +1216,8 @@ function inboxCard(spaceId, item, reload) {
   // disabled and merging into that entry is offered instead.
   const taken = item.destination_exists ? item.destination : null;
   const mergeItem = taken && !item.refines ? { ...item, refines: taken } : item;
-  const openMerge = () => toggleEditor(function mergeEditor(space, _item, done) {
-    return mergeEditorFor(space, mergeItem, done);
+  const openMerge = () => toggleEditor(function mergeEditor(_item, done) {
+    return mergeEditorFor(mergeItem, done);
   });
   const acceptButton = element(
     "button",
@@ -1321,7 +1243,6 @@ function inboxCard(spaceId, item, reload) {
       badge(item.entry_type, "accent"),
       attributionBadge(item.attribution),
       item.due ? badge(`due ${item.due}`, daysFromToday(item.due) < 0 ? "danger" : "") : null,
-      item.assignee ? element("span", null, `for ${item.assignee}`) : null,
       confidence ? element("span", null, confidence) : null,
       item.speaker ? element("span", null, `said by ${item.speaker}`) : null,
       item.extracted_by ? element("span", null, `extracted by ${item.extracted_by}`) : item.author ? element("span", null, `from ${item.author}`) : null,
@@ -1335,7 +1256,7 @@ function inboxCard(spaceId, item, reload) {
       ? notice(
           "warning",
           "An entry already exists at ",
-          entryLink(spaceId, taken),
+          entryLink(taken),
           ". Accept would not overwrite it: merge this proposal into it, or choose another path with Edit.",
           " ",
           element("button", { type: "button", class: "small", onclick: openMerge }, "Merge into it"),
@@ -1345,12 +1266,12 @@ function inboxCard(spaceId, item, reload) {
       ? notice(
           "error",
           "Contradicts ",
-          item.conflicts_with.map((path, index) => [index ? ", " : "", entryLink(spaceId, path)]),
+          item.conflicts_with.map((path, index) => [index ? ", " : "", entryLink(path)]),
           ". Accepting marks both as contested.",
         )
       : null,
     item.refines
-      ? notice("warning", "Adds to ", entryLink(spaceId, item.refines), ". Consider merging instead of accepting.")
+      ? notice("warning", "Adds to ", entryLink(item.refines), ". Consider merging instead of accepting.")
       : null,
     item.conflict_check_pending ? notice("info", "Still being compared with related entries; refresh to see whether it contradicts or adds to one.") : null,
     item.quotes.length
@@ -1360,7 +1281,7 @@ function inboxCard(spaceId, item, reload) {
           item.quotes.map((quote) => element("blockquote", null, `“${quote}”`)),
         )
       : null,
-    renderMarkdown(item.body, spaceId),
+    renderMarkdown(item.body),
     item.sources.length
       ? element("div", { class: "meta" }, "Sources: ", item.sources.map((source) => element("span", { class: "path" }, source)))
       : null,
@@ -1378,30 +1299,24 @@ function inboxCard(spaceId, item, reload) {
 }
 
 async function inboxView(route) {
-  const spaces = spacesAllowing("review_inbox");
-  const spaceId = spaces.includes(route.segments[0]) ? route.segments[0] : spaces[0];
-  const spaceSelect = select(spaceOptions(spaces, false), spaceId, {
-    "aria-label": "Space",
-    onchange: (event) => navigate(`#/inbox/${encodeURIComponent(event.target.value)}`),
-  });
   const list = element("div", null, spinnerNotice("Loading the inbox…"));
   const reading = element("div");
   const view = element(
     "div",
     null,
-    viewHeader("Inbox", "Proposals wait here until you accept, edit, merge or reject them.", spaces.length > 1 ? spaceSelect : null),
+    viewHeader("Inbox", "Proposals wait here until you accept, edit, merge or reject them."),
     reading,
     list,
   );
   const [response, unfinished] = await Promise.all([
-    api("GET", `${spacePath(spaceId)}/inbox?limit=${PAGE_SIZE}&offset=${offsetFrom(route)}`),
-    unfinishedIngestJobs(spaceId),
+    api("GET", `/v1/inbox?limit=${PAGE_SIZE}&offset=${offsetFrom(route)}`),
+    unfinishedIngestJobs(),
   ]);
   if (unfinished.length) {
     reading.append(
       notice(
         "info",
-        `${unfinished.length === 1 ? "One of your sources is" : `${unfinished.length} of your sources are`} being read for this space; proposals appear here as each part is read. `,
+        `${unfinished.length === 1 ? "One of your sources is" : `${unfinished.length} of your sources are`} being read; proposals appear here as each part is read. `,
         element("button", { type: "button", class: "small", onclick: () => render() }, "Refresh"),
         " ",
         element("a", { href: "#/ingest" }, "See progress"),
@@ -1410,23 +1325,20 @@ async function inboxView(route) {
   }
   list.replaceChildren();
   if (!response.items.length && !response.page.offset) {
-    list.append(emptyState(`The ${spaceId} inbox is empty.`));
+    list.append(emptyState("The inbox is empty."));
   }
   const reload = () => render();
   for (const item of response.items) {
-    list.append(inboxCard(spaceId, item, reload));
+    list.append(inboxCard(item, reload));
   }
   list.append(...[pager(response.page, response.items.length)].filter(Boolean));
   return view;
 }
 
-/** Your queued and running ingest jobs for a space; none when they cannot be listed. */
-async function unfinishedIngestJobs(spaceId) {
-  if (!mayInSpace(spaceId, "write_inbox")) {
-    return [];
-  }
+/** Queued and running ingest jobs; none when they cannot be listed. */
+async function unfinishedIngestJobs() {
   try {
-    const listing = await api("GET", `/v1/ingest/jobs?space=${encodeURIComponent(spaceId)}&limit=100`);
+    const listing = await api("GET", "/v1/ingest/jobs?limit=100");
     return listing.jobs.filter((job) => job.state === "queued" || job.state === "running");
   } catch {
     return [];
@@ -1437,22 +1349,18 @@ async function unfinishedIngestJobs(spaceId) {
 // Commitments
 
 async function commitmentsView(route) {
-  const spaces = spacesAllowing("list_commitments");
-  const space = route.query.get("space") || "";
-  const spaceSelect = select(spaceOptions(spaces, true), space, { "aria-label": "Space" });
   const completed = checkbox("Done", route.query.has("completed"));
   const inbox = checkbox("Inbox", route.query.has("inbox"));
   const archived = checkbox("Archived", route.query.has("archived"));
   const applyFilters = () =>
     navigate(
       routeHref("commitments", {
-        space: spaceSelect.value,
         completed: completed.input.checked,
         inbox: inbox.input.checked,
         archived: archived.input.checked,
       }),
     );
-  for (const control of [spaceSelect, completed.input, inbox.input, archived.input]) {
+  for (const control of [completed.input, inbox.input, archived.input]) {
     control.addEventListener("change", applyFilters);
   }
   const list = element("div", null, spinnerNotice("Loading commitments…"));
@@ -1460,14 +1368,11 @@ async function commitmentsView(route) {
     "div",
     null,
     viewHeader("Commitments", "Open commitments, soonest due first."),
-    element("div", { class: "filters" }, spaces.length > 1 ? spaceSelect : null, element("span", { class: "hint" }, "Also show:"), completed.label, inbox.label, archived.label),
+    element("div", { class: "filters" }, element("span", { class: "hint" }, "Also show:"), completed.label, inbox.label, archived.label),
     list,
   );
 
   const parameters = new URLSearchParams();
-  if (space) {
-    parameters.set("spaces", space);
-  }
   for (const [flag, name] of [
     ["completed", "include_completed"],
     ["inbox", "include_inbox"],
@@ -1502,18 +1407,16 @@ async function commitmentsView(route) {
         element(
           "div",
           null,
-          element("h3", null, entryLink(commitment.space_id, commitment.path, commitment.title || commitment.path)),
+          element("h3", null, entryLink(commitment.path, commitment.title || commitment.path)),
           element(
             "div",
             { class: "meta" },
-            spaces.length > 1 ? badge(commitment.space_id) : null,
             commitment.status !== "active" ? statusBadge(commitment.status) : null,
-            commitment.assignee ? element("span", null, `for ${commitment.assignee}`) : null,
             done ? badge(`done ${commitment.completed}`, "success") : null,
           ),
           messageArea,
         ),
-        live ? completionButton(commitment.space_id, commitment.path, commitment.completed, messageArea) : element("span"),
+        live ? completionButton(commitment.path, commitment.completed, messageArea) : element("span"),
       ),
     );
   }
@@ -1524,12 +1427,12 @@ async function commitmentsView(route) {
 // ---------------------------------------------------------------------------
 // Remember
 
-function proposalResult(spaceId, response) {
+function proposalResult(response) {
   if (response.outcome === "duplicate") {
     return notice(
       "warning",
       "Not added: ",
-      response.duplicate_of ? entryLink(spaceId, response.duplicate_of) : "an existing entry",
+      response.duplicate_of ? entryLink(response.duplicate_of) : "an existing entry",
       " already says this.",
     );
   }
@@ -1541,27 +1444,24 @@ function proposalResult(spaceId, response) {
       "Queued for review at ",
       element("span", { class: "path" }, response.inbox_path),
       ". ",
-      mayInSpace(spaceId, "review_inbox") ? element("a", { href: `#/inbox/${encodeURIComponent(spaceId)}` }, "Open the inbox") : null,
+      element("a", { href: "#/inbox" }, "Open the inbox"),
     ),
     response.conflicts_with.length
-      ? notice("error", "It contradicts ", response.conflicts_with.map((path, index) => [index ? ", " : "", entryLink(spaceId, path)]), ".")
+      ? notice("error", "It contradicts ", response.conflicts_with.map((path, index) => [index ? ", " : "", entryLink(path)]), ".")
       : null,
-    response.refines ? notice("warning", "It adds to ", entryLink(spaceId, response.refines), "; you may want to merge it.") : null,
+    response.refines ? notice("warning", "It adds to ", entryLink(response.refines), "; you may want to merge it.") : null,
     response.conflict_check_pending ? notice("info", "It is being compared with related entries in the background; the inbox will show if it contradicts or adds to one.") : null,
     response.warnings.map((warning) => notice("warning", warning)),
   );
 }
 
 function rememberView() {
-  const spaces = spacesAllowing("write_inbox");
-  const spaceSelect = select(spaceOptions(spaces, false), spaces[0]);
   const typeSelect = entryTypeSelect((entryTypes().find((definition) => definition.due_dates) || entryTypes()[0] || {}).name);
   const typeHint = element("span", { class: "hint" });
   const titleInput = element("input", { type: "text", required: true, maxlength: 300 });
   const bodyInput = element("textarea", { required: true });
   const dueInput = element("input", { type: "date" });
-  const assigneeSelect = element("select");
-  // Types with schedules: a repeating reminder, read in each reader's time zone.
+  // Types with schedules: a repeating reminder, read in the owner's time zone.
   const repeats = checkbox("Remind on a schedule", false);
   const repeatBuilder = scheduleBuilder();
   const repeatUntil = element("input", { type: "date", "aria-label": "Until" });
@@ -1572,15 +1472,10 @@ function rememberView() {
   };
   repeats.input.addEventListener("change", syncRepeat);
   syncRepeat();
-  const commitmentFields = element(
-    "div",
-    { class: "row" },
-    labelled("Due", dueInput),
-    labelled("Assignee", assigneeSelect, "Only this person is reminded."),
-  );
+  const commitmentFields = element("div", { class: "row" }, labelled("Due", dueInput));
   const staleInput = element("input", { type: "date" });
   const attributionSelect = select(
-    [["", "Default for my account"], ...Object.entries(ATTRIBUTIONS)],
+    [["", "Default"], ...Object.entries(ATTRIBUTIONS)],
     "",
   );
   const sources = listEditor([], "https://…, meeting 2026-12-01", "Add source");
@@ -1589,28 +1484,17 @@ function rememberView() {
     class: "path",
     placeholder: "Chosen from the type and title",
     pattern: "[^\\s]+\\.md",
-    title: "A path inside the space ending in .md",
+    title: "A path inside the vault ending in .md",
   });
 
-  // The assignee can only be someone who belongs to the chosen space.
-  const syncMembers = () => {
-    assigneeSelect.replaceChildren(
-      element("option", { value: "" }, "Anyone who can read the space"),
-      ...spaceMembers(spaceSelect.value).map((member) =>
-        element("option", { value: member.principal_id }, `${member.display_name} (${member.principal_id})`),
-      ),
-    );
-  };
-  // Due date and assignee exist only for types with due dates.
+  // A due date exists only for types with due dates.
   const syncType = () => {
     const definition = entryTypes().find((candidate) => candidate.name === typeSelect.value);
     typeHint.textContent = definition ? definition.description : "";
     commitmentFields.hidden = !hasDueDates(typeSelect.value);
     scheduleFields.hidden = !hasSchedules(typeSelect.value);
   };
-  spaceSelect.addEventListener("change", syncMembers);
   typeSelect.addEventListener("change", syncType);
-  syncMembers();
   syncType();
 
   const result = element("div");
@@ -1622,9 +1506,8 @@ function rememberView() {
       onsubmit: (event) => {
         event.preventDefault();
         busy(submit, result, async () => {
-          const spaceId = spaceSelect.value;
           const isCommitment = hasDueDates(typeSelect.value);
-          const response = await api("POST", `${spacePath(spaceId)}/inbox`, {
+          const response = await api("POST", "/v1/inbox", {
             entry_type: typeSelect.value,
             title: titleInput.value.trim(),
             body: bodyInput.value,
@@ -1633,12 +1516,11 @@ function rememberView() {
             target_path: targetInput.value.trim() || null,
             stale_after: staleInput.value || null,
             due: isCommitment && dueInput.value ? dueInput.value : null,
-            assignee: isCommitment && assigneeSelect.value ? assigneeSelect.value : null,
             ...(hasSchedules(typeSelect.value) && repeats.input.checked
               ? { remind: repeatBuilder.value(), ...(repeatUntil.value ? { remind_until: repeatUntil.value } : {}) }
               : {}),
           });
-          result.replaceChildren(proposalResult(spaceId, response));
+          result.replaceChildren(proposalResult(response));
           if (response.outcome === "proposed") {
             titleInput.value = "";
             bodyInput.value = "";
@@ -1650,13 +1532,12 @@ function rememberView() {
     element(
       "div",
       { class: "row" },
-      spaces.length > 1 ? labelled("Space", spaceSelect) : null,
       labelled("Type", element("div", { class: "stack" }, typeSelect, typeHint)),
     ),
     commitmentFields,
     scheduleFields,
     labelled("Title", titleInput),
-    labelled("Text", bodyInput, "Markdown. Link other entries with [[space/path/to/entry]], such as [[family/people/sam]]."),
+    labelled("Text", bodyInput, "Markdown. Link other entries with [[path/to/entry]], such as [[people/sam]]."),
     element(
       "details",
       null,
@@ -1683,7 +1564,7 @@ function rememberView() {
 // ---------------------------------------------------------------------------
 // Ingest
 
-function ingestReport(spaceId, report) {
+function ingestReport(report) {
   const parts = [];
   if (report.already_ingested) {
     parts.push(notice("info", "This exact source was ingested before; nothing new was extracted. Tick “Extract again” to force it."));
@@ -1701,7 +1582,7 @@ function ingestReport(spaceId, report) {
       notice(
         "success",
         `${report.proposed.length} proposal${report.proposed.length === 1 ? "" : "s"} added to the inbox. `,
-        mayInSpace(spaceId, "review_inbox") ? element("a", { href: `#/inbox/${encodeURIComponent(spaceId)}` }, "Review them") : null,
+        element("a", { href: "#/inbox" }, "Review them"),
       ),
       element(
         "ul",
@@ -1730,7 +1611,7 @@ function ingestReport(spaceId, report) {
         "ul",
         null,
         report.duplicates.map((duplicate) =>
-          element("li", null, duplicate.title, " — ", entryLink(spaceId, duplicate.existing_path)),
+          element("li", null, duplicate.title, " — ", entryLink(duplicate.existing_path)),
         ),
       ),
     );
@@ -1754,8 +1635,6 @@ function ingestReport(spaceId, report) {
 }
 
 function ingestView() {
-  const spaces = spacesAllowing("write_inbox");
-  const spaceSelect = select(spaceOptions(spaces, false), spaces[0]);
   const formats = [
     ["text", "Plain text"],
     ["markdown", "Markdown"],
@@ -1824,7 +1703,6 @@ function ingestView() {
       onsubmit: (event) => {
         event.preventDefault();
         busy(submit, result, async () => {
-          const spaceId = spaceSelect.value;
           const sources = chosenFiles.map((chosen) => ({
             label: chosen.file.name,
             reference: chosen.file.name,
@@ -1848,7 +1726,7 @@ function ingestView() {
           let queued = 0;
           for (const source of sources) {
             try {
-              await api("POST", `${spacePath(spaceId)}/ingest`, {
+              await api("POST", "/v1/ingest", {
                 source_kind: kindInput.value.trim() || "web",
                 source_reference: source.reference,
                 format: source.format,
@@ -1872,7 +1750,6 @@ function ingestView() {
         });
       },
     },
-    spaces.length > 1 ? labelled("Space", spaceSelect) : null,
     labelled("Files", element("div", { class: "stack" }, fileInput, fileList), "Choose one or more; each is ingested on its own."),
     labelled("Or paste text", element("div", { class: "stack" }, contentInput, pastedFormat), "Secrets such as API keys are refused before anything is stored."),
     element(
@@ -1883,7 +1760,7 @@ function ingestView() {
         "div",
         { class: "stack" },
         element("div", { class: "row" }, labelled("Source kind", kindInput), labelled("Reference for pasted text", referenceInput)),
-        labelled("Your names", owners.element, "Used to tell your statements from others'."),
+        labelled("Your names", owners.element, "Besides the owner names set in Admin; used to tell your statements from others'."),
         labelled("Written at", capturedInput, "When the material was written; dates such as “tomorrow” in it are read from then. Default: now."),
         force.label,
       ),
@@ -1984,14 +1861,13 @@ function ingestJobsCard() {
         "div",
         { class: "meta" },
         badge(job.state, JOB_STATE_TONE[job.state]),
-        badge(job.space_id),
         element("span", null, `queued ${formatTimestamp(job.created_at)}`),
         job.report && !job.report.already_ingested ? element("span", null, `${proposed} proposed`) : null,
         job.cancel_requested && job.state === "running" ? element("span", null, "stopping after this part") : null,
       ),
       progress,
       job.error ? errorNotice(new Error(job.error)) : null,
-      job.report ? details("Report", false, ingestReport(job.space_id, job.report)) : null,
+      job.report ? details("Report", false, ingestReport(job.report)) : null,
       messageArea,
       cancel ? element("div", { class: "actions" }, cancel) : null,
     );
@@ -2107,14 +1983,7 @@ function setReminderCard() {
   );
   const at = element("input", { type: "datetime-local", "aria-label": "At" });
   const repeat = scheduleBuilder();
-  const spaces = spacesAllowing("read");
-  const linkSpace = select(spaceOptions(spaces, false), spaces[0], { "aria-label": "Space of the entry" });
-  let picker = entryPicker(linkSpace.value, "", { "aria-label": "Entry", required: false });
-  const pickerSlot = element("div", null, picker.element);
-  linkSpace.addEventListener("change", () => {
-    picker = entryPicker(linkSpace.value, "", { "aria-label": "Entry", required: false });
-    pickerSlot.replaceChildren(picker.element);
-  });
+  const picker = entryPicker("", { "aria-label": "Entry", required: false });
   const waitPart = element("div", { class: "stack" }, labelled("Wait", wait, "Minutes m, hours h, days d, weeks w."), quick);
   const atPart = labelled("At", at, "Your browser's time zone.");
   const sync = () => {
@@ -2148,7 +2017,7 @@ function setReminderCard() {
           }
           const path = picker.input.value.trim();
           if (path) {
-            body.link = `${linkSpace.value}/${path}`;
+            body.link = path;
           }
           const view = await api("POST", "/v1/reminders", body);
           setFlash("success", `Reminder set for ${formatTimestamp(view.next_fire_at)}.`);
@@ -2161,7 +2030,7 @@ function setReminderCard() {
     waitPart,
     atPart,
     repeat.element,
-    spaces.length ? details("About an entry", false, element("div", { class: "row" }, spaces.length > 1 ? labelled("Space", linkSpace) : null, labelled("Entry", pickerSlot))) : null,
+    details("About an entry", false, labelled("Entry", picker.element)),
     element("div", { class: "actions" }, submit),
     result,
   );
@@ -2173,8 +2042,7 @@ function reminderEntryLink(link, text) {
   if (!link) {
     return text;
   }
-  const destination = splitFullPath(link);
-  return entryLink(destination.space, destination.path, text);
+  return entryLink(linkTargetPath(link), text);
 }
 
 async function remindersView(route) {
@@ -2231,7 +2099,7 @@ async function remindersView(route) {
   const deliveryTone = { delivered: "success", pending: "", failed: "warning", abandoned: "danger" };
   for (const reminder of response.reminders) {
     const messageArea = element("div");
-    const link = reminder.space_id && reminder.entry_path ? `${reminder.space_id}/${reminder.entry_path}` : null;
+    const link = reminder.entry_path || null;
     const act = (path, body, text) =>
       element(
         "button",
@@ -2294,32 +2162,11 @@ async function remindersView(route) {
 // ---------------------------------------------------------------------------
 // Account and reminder settings
 
-function sessionCard() {
-  const session = state.session;
-  return element(
-    "section",
-    { class: "card" },
-    element("h3", null, "Signed in"),
-    element(
-      "dl",
-      { class: "fields" },
-      element("dt", null, "Name"),
-      element("dd", null, `${session.principal.display_name} (${session.principal.principal_id}, ${session.principal.kind})`),
-      element("dt", null, "Token"),
-      element("dd", { class: "path" }, session.token_id),
-      session.spaces.map((space) => [
-        element("dt", null, `${space.space_id}`),
-        element("dd", null, badge(space.role, "accent"), " ", space.operations.join(", ")),
-      ]),
-    ),
-  );
-}
-
 async function preferencesCard() {
   const view = await api("GET", "/v1/notifications/preferences");
   const preference = view.preference;
   const sourceText = {
-    default: "Reminders are off: nothing is set up for you yet. Saving turns them on.",
+    default: "Reminders are off: nothing is set up yet. Saving turns them on.",
     config: "These settings come from the server configuration until you save your own.",
     user: `Your own settings${view.updated_at ? `, saved ${formatTimestamp(view.updated_at)}` : ""}.`,
   }[view.source];
@@ -2382,11 +2229,6 @@ async function preferencesCard() {
     zoneNames.map((name) => [name, name.replaceAll("_", " ")]),
     zone,
   );
-  const readableSpaces = spacesAllowing("list_commitments");
-  const spaceBoxes = readableSpaces.map((spaceId) => ({
-    spaceId,
-    ...checkbox(spaceId, preference.spaces.includes(spaceId)),
-  }));
 
   const messageArea = element("div");
   const save = element("button", { type: "submit", class: "primary" }, "Save");
@@ -2406,7 +2248,6 @@ async function preferencesCard() {
             overdue_horizon_days: Number(overdueHorizon.value),
             deliver_at: deliverAt.value.slice(0, 5),
             timezone: timezone.value,
-            spaces: spaceBoxes.filter((box) => box.input.checked).map((box) => box.spaceId),
           });
           setFlash("success", "Reminder settings saved.");
           render();
@@ -2444,22 +2285,13 @@ async function preferencesCard() {
       labelled("When overdue, remind", overdueEvery),
       labelled("Keep reminding", overdueHorizon),
     ),
-    readableSpaces.length > 1
-      ? element(
-          "fieldset",
-          null,
-          element("legend", null, "Only these spaces"),
-          element("p", { class: "hint" }, "Leave all unticked for every space you can read."),
-          element("div", { class: "choices" }, spaceBoxes.map((box) => box.label)),
-        )
-      : null,
     element("div", { class: "actions" }, save),
     messageArea,
   );
   return form;
 }
 
-/** A one-time code that links a chat account (a Telegram bot) to this user. */
+/** A one-time code that links a chat account (a Telegram bot) to the owner. */
 function chatLinkCard() {
   const messageArea = element("div");
   const codeArea = element("div");
@@ -2484,7 +2316,7 @@ function chatLinkCard() {
     element(
       "p",
       { class: "hint" },
-      "Link a Telegram chat to capture notes, review the inbox and get reminders there. The chat acts as you, with at most your access; /unlink in the chat ends it.",
+      "Link a Telegram chat to capture notes, review the inbox and get reminders there. The chat acts as the owner; /unlink in the chat makes the bot forget the link.",
     ),
     element("div", { class: "actions" }, make),
     codeArea,
@@ -2493,14 +2325,12 @@ function chatLinkCard() {
 }
 
 async function accountView() {
-  const parts = [viewHeader(mayManageReminders() ? "Settings" : "Account"), sessionCard()];
-  if (mayManageReminders()) {
-    if (state.session.reminders_available) {
-      parts.push(await preferencesCard());
-      parts.push(chatLinkCard());
-    } else {
-      parts.push(notice("info", "Reminders are not configured on this server."));
-    }
+  const parts = [viewHeader("Settings")];
+  if (remindersAvailable()) {
+    parts.push(await preferencesCard());
+    parts.push(chatLinkCard());
+  } else {
+    parts.push(notice("info", "Reminders are not configured on this server."));
   }
   return element("div", null, parts);
 }

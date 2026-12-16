@@ -2,21 +2,21 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mnemosyne_config::ConfigError;
-use mnemosyne_core::{LifecycleError, SpaceIdError};
+use mnemosyne_core::LifecycleError;
 use mnemosyne_index::IndexError;
 use mnemosyne_ingest::IngestError;
 use mnemosyne_llm::LlmError;
 use mnemosyne_notify::NotifyError;
 use mnemosyne_okf::OkfError;
-use mnemosyne_policy::PolicyError;
 use mnemosyne_store::StoreError;
 
 use crate::api_types::ErrorResponse;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
-    #[error("{0}")]
-    Policy(#[from] PolicyError),
+    /// No token, or not the owner token.
+    #[error("unauthenticated: {0}")]
+    Unauthenticated(String),
 
     #[error("{0}")]
     Store(#[from] StoreError),
@@ -28,18 +28,10 @@ pub enum ServerError {
     Okf(#[from] OkfError),
 
     #[error("{0}")]
-    InvalidSpaceId(#[from] SpaceIdError),
-
-    #[error("{0}")]
     Lifecycle(#[from] LifecycleError),
 
     #[error("bad request: {0}")]
     BadRequest(String),
-
-    /// Refused for a reason the policy store does not model, such as an
-    /// agent that works for nobody.
-    #[error("forbidden: {0}")]
-    Forbidden(String),
 
     #[error("not found: {0}")]
     NotFound(String),
@@ -113,28 +105,16 @@ impl From<IngestError> for ServerError {
 impl ServerError {
     pub fn status_and_code(&self) -> (StatusCode, &'static str) {
         match self {
-            Self::Policy(PolicyError::Unauthenticated(_)) => {
-                (StatusCode::UNAUTHORIZED, "unauthenticated")
-            }
-            Self::Policy(PolicyError::AccessDenied { .. }) => (StatusCode::FORBIDDEN, "forbidden"),
-            Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
-            Self::Policy(PolicyError::RoleInUse { .. } | PolicyError::BuiltinRole(_)) => {
-                (StatusCode::CONFLICT, "conflict")
-            }
-            Self::Policy(PolicyError::InvalidRoleOperations(_) | PolicyError::UnknownRole(_)) => {
-                (StatusCode::BAD_REQUEST, "bad_request")
-            }
-            Self::Policy(_) => (StatusCode::INTERNAL_SERVER_ERROR, "policy_error"),
+            Self::Unauthenticated(_) => (StatusCode::UNAUTHORIZED, "unauthenticated"),
             Self::Store(StoreError::NotFound(_)) | Self::NotFound(_) => {
                 (StatusCode::NOT_FOUND, "not_found")
             }
             Self::Store(StoreError::AlreadyExists(_)) | Self::Lifecycle(_) | Self::Conflict(_) => {
                 (StatusCode::CONFLICT, "conflict")
             }
-            Self::Store(StoreError::InvalidPath(..))
-            | Self::InvalidSpaceId(_)
-            | Self::BadRequest(_)
-            | Self::Okf(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+            Self::Store(StoreError::InvalidPath(..)) | Self::BadRequest(_) | Self::Okf(_) => {
+                (StatusCode::BAD_REQUEST, "bad_request")
+            }
             Self::Store(_)
             | Self::Index(_)
             | Self::Config(_)
@@ -148,16 +128,12 @@ impl ServerError {
 
     pub fn json_rpc_error_code(&self) -> i32 {
         match self {
-            Self::Policy(PolicyError::Unauthenticated(_)) => -32001,
-            Self::Policy(PolicyError::AccessDenied { .. }) => -32003,
+            Self::Unauthenticated(_) => -32001,
             Self::Store(StoreError::NotFound(_)) | Self::NotFound(_) => -32004,
             Self::Store(StoreError::AlreadyExists(_)) | Self::Lifecycle(_) | Self::Conflict(_) => {
                 -32009
             }
-            Self::Store(StoreError::InvalidPath(..))
-            | Self::InvalidSpaceId(_)
-            | Self::BadRequest(_)
-            | Self::Okf(_) => -32602,
+            Self::Store(StoreError::InvalidPath(..)) | Self::BadRequest(_) | Self::Okf(_) => -32602,
             _ => -32603,
         }
     }

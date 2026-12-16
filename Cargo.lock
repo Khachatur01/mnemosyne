@@ -1659,23 +1659,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mnemosyne-policy"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "getrandom 0.3.4",
- "mnemosyne-core",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tempfile",
- "thiserror",
- "tokio",
- "turso",
-]
-
-[[package]]
 name = "mnemosyne-server"
 version = "0.1.0"
 dependencies = [
@@ -1692,12 +1675,12 @@ dependencies = [
  "mnemosyne-llm",
  "mnemosyne-notify",
  "mnemosyne-okf",
- "mnemosyne-policy",
  "mnemosyne-store",
  "reqwest",
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1729,11 +1712,9 @@ dependencies = [
  "clap",
  "getrandom 0.3.4",
  "mnemosyne-cli",
- "mnemosyne-core",
  "mnemosyne-llm",
  "mnemosyne-notify",
  "mnemosyne-okf",
- "mnemosyne-policy",
  "mnemosyne-server",
  "mnemosyne-store",
  "reqwest",
@@ -1752,8 +1733,6 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
- "mnemosyne-core",
- "mnemosyne-policy",
  "mnemosyne-server",
  "reqwest",
  "serde_json",

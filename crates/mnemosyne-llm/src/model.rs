@@ -14,12 +14,10 @@ pub type LlmFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, LlmError>> + S
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmTask {
-    /// Reads text. (Was `extract`; `private_chat` and `sensitive` were its
-    /// variant for private spaces.)
-    #[serde(alias = "extract", alias = "private_chat", alias = "sensitive")]
+    /// Reads text. (Was `extract`.)
+    #[serde(alias = "extract")]
     Chat,
-    /// Vectors: search by meaning, near duplicates. (Was also `private_embed`.)
-    #[serde(alias = "private_embed")]
+    /// Vectors: search by meaning, near duplicates.
     Embed,
 }
 

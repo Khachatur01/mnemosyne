@@ -1,9 +1,10 @@
-//! HTTP gateway for the memory service: token-authenticated REST API and
+//! HTTP gateway for the memory service: REST API and
 //! Model Context Protocol (MCP) Streamable HTTP endpoint, plus the reminder
 //! scheduler.
 
 pub mod admin;
 pub mod api_types;
+mod auth;
 pub mod config;
 pub mod error;
 pub mod graph;
@@ -21,10 +22,8 @@ use std::sync::Arc;
 
 use axum::Router;
 
-pub use admin::{
-    AdminAction, AdminOutcome, AdminOverview, IssuedToken, ProviderModels, SecretUpdate,
-};
-pub use config::{MembershipConfig, PrincipalConfig, ServerConfig, SpaceConfig, TokenConfig};
+pub use admin::{AdminAction, AdminOutcome, AdminOverview, ProviderModels, SecretUpdate};
+pub use config::ServerConfig;
 pub use error::ServerError;
 pub use paging::{PageInfo, PageOffset, PageSize};
 pub use scheduler::run_reminder_scheduler;

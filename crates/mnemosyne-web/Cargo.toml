@@ -16,7 +16,5 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-mnemosyne-core.workspace = true
-mnemosyne-policy.workspace = true
 mnemosyne-server.workspace = true
 tempfile.workspace = true

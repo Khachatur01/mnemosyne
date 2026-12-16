@@ -11,7 +11,7 @@ use mnemosyne_cli::{
     CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest,
     CliSourceFormat, CliWriteInboxRequest, MnemosyneRestClient,
 };
-use mnemosyne_core::{ClaimAttribution, SpaceId};
+use mnemosyne_core::ClaimAttribution;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -68,8 +68,8 @@ impl From<PageArgs> for CliPage {
 /// A job's state, and its report once done.
 fn print_ingest_job(job: &CliIngestJob) {
     println!(
-        "Job {} into `{}`: {} ({}/{} parts)",
-        job.job_id, job.space_id, job.state, job.parts_done, job.parts_total
+        "Job {}: {} ({}/{} parts)",
+        job.job_id, job.state, job.parts_done, job.parts_total
     );
     if let Some(error) = &job.error {
         println!("! {error}");
@@ -128,13 +128,10 @@ fn print_next_page(next_offset: Option<usize>) {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Search reviewed knowledge entries across authorized spaces.
+    /// Search reviewed knowledge entries in the vault.
     Search {
         /// Free-text search query.
         query: String,
-        /// Restrict search to one or more spaces (repeatable).
-        #[arg(long = "space")]
-        spaces: Vec<SpaceId>,
         /// Filter by OKF entry type (repeatable).
         #[arg(long = "type")]
         entry_types: Vec<String>,
@@ -150,12 +147,10 @@ enum Command {
     },
 
     /// Read a full OKF entry (or `index.md`) and its link neighborhood.
-    Read { space: SpaceId, path: String },
+    Read { path: String },
 
-    /// Propose a new memory entry into a space's review inbox.
+    /// Propose a new memory entry into the review inbox.
     Remember {
-        #[arg(long)]
-        space: SpaceId,
         #[arg(long = "type")]
         entry_type: String,
         #[arg(long)]
@@ -172,9 +167,6 @@ enum Command {
         stale_after: Option<NaiveDate>,
         #[arg(long)]
         due: Option<NaiveDate>,
-        /// For a type with due dates: the only person reminded (id or display name).
-        #[arg(long)]
-        assignee: Option<String>,
         /// Another frontmatter field, `KEY=VALUE` (VALUE is JSON or text; repeatable).
         #[arg(long = "extra", value_parser = parse_extra_field)]
         extra: Vec<(String, serde_json::Value)>,
@@ -182,8 +174,6 @@ enum Command {
 
     /// Queue a file (or stdin) for extraction into the inbox; returns at once.
     Ingest {
-        #[arg(long)]
-        space: SpaceId,
         /// File to ingest; omit or pass `-` to read stdin.
         path: Option<PathBuf>,
         /// Kind of source recorded as provenance.
@@ -206,16 +196,14 @@ enum Command {
         force: bool,
     },
 
-    /// List or review pending inbox proposals in a space.
+    /// List or review pending inbox proposals.
     Inbox {
         #[command(subcommand)]
         action: InboxCommand,
     },
 
-    /// List commitment entries across authorized spaces.
+    /// List commitment entries.
     Commitments {
-        #[arg(long = "space")]
-        spaces: Vec<SpaceId>,
         #[arg(long)]
         include_inbox: bool,
         #[arg(long)]
@@ -229,7 +217,6 @@ enum Command {
 
     /// Mark a commitment done (no more reminders), or reopen it.
     Complete {
-        space: SpaceId,
         path: String,
         /// Date it was done (default: today).
         #[arg(long = "on")]
@@ -240,9 +227,6 @@ enum Command {
 
     /// The knowledge graph: entries and the wikilinks between them.
     Graph {
-        /// Only these spaces (repeatable; default: all you may read).
-        #[arg(long = "space")]
-        spaces: Vec<SpaceId>,
         #[arg(long)]
         include_inbox: bool,
         #[arg(long)]
@@ -251,9 +235,6 @@ enum Command {
 
     /// Your ingest jobs, newest first.
     IngestJobs {
-        /// Only jobs for this space.
-        #[arg(long)]
-        space: Option<SpaceId>,
         #[command(flatten)]
         page: PageArgs,
     },
@@ -279,7 +260,7 @@ enum Command {
         /// Time zone for `--at` or `--cron` (default: yours).
         #[arg(long)]
         timezone: Option<String>,
-        /// An entry it is about: `space/path`.
+        /// An entry it is about: its path, such as `people/sam`.
         #[arg(long)]
         link: Option<String>,
         /// Channels to use instead of your reminder channels (repeatable).
@@ -323,10 +304,10 @@ enum Command {
     /// such as Telegram, to you: send it to the bot as `/link CODE`.
     Link,
 
-    /// Show who the token belongs to, its spaces and what it may do.
+    /// Check that the token works and show what the server offers.
     Whoami,
 
-    /// Server configuration and access (admins only).
+    /// Server configuration.
     Admin {
         #[command(subcommand)]
         action: AdminCommand,
@@ -335,10 +316,10 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum AdminCommand {
-    /// Show spaces, people, tokens, models and reminder channels.
+    /// Show owner names, models, entry types and reminder channels.
     Show,
     /// Make one change, given as JSON such as
-    /// `{"action": "put_space", "space_id": "family"}`; `-` reads stdin.
+    /// `{"action": "set_owner_names", "names": ["Sam"]}`; `-` reads stdin.
     Apply { action: String },
     /// The models a provider offers, to pick one for `route_task`.
     Models { provider: String },
@@ -346,17 +327,6 @@ enum AdminCommand {
     History {
         #[command(flatten)]
         page: PageArgs,
-    },
-    /// The security audit log, newest first.
-    Audit {
-        #[command(flatten)]
-        page: PageArgs,
-        /// Only denied requests.
-        #[arg(long)]
-        denied: bool,
-        /// Only requests about this space.
-        #[arg(long)]
-        space: Option<SpaceId>,
     },
 }
 
@@ -393,26 +363,18 @@ enum NotifyCommand {
         /// IANA timezone, such as `Asia/Yerevan`.
         #[arg(long)]
         timezone: Option<String>,
-        /// Only remind about this space (repeat for several).
-        #[arg(long = "space")]
-        spaces: Vec<SpaceId>,
-        /// Remind about every space you can read.
-        #[arg(long, conflicts_with = "spaces")]
-        all_spaces: bool,
     },
 }
 
 #[derive(Debug, Subcommand)]
 enum InboxCommand {
-    /// List pending inbox items in a space.
+    /// List pending inbox items.
     List {
-        space: SpaceId,
         #[command(flatten)]
         page: PageArgs,
     },
     /// Promote an inbox item to `active` (optionally editing fields or destination path).
     Accept {
-        space: SpaceId,
         inbox_path: String,
         #[arg(long)]
         destination: Option<String>,
@@ -427,7 +389,6 @@ enum InboxCommand {
     },
     /// Change an inbox item and keep it in the inbox.
     Edit {
-        space: SpaceId,
         inbox_path: String,
         #[arg(long)]
         destination: Option<String>,
@@ -442,7 +403,6 @@ enum InboxCommand {
     },
     /// Fold an inbox item into an existing entry and archive it.
     Merge {
-        space: SpaceId,
         inbox_path: String,
         /// Existing entry to merge into.
         #[arg(long = "into")]
@@ -451,17 +411,16 @@ enum InboxCommand {
         #[arg(long)]
         body: Option<String>,
     },
-    /// Have the space's chat model combine an inbox item with an existing
+    /// Have the chat model combine an inbox item with an existing
     /// entry and print the draft; nothing changes. Pass it to `merge --body`.
     DraftMerge {
-        space: SpaceId,
         inbox_path: String,
         /// Existing entry to merge into.
         #[arg(long = "into")]
         merge_into: String,
     },
     /// Reject an inbox item, moving it to `archive/`.
-    Reject { space: SpaceId, inbox_path: String },
+    Reject { inbox_path: String },
 }
 
 #[tokio::main]
@@ -506,7 +465,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
     match args.command {
         Command::Search {
             query,
-            spaces,
             entry_types,
             include_inbox,
             include_archived,
@@ -516,7 +474,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             let response = client
                 .search(&CliSearchRequest {
                     query,
-                    spaces,
                     entry_types,
                     include_inbox,
                     include_archived,
@@ -533,8 +490,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 for hit in &response.hits {
                     let title = hit.title.as_deref().unwrap_or("(untitled)");
                     println!(
-                        "[{space}:{path}] ({kind}, {status}, score={score:.3}) {title}\n  {snippet}",
-                        space = hit.space_id,
+                        "[{path}] ({kind}, {status}, score={score:.3}) {title}\n  {snippet}",
                         path = hit.path,
                         kind = hit.entry_type,
                         status = hit.status,
@@ -545,15 +501,14 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 print_next_page(response.page.and_then(|page| page.next_offset));
             }
         }
-        Command::Read { space, path } => {
-            let entry = client.read_entry(&space, &path).await?;
+        Command::Read { path } => {
+            let entry = client.read_entry(&path).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&entry)?);
             } else {
                 println!(
-                    "# {} ({}:{})",
+                    "# {} ({})",
                     entry.title.as_deref().unwrap_or(&entry.path),
-                    entry.space_id,
                     entry.path
                 );
                 println!("type: {} | status: {}", entry.entry_type, entry.status);
@@ -573,7 +528,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             }
         }
         Command::Remember {
-            space,
             entry_type,
             title,
             body,
@@ -582,25 +536,20 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             target_path,
             stale_after,
             due,
-            assignee,
             extra,
         } => {
             let response = client
-                .write_inbox(
-                    &space,
-                    &CliWriteInboxRequest {
-                        entry_type,
-                        title,
-                        body,
-                        attribution,
-                        sources,
-                        target_path,
-                        stale_after,
-                        due,
-                        assignee,
-                        extra: extra.into_iter().collect(),
-                    },
-                )
+                .write_inbox(&CliWriteInboxRequest {
+                    entry_type,
+                    title,
+                    body,
+                    attribution,
+                    sources,
+                    target_path,
+                    stale_after,
+                    due,
+                    extra: extra.into_iter().collect(),
+                })
                 .await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&response)?);
@@ -612,8 +561,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 );
             } else {
                 println!(
-                    "Queued in `{}` at `{}` (attribution={}, target=`{}`)",
-                    response.space_id,
+                    "Queued at `{}` (attribution={}, target=`{}`)",
                     response.inbox_path.as_deref().unwrap_or("?"),
                     response.attribution,
                     response.target_path.as_deref().unwrap_or("?")
@@ -632,7 +580,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             }
         }
         Command::Ingest {
-            space,
             path,
             source_kind,
             source_reference,
@@ -662,18 +609,15 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 _ => "stdin".to_owned(),
             });
             let job = client
-                .ingest(
-                    &space,
-                    &CliIngestRequest {
-                        source_kind,
-                        source_reference,
-                        format,
-                        content,
-                        captured_at,
-                        owner_names,
-                        force,
-                    },
-                )
+                .ingest(&CliIngestRequest {
+                    source_kind,
+                    source_reference,
+                    format,
+                    content,
+                    captured_at,
+                    owner_names,
+                    force,
+                })
                 .await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&job)?);
@@ -684,8 +628,8 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 );
             }
         }
-        Command::IngestJobs { space, page } => {
-            let listing = client.ingest_jobs(space.as_ref(), page.into()).await?;
+        Command::IngestJobs { page } => {
+            let listing = client.ingest_jobs(page.into()).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&listing)?);
             } else if listing.jobs.is_empty() {
@@ -693,14 +637,13 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             } else {
                 for job in &listing.jobs {
                     println!(
-                        "{} {} {} {}/{} {} [{}]",
+                        "{} {} {} {}/{} {}",
                         job.created_at.format("%Y-%m-%d %H:%M"),
                         job.job_id,
                         job.state,
                         job.parts_done,
                         job.parts_total,
-                        job.source_reference,
-                        job.space_id
+                        job.source_reference
                     );
                 }
                 print_next_page(listing.page.and_then(|page| page.next_offset));
@@ -725,12 +668,12 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             }
         }
         Command::Inbox { action } => match action {
-            InboxCommand::List { space, page } => {
-                let response = client.list_inbox(&space, page.into()).await?;
+            InboxCommand::List { page } => {
+                let response = client.list_inbox(page.into()).await?;
                 if output_json {
                     println!("{}", serde_json::to_string_pretty(&response)?);
                 } else if response.items.is_empty() {
-                    println!("Inbox for `{}` is empty.", response.space_id);
+                    println!("The inbox is empty.");
                 } else {
                     for item in &response.items {
                         let title = item.title.as_deref().unwrap_or("(untitled)");
@@ -759,7 +702,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
             InboxCommand::Accept {
-                space,
                 inbox_path,
                 destination,
                 title,
@@ -768,19 +710,16 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 stale_after,
             } => {
                 let response = client
-                    .review_inbox(
-                        &space,
-                        &CliReviewInboxRequest {
-                            inbox_path,
-                            decision: CliReviewDecision::Accept,
-                            destination_path: destination,
-                            title,
-                            body,
-                            entry_type,
-                            stale_after,
-                            merge_into: None,
-                        },
-                    )
+                    .review_inbox(&CliReviewInboxRequest {
+                        inbox_path,
+                        decision: CliReviewDecision::Accept,
+                        destination_path: destination,
+                        title,
+                        body,
+                        entry_type,
+                        stale_after,
+                        merge_into: None,
+                    })
                     .await?;
                 if output_json {
                     println!("{}", serde_json::to_string_pretty(&response)?);
@@ -798,7 +737,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
             InboxCommand::Edit {
-                space,
                 inbox_path,
                 destination,
                 title,
@@ -807,19 +745,16 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 stale_after,
             } => {
                 let response = client
-                    .review_inbox(
-                        &space,
-                        &CliReviewInboxRequest {
-                            inbox_path,
-                            decision: CliReviewDecision::Edit,
-                            destination_path: destination,
-                            title,
-                            body,
-                            entry_type,
-                            stale_after,
-                            merge_into: None,
-                        },
-                    )
+                    .review_inbox(&CliReviewInboxRequest {
+                        inbox_path,
+                        decision: CliReviewDecision::Edit,
+                        destination_path: destination,
+                        title,
+                        body,
+                        entry_type,
+                        stale_after,
+                        merge_into: None,
+                    })
                     .await?;
                 if output_json {
                     println!("{}", serde_json::to_string_pretty(&response)?);
@@ -828,25 +763,21 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
             InboxCommand::Merge {
-                space,
                 inbox_path,
                 merge_into,
                 body,
             } => {
                 let response = client
-                    .review_inbox(
-                        &space,
-                        &CliReviewInboxRequest {
-                            inbox_path,
-                            decision: CliReviewDecision::Merge,
-                            destination_path: None,
-                            title: None,
-                            body,
-                            entry_type: None,
-                            stale_after: None,
-                            merge_into: Some(merge_into),
-                        },
-                    )
+                    .review_inbox(&CliReviewInboxRequest {
+                        inbox_path,
+                        decision: CliReviewDecision::Merge,
+                        destination_path: None,
+                        title: None,
+                        body,
+                        entry_type: None,
+                        stale_after: None,
+                        merge_into: Some(merge_into),
+                    })
                     .await?;
                 if output_json {
                     println!("{}", serde_json::to_string_pretty(&response)?);
@@ -858,18 +789,14 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
             InboxCommand::DraftMerge {
-                space,
                 inbox_path,
                 merge_into,
             } => {
                 let response = client
-                    .draft_merge(
-                        &space,
-                        &CliMergeDraftRequest {
-                            inbox_path,
-                            merge_into,
-                        },
-                    )
+                    .draft_merge(&CliMergeDraftRequest {
+                        inbox_path,
+                        merge_into,
+                    })
                     .await?;
                 if output_json {
                     println!("{}", serde_json::to_string_pretty(&response)?);
@@ -878,21 +805,18 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     eprintln!("(drafted by {})", response.drafted_by);
                 }
             }
-            InboxCommand::Reject { space, inbox_path } => {
+            InboxCommand::Reject { inbox_path } => {
                 let response = client
-                    .review_inbox(
-                        &space,
-                        &CliReviewInboxRequest {
-                            inbox_path,
-                            decision: CliReviewDecision::Reject,
-                            destination_path: None,
-                            title: None,
-                            body: None,
-                            entry_type: None,
-                            stale_after: None,
-                            merge_into: None,
-                        },
-                    )
+                    .review_inbox(&CliReviewInboxRequest {
+                        inbox_path,
+                        decision: CliReviewDecision::Reject,
+                        destination_path: None,
+                        title: None,
+                        body: None,
+                        entry_type: None,
+                        stale_after: None,
+                        merge_into: None,
+                    })
                     .await?;
                 if output_json {
                     println!("{}", serde_json::to_string_pretty(&response)?);
@@ -908,7 +832,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             }
         },
         Command::Commitments {
-            spaces,
             include_inbox,
             include_archived,
             include_completed,
@@ -920,7 +843,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 include_completed,
                 page: page.into(),
             };
-            let response = client.list_commitments(&spaces, filter).await?;
+            let response = client.list_commitments(filter).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&response)?);
             } else if response.commitments.is_empty() {
@@ -935,12 +858,8 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     if let Some(completed) = commitment.completed {
                         due_label.push_str(&format!(", done {completed}"));
                     }
-                    if let Some(assignee) = &commitment.assignee {
-                        due_label.push_str(&format!(", for {assignee}"));
-                    }
                     println!(
-                        "[{space}:{path}] ({due_label}, {status}) {title}",
-                        space = commitment.space_id,
+                        "[{path}] ({due_label}, {status}) {title}",
                         path = commitment.path,
                         status = commitment.status,
                     );
@@ -949,30 +868,23 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             }
         }
         Command::Complete {
-            space,
             path,
             completed_on,
             reopen,
         } => {
             let response = client
-                .complete_commitment(
-                    &space,
-                    &CliCompleteCommitmentRequest {
-                        path,
-                        completed_on,
-                        reopen,
-                    },
-                )
+                .complete_commitment(&CliCompleteCommitmentRequest {
+                    path,
+                    completed_on,
+                    reopen,
+                })
                 .await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&response)?);
             } else {
                 match response.completed {
-                    Some(date) => println!(
-                        "Completed [{}:{}] on {date}",
-                        response.space_id, response.path
-                    ),
-                    None => println!("Reopened [{}:{}]", response.space_id, response.path),
+                    Some(date) => println!("Completed [{}] on {date}", response.path),
+                    None => println!("Reopened [{}]", response.path),
                 }
             }
         }
@@ -1005,15 +917,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     println!("{}", outcome["summary"].as_str().unwrap_or("done"));
                     if let Some(revision) = outcome["revision"].as_i64() {
                         println!("configuration revision {revision}");
-                    }
-                    if let Some(token) =
-                        outcome.get("issued_token").filter(|token| !token.is_null())
-                    {
-                        println!(
-                            "token `{}` secret (shown once): {}",
-                            token["token_id"].as_str().unwrap_or_default(),
-                            token["secret"].as_str().unwrap_or_default()
-                        );
                     }
                 }
             }
@@ -1048,38 +951,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     );
                 }
             }
-            AdminCommand::Audit {
-                page,
-                denied,
-                space,
-            } => {
-                let audit = client
-                    .admin_audit(page.into(), denied.then_some("denied"), space.as_ref())
-                    .await?;
-                if output_json {
-                    println!("{}", serde_json::to_string_pretty(&audit)?);
-                } else {
-                    for event in audit["events"].as_array().into_iter().flatten() {
-                        println!(
-                            "{} {} {} {} {}{}",
-                            text_of(&event["occurred_at"]),
-                            text_of(&event["outcome"]),
-                            text_of(&event["principal_id"]),
-                            text_of(&event["operation"]),
-                            text_of(&event["space_id"]),
-                            event["reason"]
-                                .as_str()
-                                .map(|reason| format!(" ({reason})"))
-                                .unwrap_or_default()
-                        );
-                    }
-                    print_next_page(
-                        audit["page"]["next_offset"]
-                            .as_u64()
-                            .map(|next| next as usize),
-                    );
-                }
-            }
         },
         Command::Link => {
             let link = client.create_link_code().await?;
@@ -1099,37 +970,23 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&session)?);
             } else {
+                println!("The token works.");
                 println!(
-                    "{} ({}, {}) via token `{}`",
-                    session.principal.display_name,
-                    session.principal.principal_id,
-                    session.principal.kind,
-                    session.token_id
+                    "Reminders: {}",
+                    if session.reminders_available {
+                        "available"
+                    } else {
+                        "not available"
+                    }
                 );
-                if session.spaces.is_empty() {
-                    println!("No spaces.");
-                }
-                for space in &session.spaces {
-                    println!(
-                        "  {} ({}): {}",
-                        space.space_id,
-                        space.role,
-                        space.operations.join(", ")
-                    );
-                }
-                if !session.personal_operations.is_empty() {
-                    println!("  personal: {}", session.personal_operations.join(", "));
-                }
+                print_entry_types(&session.entry_types);
             }
         }
         Command::Graph {
-            spaces,
             include_inbox,
             include_archived,
         } => {
-            let graph = client
-                .graph(&spaces, include_inbox, include_archived)
-                .await?;
+            let graph = client.graph(include_inbox, include_archived).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&graph)?);
             } else {
@@ -1150,7 +1007,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     );
                 }
                 if graph["truncated"] == true {
-                    println!("(truncated: too many entries; pick spaces with --space)");
+                    println!("(truncated: too many entries)");
                 }
             }
         }
@@ -1258,10 +1115,11 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                         .map(|status| format!("{}: {}", status.channel, status.state))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let place = match (&reminder.space_id, &reminder.entry_path) {
-                        (Some(space), Some(path)) => format!(" [{space}/{path}]"),
-                        _ => String::new(),
-                    };
+                    let place = reminder
+                        .entry_path
+                        .as_ref()
+                        .map(|path| format!(" [{path}]"))
+                        .unwrap_or_default();
                     let due = reminder
                         .due
                         .map(|due| format!(" (due {due})"))
@@ -1301,8 +1159,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     overdue_horizon,
                     deliver_at,
                     timezone,
-                    spaces,
-                    all_spaces,
                 } => {
                     let update = CliNotificationPreferenceUpdate {
                         enabled: if enable {
@@ -1323,11 +1179,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                         overdue_horizon_days: overdue_horizon,
                         deliver_at,
                         timezone,
-                        spaces: if all_spaces {
-                            Some(Vec::new())
-                        } else {
-                            (!spaces.is_empty()).then_some(spaces)
-                        },
                     };
                     client.update_notification_preferences(&update).await?
                 }
@@ -1378,79 +1229,16 @@ fn print_admin_overview(overview: &serde_json::Value) {
         println!("  problem: {}", text_of(&problem));
     }
 
-    println!("\nSpaces:");
-    for space in list(&settings["spaces"]) {
-        let members: Vec<String> = list(&overview["memberships"])
-            .iter()
-            .filter(|membership| membership["space_id"] == space["id"])
-            .map(|membership| {
-                format!(
-                    "{} ({})",
-                    text_of(&membership["principal_id"]),
-                    text_of(&membership["role"])
-                )
-            })
-            .collect();
-        println!(
-            "  {} at {}{}: {}",
-            text_of(&space["id"]),
-            text_of(&space["path"]),
-            if space["private"] == true {
-                ", private"
-            } else {
-                ""
-            },
-            if members.is_empty() {
-                "no members".to_owned()
-            } else {
-                members.join(", ")
-            }
-        );
-    }
-
-    println!("\nPrincipals:");
-    for principal in list(&overview["principals"]) {
-        println!(
-            "  {} \"{}\" {}{}",
-            text_of(&principal["principal_id"]),
-            text_of(&principal["display_name"]),
-            text_of(&principal["kind"]),
-            if principal["admin"] == true {
-                ", admin"
-            } else {
-                ""
-            }
-        );
-    }
-
-    println!("\nTokens:");
-    for token in list(&overview["tokens"]) {
-        let scope = if token["all_spaces"] == true {
-            "all spaces".to_owned()
+    // The names the owner goes by, so extraction attributes their words to them.
+    let owner_names: Vec<String> = list(&settings["owner_names"]).iter().map(text_of).collect();
+    println!(
+        "\nOwner names: {}",
+        if owner_names.is_empty() {
+            "none".to_owned()
         } else {
-            list(&token["allowed_spaces"])
-                .iter()
-                .map(text_of)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        println!(
-            "  {} for {} [{}] {}{}",
-            text_of(&token["token_id"]),
-            text_of(&token["principal_id"]),
-            scope,
-            list(&token["allowed_operations"])
-                .iter()
-                .map(text_of)
-                .collect::<Vec<_>>()
-                .join(", "),
-            if token["revoked_at"].is_null() {
-                ""
-            } else {
-                " (revoked)"
-            }
-        );
-    }
+            owner_names.join(", ")
+        }
+    );
 
     println!("\nModels:");
     let stored = list(&overview["stored_secrets"]);
@@ -1482,6 +1270,9 @@ fn print_admin_overview(overview: &serde_json::Value) {
         }
     }
 
+    println!();
+    print_entry_types(&list(&settings["entry_types"]));
+
     let reminders = &settings["reminders"];
     println!(
         "\nReminders: every {} s, up to {} attempts, give up after {} h",
@@ -1503,6 +1294,33 @@ fn print_admin_overview(overview: &serde_json::Value) {
         text_of(&settings["committer_name"]),
         text_of(&settings["committer_email"])
     );
+}
+
+/// Entry types as the admin API describes them: name, folder and what they allow.
+fn print_entry_types(entry_types: &[serde_json::Value]) {
+    if entry_types.is_empty() {
+        println!("Entry types: none");
+        return;
+    }
+    println!("Entry types:");
+    for entry_type in entry_types {
+        let mut traits = vec![format!("folder `{}`", text_of(&entry_type["folder"]))];
+        if entry_type["due_dates"] == true {
+            traits.push("due dates".to_owned());
+        }
+        if entry_type["schedules"] == true {
+            traits.push("schedules".to_owned());
+        }
+        if entry_type["extractable"] == false {
+            traits.push("not extracted".to_owned());
+        }
+        println!(
+            "  {} ({}): {}",
+            text_of(&entry_type["name"]),
+            traits.join(", "),
+            text_of(&entry_type["description"])
+        );
+    }
 }
 
 fn print_notification_preferences(view: &CliNotificationPreferenceView) {
@@ -1537,13 +1355,6 @@ fn print_notification_preferences(view: &CliNotificationPreferenceView) {
         list_or(preference.channels.clone(), "none (listed only)")
     );
     println!(
-        "  spaces: {}",
-        list_or(
-            preference.spaces.iter().map(ToString::to_string).collect(),
-            "all readable"
-        )
-    );
-    println!(
         "  available channels: {}",
         list_or(view.available_channels.clone(), "none")
     );
@@ -1564,8 +1375,6 @@ mod tests {
             "--json",
             "search",
             "quarterly report",
-            "--space",
-            "private",
             "--type",
             "commitment",
             "--limit",
@@ -1580,8 +1389,6 @@ mod tests {
             "--token-file",
             "/run/secrets/mnemosyne-token",
             "remember",
-            "--space",
-            "private",
             "--type",
             "commitment",
             "--title",
@@ -1602,7 +1409,6 @@ mod tests {
             "mem_test_token_12345",
             "inbox",
             "accept",
-            "private",
             "inbox/send-tax-forms.md",
             "--destination",
             "commitments/tax-2027.md",
@@ -1620,8 +1426,6 @@ mod tests {
             "--token",
             "mem_test_token_12345",
             "ingest",
-            "--space",
-            "private",
             "--format",
             "chat-json",
             "--owner",
@@ -1643,7 +1447,6 @@ mod tests {
             "mem_test_token_12345",
             "inbox",
             "merge",
-            "private",
             "inbox/standup.md",
             "--into",
             "decisions/standup.md",
@@ -1660,7 +1463,6 @@ mod tests {
             "mnemosyne-cli",
             "inbox",
             "draft-merge",
-            "private",
             "inbox/standup.md",
             "--into",
             "decisions/standup.md",
@@ -1679,7 +1481,6 @@ mod tests {
         let complete = CliArgs::try_parse_from([
             "mnemosyne-cli",
             "complete",
-            "private",
             "commitments/taxes.md",
             "--on",
             "2027-03-09",
@@ -1697,7 +1498,6 @@ mod tests {
             CliArgs::try_parse_from([
                 "mnemosyne-cli",
                 "complete",
-                "private",
                 "commitments/taxes.md",
                 "--on",
                 "2027-03-09",
@@ -1767,7 +1567,7 @@ mod tests {
             "mnemosyne-cli",
             "admin",
             "apply",
-            r#"{"action":"remove_space","space_id":"old"}"#,
+            r#"{"action":"set_owner_names","names":["Sam"]}"#,
         ])
         .unwrap();
         assert!(matches!(
@@ -1776,14 +1576,10 @@ mod tests {
                 action: AdminCommand::Apply { .. }
             }
         ));
-        let audit =
-            CliArgs::try_parse_from(["mnemosyne-cli", "admin", "audit", "--denied"]).unwrap();
-        assert!(matches!(
-            audit.command,
-            Command::Admin {
-                action: AdminCommand::Audit { denied: true, .. }
-            }
-        ));
+        assert!(CliArgs::try_parse_from(["mnemosyne-cli", "admin", "audit"]).is_err());
+        assert!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "read", "private", "people/sam.md"]).is_err()
+        );
     }
 
     #[test]
@@ -1791,29 +1587,21 @@ mod tests {
         let remember = CliArgs::try_parse_from([
             "mnemosyne-cli",
             "remember",
-            "--space",
-            "family",
             "--type",
             "commitment",
             "--title",
             "Book flights",
             "--body",
             "For March.",
-            "--assignee",
-            "anna",
             "--extra",
             "priority=2",
             "--extra",
             "context=trip planning",
         ])
         .unwrap();
-        let Command::Remember {
-            assignee, extra, ..
-        } = remember.command
-        else {
+        let Command::Remember { extra, .. } = remember.command else {
             panic!("remember");
         };
-        assert_eq!(assignee.as_deref(), Some("anna"));
         assert_eq!(
             extra,
             [
@@ -1838,8 +1626,6 @@ mod tests {
         let ingest = CliArgs::try_parse_from([
             "mnemosyne-cli",
             "ingest",
-            "--space",
-            "private",
             "--captured-at",
             "2026-12-01T09:00:00Z",
             "notes.txt",
@@ -1853,14 +1639,8 @@ mod tests {
             }
         ));
 
-        let audit =
-            CliArgs::try_parse_from(["mnemosyne-cli", "admin", "audit", "--space", "family"])
-                .unwrap();
-        assert!(matches!(
-            audit.command,
-            Command::Admin {
-                action: AdminCommand::Audit { space: Some(_), .. }
-            }
-        ));
+        assert!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "commitments", "--space", "family"]).is_err()
+        );
     }
 }

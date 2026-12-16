@@ -1,16 +1,15 @@
 //! What the bot does with a Telegram update: the commands of a linked chat,
 //! capturing plain messages, button presses, and reminders pushed by the
-//! service. Every action goes to the service with the chat's own token, so
-//! the service decides what the user may do.
+//! service. A linked chat holds the owner token; a chat that is not linked
+//! reaches nothing.
 
 use std::sync::Arc;
 
 use mnemosyne_cli::{
     CliCommitmentsFilter, CliCompleteCommitmentRequest, CliError, CliIngestRequest, CliPage,
-    CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliSessionView, CliSourceFormat,
+    CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliSourceFormat,
     MnemosyneRestClient,
 };
-use mnemosyne_core::SpaceId;
 
 use crate::api::{Button, CallbackQuery, Message, TelegramApi, TelegramError, Update};
 use crate::state::{BotState, LinkedChat, PendingAction, PendingIngest, StateError};
@@ -31,13 +30,13 @@ After that:\n\
 • /inbox — review what was captured\n\
 • /tasks — open commitments\n\
 • /search WORDS — find entries\n\
-• /space NAME — where messages are captured\n\
+• /status — whether this chat is linked and reminders are on\n\
 • /unlink — disconnect this chat";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PushError {
-    #[error("no chat is linked to `{0}`")]
-    NotLinked(String),
+    #[error("no chat is linked yet")]
+    NotLinked,
 
     #[error("{0}")]
     Telegram(#[from] TelegramError),
@@ -58,13 +57,10 @@ pub struct PushedReminder {
 pub struct PushedEvent {
     #[serde(default)]
     pub event_id: String,
-    pub principal_id: String,
     /// `upcoming`, `due_today`, `overdue` (a commitment), `scheduled` or `manual`.
     #[serde(default)]
     pub kind: String,
     /// The entry it is about, when it is about one.
-    #[serde(default)]
-    pub space_id: Option<String>,
     #[serde(default)]
     pub entry_path: Option<String>,
 }
@@ -139,9 +135,7 @@ impl Bot {
                 }
             };
             let answer = match (&job.report, &job.error, job.state.as_str()) {
-                (Some(report), _, _) if report.already_ingested => {
-                    format!("Already captured in {}.", pending.space)
-                }
+                (Some(report), _, _) if report.already_ingested => "Already captured.".to_owned(),
                 (Some(report), _, _) if report.proposed.is_empty() => format!(
                     "Nothing new to keep from that ({} already known, {} set aside).",
                     report.duplicates.len(),
@@ -154,8 +148,7 @@ impl Bot {
                         .map(|proposal| format!("• {} ({})", proposal.title, proposal.entry_type))
                         .collect();
                     format!(
-                        "Captured in {} for review:\n{}\nSee them with /inbox.",
-                        pending.space,
+                        "Captured for review:\n{}\nSee them with /inbox.",
                         titles.join("\n")
                     )
                 }
@@ -177,25 +170,21 @@ impl Bot {
         }
     }
 
-    /// Sends a reminder to every chat linked to its recipient, with buttons:
-    /// a commitment can be completed, any other reminder marked done, and
-    /// every reminder snoozed for ten minutes.
+    /// Sends a reminder to every linked chat (they all belong to the one
+    /// owner), with buttons: a commitment can be completed, any other
+    /// reminder marked done, and every reminder snoozed for ten minutes.
     pub async fn send_reminder(&self, reminder: &PushedReminder) -> Result<usize, PushError> {
         let event = &reminder.event;
-        let chats = self.state.chats_of(&event.principal_id);
+        let chats = self.state.linked_chats();
         if chats.is_empty() {
-            return Err(PushError::NotLinked(event.principal_id.clone()));
+            return Err(PushError::NotLinked);
         }
-        for (chat_id, _) in &chats {
+        for chat_id in &chats {
             let mut buttons = Vec::new();
-            let finish = match (&event.space_id, &event.entry_path) {
-                (Some(space), Some(path)) if event.is_commitment() => Some((
-                    "Complete",
-                    PendingAction::Complete {
-                        space: space.clone(),
-                        path: path.clone(),
-                    },
-                )),
+            let finish = match &event.entry_path {
+                Some(path) if event.is_commitment() => {
+                    Some(("Complete", PendingAction::Complete { path: path.clone() }))
+                }
                 _ if !event.event_id.is_empty() => Some((
                     "Done",
                     PendingAction::Dismiss {
@@ -249,7 +238,7 @@ impl Bot {
     }
 
     async fn handle_message(&self, message: &Message) {
-        // Only private chats: a group would let its members act as the user.
+        // Only private chats: a group would let its members act as the owner.
         if message.chat.kind != "private" {
             return;
         }
@@ -271,7 +260,7 @@ impl Bot {
                 self.reply_not_linked(chat_id).await;
             }
             Some("unlink") => self.unlink(chat_id).await,
-            Some("space") => self.choose_space(chat_id, argument).await,
+            Some("status" | "whoami") => self.status(chat_id).await,
             Some("inbox") => self.inbox(chat_id).await,
             Some("tasks" | "commitments") => self.tasks(chat_id).await,
             Some("search") => self.search(chat_id, argument).await,
@@ -321,35 +310,22 @@ impl Bot {
                     return;
                 }
             };
-        let chat = LinkedChat::new(
-            linked.principal.principal_id.clone(),
-            linked.principal.display_name.clone(),
-            linked.token_id,
-            linked.token,
-        );
-        match self.state.link(chat_id, chat) {
-            Ok(Some(previous)) => self.revoke_quietly(&previous).await,
-            Ok(None) => {}
-            Err(error) => {
-                self.reply(chat_id, &format!("I could not save the link: {error}"))
-                    .await;
-                return;
-            }
+        // Linking again replaces the earlier link; the token is the owner's
+        // either way, so there is nothing to give back.
+        if let Err(error) = self.state.link(chat_id, LinkedChat::new(linked.token)) {
+            self.reply(chat_id, &format!("I could not save the link: {error}"))
+                .await;
+            return;
         }
-        self.reply(
-            chat_id,
-            &format!(
-                "Linked to {}. Send me anything to capture it, or /help.",
-                linked.principal.display_name
-            ),
-        )
-        .await;
+        self.reply(chat_id, "Linked. Send me anything to capture it, or /help.")
+            .await;
     }
 
+    /// Forgets the chat's token. The service has nothing to undo: the token
+    /// is the owner's own, which only the owner can change.
     async fn unlink(&self, chat_id: i64) {
         match self.state.unlink(chat_id) {
-            Ok(Some(chat)) => {
-                self.revoke_quietly(&chat).await;
+            Ok(Some(_)) => {
                 self.reply(
                     chat_id,
                     "Unlinked. This chat can no longer reach your notes.",
@@ -364,117 +340,51 @@ impl Bot {
         }
     }
 
-    /// Revokes a link's token at the service; the link is gone either way.
-    async fn revoke_quietly(&self, chat: &LinkedChat) {
-        if let Ok(client) = MnemosyneRestClient::new(&self.server_url, &chat.token) {
-            let _ = client.unlink_chat().await;
-        }
-    }
-
     fn client_of(&self, chat: &LinkedChat) -> Result<MnemosyneRestClient, CliError> {
         MnemosyneRestClient::new(&self.server_url, &chat.token)
     }
 
-    /// Tells the user what went wrong; a refused token ends the link.
+    /// Tells the owner what went wrong; a refused token ends the link.
     async fn report_failure(&self, chat_id: i64, error: &CliError) {
         if error.http_status() == Some(401) {
             let _ = self.state.unlink(chat_id);
-            self.reply(
-                chat_id,
-                "This chat's link was revoked. Make a new code and send /link CODE.",
-            )
-            .await;
+            self.reply(chat_id, TOKEN_REFUSED).await;
         } else {
             self.reply(chat_id, &explain(error)).await;
         }
     }
 
-    /// Spaces where the token may use `operation`, from the session.
-    fn spaces_allowing(session: &CliSessionView, operation: &str) -> Vec<SpaceId> {
-        session
-            .spaces
-            .iter()
-            .filter(|space| space.operations.iter().any(|allowed| allowed == operation))
-            .map(|space| space.space_id.clone())
-            .collect()
-    }
-
-    async fn choose_space(&self, chat_id: i64, argument: &str) {
+    /// Asks the service whether the chat's token still works and whether it
+    /// can send reminders.
+    async fn status(&self, chat_id: i64) {
         let Some(chat) = self.state.chat(chat_id) else {
             return self.reply_not_linked(chat_id).await;
         };
-        let session = match self.session_of(&chat).await {
-            Ok(session) => session,
-            Err(error) => return self.report_failure(chat_id, &error).await,
+        let session = match self.client_of(&chat) {
+            Ok(client) => client.session().await,
+            Err(error) => Err(error),
         };
-        let writable = Self::spaces_allowing(&session, "write_inbox");
-        let names: Vec<&str> = writable.iter().map(SpaceId::as_str).collect();
-        if argument.is_empty() {
-            let current = chat.default_space.as_deref().unwrap_or("(not chosen)");
-            self.reply(
-                chat_id,
-                &format!(
-                    "Messages are captured in: {current}\nSpaces you can capture in: {}\nChange it with /space NAME.",
-                    if names.is_empty() { "none".to_owned() } else { names.join(", ") }
-                ),
-            )
-            .await;
-        } else if names.contains(&argument) {
-            if let Err(error) = self.state.set_default_space(chat_id, argument) {
-                self.reply(chat_id, &format!("I could not save that: {error}"))
-                    .await;
-            } else {
+        match session {
+            Ok(session) => {
+                let reminders = if session.reminders_available {
+                    "Reminders are on: they arrive here when a channel points at this bot."
+                } else {
+                    "Reminders are off at the service."
+                };
                 self.reply(
                     chat_id,
-                    &format!("Messages will be captured in {argument}."),
+                    &format!("This chat is linked to Mnemosyne.\n{reminders}"),
                 )
                 .await;
             }
-        } else {
-            self.reply(
-                chat_id,
-                &format!(
-                    "You cannot capture in `{argument}`. Choose one of: {}",
-                    names.join(", ")
-                ),
-            )
-            .await;
+            Err(error) => self.report_failure(chat_id, &error).await,
         }
-    }
-
-    async fn session_of(&self, chat: &LinkedChat) -> Result<CliSessionView, CliError> {
-        self.client_of(chat)?.session().await
     }
 
     async fn capture(&self, chat_id: i64, chat: &LinkedChat, message: &Message, text: &str) {
         let client = match self.client_of(chat) {
             Ok(client) => client,
             Err(error) => return self.report_failure(chat_id, &error).await,
-        };
-        let session = match client.session().await {
-            Ok(session) => session,
-            Err(error) => return self.report_failure(chat_id, &error).await,
-        };
-        let writable = Self::spaces_allowing(&session, "write_inbox");
-        let space = match (&chat.default_space, writable.as_slice()) {
-            (Some(chosen), _) if writable.iter().any(|space| space.as_str() == chosen) => writable
-                .iter()
-                .find(|space| space.as_str() == chosen)
-                .cloned(),
-            (_, [only]) => Some(only.clone()),
-            _ => None,
-        };
-        let Some(space) = space else {
-            let text = if writable.is_empty() {
-                "You cannot capture in any space.".to_owned()
-            } else {
-                let names: Vec<&str> = writable.iter().map(SpaceId::as_str).collect();
-                format!(
-                    "Where should this go? Choose with /space NAME: {}",
-                    names.join(", ")
-                )
-            };
-            return self.reply(chat_id, &text).await;
         };
         let request = CliIngestRequest {
             source_kind: "telegram".to_owned(),
@@ -485,22 +395,18 @@ impl Bot {
             owner_names: Vec::new(),
             force: false,
         };
-        let job = match client.ingest(&space, &request).await {
+        let job = match client.ingest(&request).await {
             Ok(job) => job,
             Err(error) => return self.report_failure(chat_id, &error).await,
         };
         if let Err(error) = self.state.add_pending_ingest(PendingIngest {
             chat_id,
-            space: space.to_string(),
             job_id: job.job_id.clone(),
         }) {
             eprintln!("mnemosyne-telegram: {error}");
         }
-        self.reply(
-            chat_id,
-            &format!("Reading it for {space}; I will tell you here what I find."),
-        )
-        .await;
+        self.reply(chat_id, "Reading it; I will tell you here what I find.")
+            .await;
     }
 
     async fn inbox(&self, chat_id: i64) {
@@ -511,65 +417,54 @@ impl Bot {
             Ok(client) => client,
             Err(error) => return self.report_failure(chat_id, &error).await,
         };
-        let session = match client.session().await {
-            Ok(session) => session,
-            Err(error) => return self.report_failure(chat_id, &error).await,
-        };
-        let reviewable = Self::spaces_allowing(&session, "review_inbox");
         let page = CliPage {
             limit: Some(ITEMS_PER_LIST),
             offset: None,
         };
-        let mut shown = 0;
-        for space in &reviewable {
-            let listing = match client.list_inbox(space, page).await {
-                Ok(listing) => listing,
-                Err(error) => return self.report_failure(chat_id, &error).await,
-            };
-            for item in &listing.items {
-                let accept = self.remember(
-                    chat_id,
-                    PendingAction::Accept {
-                        space: space.to_string(),
-                        inbox_path: item.path.clone(),
-                    },
-                );
-                let reject = self.remember(
-                    chat_id,
-                    PendingAction::Reject {
-                        space: space.to_string(),
-                        inbox_path: item.path.clone(),
-                    },
-                );
-                let (Some(accept), Some(reject)) = (accept, reject) else {
-                    return self.reply(chat_id, "I could not save the buttons.").await;
-                };
-                let title = item.title.as_deref().unwrap_or(&item.path);
-                let text = format!(
-                    "[{space}] {title} ({})\n\n{}",
-                    item.entry_type,
-                    clip(&item.body, EXCERPT_CHARS)
-                );
-                self.reply_with(
-                    chat_id,
-                    &text,
-                    &[
-                        Button {
-                            label: "Accept".to_owned(),
-                            data: format!("{CALLBACK_PREFIX}{accept}"),
-                        },
-                        Button {
-                            label: "Reject".to_owned(),
-                            data: format!("{CALLBACK_PREFIX}{reject}"),
-                        },
-                    ],
-                )
-                .await;
-                shown += 1;
-            }
+        let listing = match client.list_inbox(page).await {
+            Ok(listing) => listing,
+            Err(error) => return self.report_failure(chat_id, &error).await,
+        };
+        if listing.items.is_empty() {
+            return self.reply(chat_id, "Nothing waits for review.").await;
         }
-        if shown == 0 {
-            self.reply(chat_id, "Nothing waits for review.").await;
+        for item in &listing.items {
+            let accept = self.remember(
+                chat_id,
+                PendingAction::Accept {
+                    inbox_path: item.path.clone(),
+                },
+            );
+            let reject = self.remember(
+                chat_id,
+                PendingAction::Reject {
+                    inbox_path: item.path.clone(),
+                },
+            );
+            let (Some(accept), Some(reject)) = (accept, reject) else {
+                return self.reply(chat_id, "I could not save the buttons.").await;
+            };
+            let title = item.title.as_deref().unwrap_or(&item.path);
+            let text = format!(
+                "{title} ({})\n\n{}",
+                item.entry_type,
+                clip(&item.body, EXCERPT_CHARS)
+            );
+            self.reply_with(
+                chat_id,
+                &text,
+                &[
+                    Button {
+                        label: "Accept".to_owned(),
+                        data: format!("{CALLBACK_PREFIX}{accept}"),
+                    },
+                    Button {
+                        label: "Reject".to_owned(),
+                        data: format!("{CALLBACK_PREFIX}{reject}"),
+                    },
+                ],
+            )
+            .await;
         }
     }
 
@@ -581,10 +476,6 @@ impl Bot {
             Ok(client) => client,
             Err(error) => return self.report_failure(chat_id, &error).await,
         };
-        let session = match client.session().await {
-            Ok(session) => session,
-            Err(error) => return self.report_failure(chat_id, &error).await,
-        };
         let filter = CliCommitmentsFilter {
             page: CliPage {
                 limit: Some(10),
@@ -592,7 +483,7 @@ impl Bot {
             },
             ..CliCommitmentsFilter::default()
         };
-        let listing = match client.list_commitments(&[], filter).await {
+        let listing = match client.list_commitments(filter).await {
             Ok(listing) => listing,
             Err(error) => return self.report_failure(chat_id, &error).await,
         };
@@ -600,32 +491,23 @@ impl Bot {
             return self.reply(chat_id, "No open commitments.").await;
         }
         for commitment in &listing.commitments {
-            let may_complete = session.spaces.iter().any(|space| {
-                space.space_id == commitment.space_id
-                    && space.operations.iter().any(|op| op == "update_commitment")
-            });
             let title = commitment.title.as_deref().unwrap_or(&commitment.path);
             let due = commitment
                 .due
                 .map(|due| format!(" — due {due}"))
                 .unwrap_or_default();
-            let text = format!("[{}] {title}{due}", commitment.space_id);
-            let buttons: Vec<Button> = if may_complete {
-                match self.remember(
-                    chat_id,
-                    PendingAction::Complete {
-                        space: commitment.space_id.to_string(),
-                        path: commitment.path.clone(),
-                    },
-                ) {
-                    Some(id) => vec![Button {
-                        label: "Done".to_owned(),
-                        data: format!("{CALLBACK_PREFIX}{id}"),
-                    }],
-                    None => Vec::new(),
-                }
-            } else {
-                Vec::new()
+            let text = format!("{title}{due}");
+            let buttons: Vec<Button> = match self.remember(
+                chat_id,
+                PendingAction::Complete {
+                    path: commitment.path.clone(),
+                },
+            ) {
+                Some(id) => vec![Button {
+                    label: "Done".to_owned(),
+                    data: format!("{CALLBACK_PREFIX}{id}"),
+                }],
+                None => Vec::new(),
             };
             self.reply_with(chat_id, &text, &buttons).await;
         }
@@ -646,7 +528,6 @@ impl Bot {
         };
         let request = CliSearchRequest {
             query: query.to_owned(),
-            spaces: Vec::new(),
             entry_types: Vec::new(),
             include_inbox: false,
             include_archived: false,
@@ -664,8 +545,7 @@ impl Bot {
                     .iter()
                     .map(|hit| {
                         format!(
-                            "• [{}] {} ({})\n  {}",
-                            hit.space_id,
+                            "• {} ({})\n  {}",
                             hit.title.as_deref().unwrap_or(&hit.path),
                             hit.entry_type,
                             clip(&hit.snippet.replace('\n', " "), 160)
@@ -716,17 +596,17 @@ impl Bot {
             Err(error) => return answer(explain(&error)).await,
         };
         let outcome = match &action {
-            PendingAction::Accept { space, inbox_path } => {
-                review(&client, space, inbox_path, CliReviewDecision::Accept)
+            PendingAction::Accept { inbox_path } => {
+                review(&client, inbox_path, CliReviewDecision::Accept)
                     .await
                     .map(|path| format!("Accepted as {path}."))
             }
-            PendingAction::Reject { space, inbox_path } => {
-                review(&client, space, inbox_path, CliReviewDecision::Reject)
+            PendingAction::Reject { inbox_path } => {
+                review(&client, inbox_path, CliReviewDecision::Reject)
                     .await
                     .map(|_| "Rejected.".to_owned())
             }
-            PendingAction::Complete { space, path } => complete(&client, space, path)
+            PendingAction::Complete { path } => complete(&client, path)
                 .await
                 .map(|()| "Marked done.".to_owned()),
             PendingAction::Snooze { event_id } => client
@@ -747,20 +627,23 @@ impl Bot {
             }
             Err(error) if error.http_status() == Some(401) => {
                 let _ = self.state.unlink(chat_id);
-                answer("This chat's link was revoked.".to_owned()).await;
+                answer(TOKEN_REFUSED.to_owned()).await;
             }
             Err(error) => answer(explain(&error)).await,
         }
     }
 }
 
+/// What a chat hears when the service no longer takes its token: the owner
+/// token was replaced, so the chat needs a new code.
+const TOKEN_REFUSED: &str =
+    "The service no longer accepts this chat's link. Make a new code and send /link CODE.";
+
 async fn review(
     client: &MnemosyneRestClient,
-    space: &str,
     inbox_path: &str,
     decision: CliReviewDecision,
 ) -> Result<String, CliError> {
-    let space = parse_space(space)?;
     let request = CliReviewInboxRequest {
         inbox_path: inbox_path.to_owned(),
         decision,
@@ -771,26 +654,18 @@ async fn review(
         stale_after: None,
         merge_into: None,
     };
-    Ok(client.review_inbox(&space, &request).await?.final_path)
+    Ok(client.review_inbox(&request).await?.final_path)
 }
 
-async fn complete(client: &MnemosyneRestClient, space: &str, path: &str) -> Result<(), CliError> {
-    let space = parse_space(space)?;
+async fn complete(client: &MnemosyneRestClient, path: &str) -> Result<(), CliError> {
     client
-        .complete_commitment(
-            &space,
-            &CliCompleteCommitmentRequest {
-                path: path.to_owned(),
-                completed_on: None,
-                reopen: false,
-            },
-        )
+        .complete_commitment(&CliCompleteCommitmentRequest {
+            path: path.to_owned(),
+            completed_on: None,
+            reopen: false,
+        })
         .await
         .map(|_| ())
-}
-
-fn parse_space(space: &str) -> Result<SpaceId, CliError> {
-    SpaceId::new(space).map_err(|error| CliError::Config(format!("space `{space}`: {error}")))
 }
 
 /// `/command@botname rest` becomes (`command`, `rest`); plain text has no command.

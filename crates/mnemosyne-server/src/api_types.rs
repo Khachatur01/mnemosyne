@@ -1,14 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
-use mnemosyne_core::{
-    ChannelName, ClaimAttribution, EntryType, EntryTypeName, Line, SpaceId, Text,
-};
+use mnemosyne_core::{ChannelName, ClaimAttribution, EntryType, EntryTypeName, Line, Text};
 use mnemosyne_ingest::{DuplicateReason, IngestReport, SourceFormat};
 use mnemosyne_notify::{
     CronSchedule, DeliveryTime, LeadDays, NotificationPreference, ReminderRecord,
 };
-use mnemosyne_policy::{Operation, Principal, SpaceRole};
 use mnemosyne_store::EntryPath;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,8 +26,6 @@ pub const DEFAULT_PAGE_SIZE: usize = 50;
 pub struct SearchRequest {
     pub query: String,
     #[serde(default)]
-    pub spaces: Vec<SpaceId>,
-    #[serde(default)]
     pub entry_types: Vec<EntryTypeName>,
     #[serde(default)]
     pub include_inbox: bool,
@@ -46,7 +41,6 @@ pub struct SearchRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHitView {
-    pub space_id: SpaceId,
     pub path: String,
     pub entry_type: String,
     pub title: Option<String>,
@@ -58,14 +52,12 @@ pub struct SearchHitView {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResponse {
-    pub spaces_searched: Vec<SpaceId>,
     pub hits: Vec<SearchHitView>,
     pub page: PageInfo,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntryView {
-    pub space_id: SpaceId,
     pub path: String,
     pub entry_type: String,
     pub title: Option<String>,
@@ -76,20 +68,18 @@ pub struct EntryView {
     pub sources: Vec<String>,
     pub extra: BTreeMap<String, Value>,
     pub body: String,
-    /// Entries this one links to, as `space/path`; links into spaces the
-    /// reader cannot read are left out.
+    /// Entries this one links to, as written (`path`, without `.md`).
     pub outgoing_links: Vec<String>,
-    /// Entries linking here, as `space/path.md`, from spaces the reader can read.
+    /// Entries linking here, as `path.md`.
     pub backlinks: Vec<String>,
-    /// Each link target as written in `body`, with where it leads
-    /// (`space/path.md`), or `null` when it leads into a space the reader
-    /// cannot read: then it shows as text, not as a link.
+    /// Each link target as written in `body`, with the entry it leads to
+    /// (`path.md`).
     #[serde(default)]
-    pub links: BTreeMap<String, Option<String>>,
+    pub links: BTreeMap<String, String>,
 }
 
 /// Frontmatter keys the service sets itself; `extra` may not touch them.
-pub const SERVICE_KEYS: [&str; 22] = [
+pub const SERVICE_KEYS: [&str; 21] = [
     "type",
     "title",
     "status",
@@ -98,7 +88,6 @@ pub const SERVICE_KEYS: [&str; 22] = [
     "author",
     "attribution",
     "due",
-    "assignee",
     "completed",
     "x-target-path",
     "reviewed_by",
@@ -114,7 +103,7 @@ pub const SERVICE_KEYS: [&str; 22] = [
     "remind_until",
 ];
 
-/// A proposed entry. `due` and `assignee` need a type with due dates (checked
+/// A proposed entry. `due` needs a type with due dates (checked
 /// against the catalog when the request runs), and
 /// `extra` holds only fields of the caller's own, never the service's.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,11 +130,8 @@ pub struct WriteInboxFields {
     /// Commitments only.
     #[serde(default)]
     pub due: Option<NaiveDate>,
-    /// Commitments only: the one person reminded (principal id or name).
-    #[serde(default)]
-    pub assignee: Option<Line>,
-    /// Types with schedules only: a cron line (`0 9 * * SAT`), read in each
-    /// recipient's time zone.
+    /// Types with schedules only: a cron line (`0 9 * * SAT`), read in the
+    /// owner's time zone.
     #[serde(default)]
     pub remind: Option<CronSchedule>,
     /// With `remind`: no reminders after this date.
@@ -206,13 +192,12 @@ impl WriteInboxRequest {
 pub enum ProposalOutcome {
     /// Written to the inbox for review.
     Proposed,
-    /// Not written: the space already holds this knowledge.
+    /// Not written: the vault already holds this knowledge.
     Duplicate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteInboxResponse {
-    pub space_id: SpaceId,
     pub outcome: ProposalOutcome,
     pub inbox_path: Option<String>,
     pub target_path: Option<String>,
@@ -250,8 +235,6 @@ pub struct InboxItemView {
     pub sources: Vec<String>,
     pub stale_after: Option<NaiveDate>,
     pub due: Option<NaiveDate>,
-    /// Commitments: the one person reminded.
-    pub assignee: Option<String>,
     /// Verbatim source passages supporting an extracted proposal.
     pub quotes: Vec<String>,
     pub speaker: Option<String>,
@@ -267,7 +250,6 @@ pub struct InboxItemView {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListInboxResponse {
-    pub space_id: SpaceId,
     pub items: Vec<InboxItemView>,
     pub page: PageInfo,
 }
@@ -403,7 +385,6 @@ impl ReviewInboxRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewInboxResponse {
-    pub space_id: SpaceId,
     pub previous_path: String,
     pub final_path: String,
     pub status: String,
@@ -412,7 +393,7 @@ pub struct ReviewInboxResponse {
     pub updated_paths: Vec<String>,
 }
 
-/// Ask the space's chat model to combine a proposal with an existing entry.
+/// Ask the chat model to combine a proposal with an existing entry.
 /// Nothing changes: the draft is a suggested `body` for a `merge` review.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -423,7 +404,6 @@ pub struct MergeDraftRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeDraftResponse {
-    pub space_id: SpaceId,
     pub inbox_path: String,
     pub merge_into: String,
     /// The suggested merged body, to check and edit before merging.
@@ -445,7 +425,7 @@ pub struct IngestRequest {
     pub content: Text,
     #[serde(default)]
     pub captured_at: Option<DateTime<Utc>>,
-    /// Overrides the space's configured `owner_names` for this source.
+    /// Overrides the configured `owner_names` for this source.
     #[serde(default)]
     pub owner_names: Vec<Line>,
     /// Extract again even if entries already cite this exact payload.
@@ -454,13 +434,8 @@ pub struct IngestRequest {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommitmentsQueryParams {
-    /// Optional single space or comma-separated list of space IDs.
-    #[serde(default)]
-    pub spaces: Option<String>,
-    /// Alias for filtering a single space (`?space=private`).
-    #[serde(default)]
-    pub space: Option<String>,
     #[serde(default)]
     pub include_inbox: bool,
     #[serde(default)]
@@ -496,14 +471,12 @@ pub struct ListCommitmentsOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitmentView {
-    pub space_id: SpaceId,
     pub path: String,
     pub title: Option<String>,
     pub status: String,
     pub due: Option<NaiveDate>,
     /// The date it was marked done.
     pub completed: Option<NaiveDate>,
-    pub assignee: Option<String>,
     pub stale_after: Option<NaiveDate>,
     pub attribution: Option<ClaimAttribution>,
     pub sources: Vec<String>,
@@ -512,7 +485,6 @@ pub struct CommitmentView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListCommitmentsResponse {
-    pub spaces: Vec<SpaceId>,
     pub commitments: Vec<CommitmentView>,
     pub page: PageInfo,
 }
@@ -579,16 +551,14 @@ impl From<CompleteCommitmentRequest> for CompleteCommitmentFields {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteCommitmentResponse {
-    pub space_id: SpaceId,
     pub path: String,
     pub completed: Option<NaiveDate>,
-    pub updated_by: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreferenceOrigin {
-    /// Nothing stored: no reminders until the user or config sets a preference.
+    /// Nothing stored: no reminders until the owner or config sets a preference.
     Default,
     Config,
     User,
@@ -603,7 +573,7 @@ pub struct NotificationPreferenceView {
     pub available_channels: Vec<String>,
 }
 
-/// Changes to the caller's reminder settings; omitted fields keep their
+/// Changes to the owner's reminder settings; omitted fields keep their
 /// current value. Saving any change turns reminders on unless `enabled` is
 /// `false`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -625,8 +595,6 @@ pub struct NotificationPreferenceUpdate {
     pub deliver_at: Option<DeliveryTime>,
     #[serde(default)]
     pub timezone: Option<chrono_tz::Tz>,
-    #[serde(default)]
-    pub spaces: Option<BTreeSet<SpaceId>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -654,47 +622,21 @@ pub struct ListRemindersResponse {
     pub page: PageInfo,
 }
 
-/// Who a token belongs to and what it may do, for clients that adapt their UI.
+/// What this server offers, for clients that adapt their UI. Any client with
+/// the owner token may do everything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionView {
-    pub principal: Principal,
-    pub token_id: String,
-    pub token_operations: BTreeSet<Operation>,
-    /// Personal operations (outside any space) this token allows.
-    pub personal_operations: BTreeSet<Operation>,
-    /// Configured spaces the token covers and the principal is a member of.
-    pub spaces: Vec<SessionSpaceView>,
     /// Whether reminders are configured on this server.
     pub reminders_available: bool,
-    /// Whether this token may use the admin API.
-    #[serde(default)]
-    pub admin: bool,
     /// The entry types this server offers, for pickers.
     pub entry_types: Vec<EntryType>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionSpaceView {
-    pub space_id: SpaceId,
-    pub role: SpaceRole,
-    /// Allowed by both the token scope and the role.
-    pub operations: BTreeSet<Operation>,
-    /// Who else belongs to the space, for choosing an assignee.
-    pub members: Vec<SpaceMemberView>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpaceMemberView {
-    pub principal_id: String,
-    pub display_name: String,
-    pub role: SpaceRole,
 }
 
 const LINK_CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// Digits in a link code (5 bits each, 60 bits in all).
 pub const LINK_CODE_DIGITS: usize = 12;
 
-/// A one-time code linking a chat account to a user: twelve digits of
+/// A one-time code linking a chat account to the owner: twelve digits of
 /// Crockford base32, shown as `XXXX-XXXX-XXXX`. Parsing ignores case, dashes
 /// and spaces, and reads the look-alike letters O, I and L as 0, 1 and 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -765,7 +707,7 @@ impl From<LinkCode> for String {
     }
 }
 
-/// A fresh link code, shown once to the user who asked for it.
+/// A fresh link code, shown once to whoever asked for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkCodeView {
     pub code: LinkCode,
@@ -777,24 +719,15 @@ pub struct LinkCodeView {
 #[serde(deny_unknown_fields)]
 pub struct RedeemLinkCodeRequest {
     pub code: LinkCode,
-    /// Names the chat in the token's description, such as `telegram 12345`.
+    /// Names the chat, such as `telegram 12345`, for the server log.
     #[serde(default)]
     pub label: Option<Line>,
 }
 
-/// The token a redeemed code yields; its secret is shown only here.
+/// What a redeemed code yields: the owner token, for the linked chat's bot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedAccountView {
-    pub principal: Principal,
-    pub token_id: String,
     pub token: String,
-    pub operations: BTreeSet<Operation>,
-}
-
-/// A chat link's token was revoked.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnlinkView {
-    pub token_id: String,
 }
 
 #[cfg(test)]
@@ -883,26 +816,26 @@ pub enum ReminderTime {
     /// After a wait.
     In(WaitFor),
     /// At a time: with an offset as given, without one in `timezone` (or the
-    /// recipient's time zone).
+    /// owner's time zone).
     At {
         at: chrono::NaiveDateTime,
         offset: Option<chrono::FixedOffset>,
         timezone: Option<chrono_tz::Tz>,
     },
-    /// Again and again on a cron schedule, in `timezone` (or the recipient's).
+    /// Again and again on a cron schedule, in `timezone` (or the owner's).
     Cron {
         cron: CronSchedule,
         timezone: Option<chrono_tz::Tz>,
     },
 }
 
-/// A reminder for yourself (or, for an agent, for the person it works for).
+/// A reminder for the owner.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "SetReminderFields", into = "SetReminderFields")]
 pub struct SetReminderRequest {
     pub message: Line,
     pub time: ReminderTime,
-    /// An entry it is about, written `space/path`.
+    /// An entry it is about, by path.
     pub link: Option<String>,
     /// Channels to use; empty means your reminder channels.
     pub channels: BTreeSet<ChannelName>,
@@ -1024,19 +957,18 @@ pub struct SnoozeRequest {
     pub in_: Option<WaitFor>,
 }
 
-/// A set reminder as its owner sees it.
+/// A set reminder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetReminderView {
     pub reminder_id: String,
     pub message: String,
-    /// The entry it is about, as `space/path`.
+    /// The entry it is about, by path.
     pub link: Option<String>,
     /// `once`, or the cron line.
     pub repeat: String,
     pub timezone: Option<String>,
     pub next_fire_at: Option<DateTime<Utc>>,
     pub state: String,
-    pub created_by: String,
     pub channels: Vec<String>,
 }
 
@@ -1067,7 +999,6 @@ pub struct UpcomingRemindersResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IngestJobView {
     pub job_id: String,
-    pub space_id: SpaceId,
     /// `queued`, `running`, `done`, `failed` or `cancelled`.
     pub state: String,
     pub source_kind: String,
@@ -1085,12 +1016,10 @@ pub struct IngestJobView {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-/// Which of your ingest jobs to list.
+/// Which ingest jobs to list.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngestJobsQuery {
-    #[serde(default)]
-    pub space: Option<SpaceId>,
     #[serde(default)]
     pub limit: Option<PageSize>,
     #[serde(default)]

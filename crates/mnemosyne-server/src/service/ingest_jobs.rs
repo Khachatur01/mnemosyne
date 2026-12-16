@@ -8,11 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use mnemosyne_core::SpaceId;
 use mnemosyne_ingest::{IngestJob, IngestOptions, JobState, Progress, SourceInput, TursoJobQueue};
-use mnemosyne_policy::{Operation, PrincipalKind};
 
-use super::MnemosyneService;
+use super::{MnemosyneService, OWNER};
 use crate::api_types::{
     DEFAULT_PAGE_SIZE, IngestJobView, IngestJobsQuery, IngestJobsResponse, IngestRequest,
 };
@@ -29,18 +27,11 @@ impl MnemosyneService {
     pub async fn ingest(
         &self,
         raw_token: Option<&str>,
-        raw_space_id: &str,
         request: IngestRequest,
     ) -> Result<IngestJobView, ServerError> {
-        let space_id = SpaceId::new(raw_space_id)?;
+        self.authenticate(raw_token)?;
         let source_kind = request.source_kind.to_string();
         let source_reference = request.source_reference.to_string();
-        let audit_target = format!("ingest:{source_kind}:{source_reference}");
-        let authenticated = self
-            .authorize(raw_token, &space_id, Operation::WriteInbox, &audit_target)
-            .await?;
-        self.require_space(&space_id)?;
-        let private = self.space_is_private(&space_id);
         let content = request.content.into_string();
         let now = Utc::now();
         let source = SourceInput {
@@ -51,11 +42,9 @@ impl MnemosyneService {
             captured_at: request.captured_at.unwrap_or(now),
         };
         // Refuse now what extraction would refuse later.
-        let parts_total = self.pipeline.check_source(private, &source)?;
+        let parts_total = self.pipeline.check_source(&source)?;
         let job = IngestJob {
             job_id: new_job_id()?,
-            space_id,
-            submitted_by: authenticated.principal.principal_id.clone(),
             source_kind,
             source_reference,
             format: request.format,
@@ -78,18 +67,15 @@ impl MnemosyneService {
         Ok(job_view(&job))
     }
 
-    /// The caller's ingest jobs, newest first; only those of `space` when given.
+    /// The ingest jobs, newest first.
     pub async fn ingest_jobs(
         &self,
         raw_token: Option<&str>,
         query: IngestJobsQuery,
     ) -> Result<IngestJobsResponse, ServerError> {
-        let principal_id = self.job_caller(raw_token).await?;
+        self.authenticate(raw_token)?;
         let page = Page::new(query.offset, query.limit, DEFAULT_PAGE_SIZE);
-        let jobs = self
-            .jobs
-            .list(&principal_id, query.space.as_ref(), page.read_up_to())
-            .await?;
+        let jobs = self.jobs.list(page.read_up_to()).await?;
         let (jobs, page) = page.cut(jobs);
         Ok(IngestJobsResponse {
             jobs: jobs.iter().map(job_view).collect(),
@@ -102,8 +88,8 @@ impl MnemosyneService {
         raw_token: Option<&str>,
         job_id: &str,
     ) -> Result<IngestJobView, ServerError> {
-        let principal_id = self.job_caller(raw_token).await?;
-        Ok(job_view(&self.own_job(&principal_id, job_id).await?))
+        self.authenticate(raw_token)?;
+        Ok(job_view(&self.job(job_id).await?))
     }
 
     /// Cancels a queued job, or stops a running one after its current part.
@@ -112,8 +98,8 @@ impl MnemosyneService {
         raw_token: Option<&str>,
         job_id: &str,
     ) -> Result<IngestJobView, ServerError> {
-        let principal_id = self.job_caller(raw_token).await?;
-        let mut job = self.own_job(&principal_id, job_id).await?;
+        self.authenticate(raw_token)?;
+        let mut job = self.job(job_id).await?;
         match job.state {
             JobState::Queued => {
                 job.state = JobState::Cancelled;
@@ -132,28 +118,11 @@ impl MnemosyneService {
         Ok(job_view(&job))
     }
 
-    /// Someone who may ingest somewhere: jobs belong to whoever submitted them.
-    async fn job_caller(&self, raw_token: Option<&str>) -> Result<String, ServerError> {
-        let authenticated = self
-            .policy
-            .authenticate(raw_token, Operation::WriteInbox, None, Some("ingest-jobs"))
-            .await?;
-        Ok(authenticated.principal.principal_id)
-    }
-
-    async fn own_job(&self, principal_id: &str, job_id: &str) -> Result<IngestJob, ServerError> {
+    async fn job(&self, job_id: &str) -> Result<IngestJob, ServerError> {
         self.jobs
             .get(job_id)
             .await?
-            .filter(|job| job.submitted_by == principal_id)
             .ok_or_else(|| ServerError::NotFound(format!("no ingest job `{job_id}`")))
-    }
-
-    fn space_is_private(&self, space_id: &SpaceId) -> bool {
-        self.runtime()
-            .settings
-            .space(space_id.as_str())
-            .is_some_and(|space| space.private)
     }
 
     /// Takes the oldest queued job and runs it. Returns `false` when the
@@ -199,38 +168,8 @@ impl MnemosyneService {
         &self,
         job: &IngestJob,
     ) -> Result<mnemosyne_ingest::IngestReport, ServerError> {
-        // Access may have changed while the job waited.
-        let submitter = self
-            .policy
-            .get_principal(&job.submitted_by)
-            .await?
-            .ok_or_else(|| ServerError::Forbidden("the submitter no longer exists".to_owned()))?;
-        let may_write = match self
-            .policy
-            .get_membership(&job.space_id, &submitter.principal_id)
-            .await?
-        {
-            Some(role) => self
-                .policy
-                .get_role(&role)
-                .await?
-                .is_some_and(|definition| definition.allows(Operation::WriteInbox)),
-            None => false,
-        };
-        if !may_write {
-            return Err(ServerError::Forbidden(format!(
-                "`{}` may no longer propose entries in `{}`",
-                submitter.principal_id, job.space_id
-            )));
-        }
-        let repository = self.require_space(&job.space_id)?;
         let owner_names = if job.owner_names.is_empty() {
-            self.runtime()
-                .profiles
-                .get(&job.space_id)
-                .cloned()
-                .unwrap_or_default()
-                .owner_names
+            self.runtime().settings.owner_names.clone()
         } else {
             job.owner_names.clone()
         };
@@ -246,19 +185,9 @@ impl MnemosyneService {
             force: job.force,
             progress: Some(progress_recorder(self.jobs.clone(), job.job_id.clone())),
         };
-        let author = if submitter.kind == PrincipalKind::Agent {
-            submitter.principal_id.clone()
-        } else {
-            job.submitted_by.clone()
-        };
         Ok(self
             .pipeline
-            .ingest_source(
-                &self.space_target(&job.space_id, &repository),
-                &author,
-                source,
-                &options,
-            )
+            .ingest_source(&self.vault(), OWNER, source, &options)
             .await?)
     }
 
@@ -318,7 +247,6 @@ pub async fn run_ingest_worker(service: Arc<MnemosyneService>) {
 fn job_view(job: &IngestJob) -> IngestJobView {
     IngestJobView {
         job_id: job.job_id.clone(),
-        space_id: job.space_id.clone(),
         state: job.state.as_str().to_owned(),
         source_kind: job.source_kind.clone(),
         source_reference: job.source_reference.clone(),
