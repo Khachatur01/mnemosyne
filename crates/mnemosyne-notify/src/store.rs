@@ -1,15 +1,14 @@
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use mnemosyne_core::SpaceId;
 use tokio::sync::Mutex;
 use turso::{Builder, Connection, Database, Value};
 
 use crate::error::NotifyError;
 use crate::model::{
     DeliveryState, DeliveryStatus, ManualReminder, NewLinkCode, NotificationPreference,
-    NotifyFuture, PendingDelivery, PreferenceSource, RedeemedLinkCode, ReminderEvent,
-    ReminderRecord, StoredPreference,
+    NotifyFuture, PendingDelivery, PreferenceSource, ReminderEvent, ReminderRecord,
+    StoredPreference,
 };
 use crate::planner::event_id;
 
@@ -20,40 +19,35 @@ const MIGRATIONS: &[(i64, &str)] = &[
         8,
         include_str!("../../../migrations/0008_set_reminders.sql"),
     ),
+    (
+        SINGLE_USER_VERSION,
+        include_str!("../../../migrations/0014_single_user_reminders.sql"),
+    ),
 ];
 
-/// Storage for preferences, emitted reminder events and their deliveries.
+/// The migration after which records name no recipient or space.
+const SINGLE_USER_VERSION: i64 = 14;
+
+/// Storage for the owner's preference, emitted reminder events and their
+/// deliveries.
 pub trait NotifyStorage: Send + Sync {
     fn migrate(&self) -> NotifyFuture<'_, ()>;
 
-    /// Stores a preference from config unless the user has set their own.
+    /// Stores the preference from config unless the owner has set their own.
     fn seed_preference<'a>(
         &'a self,
         preference: &'a NotificationPreference,
     ) -> NotifyFuture<'a, ()>;
 
-    /// Stores a preference the user set; it wins over config from then on.
+    /// Stores the preference the owner set; it wins over config from then on.
     fn set_preference<'a>(&'a self, preference: &'a NotificationPreference)
     -> NotifyFuture<'a, ()>;
 
-    fn get_preference<'a>(
-        &'a self,
-        principal_id: &'a str,
-    ) -> NotifyFuture<'a, Option<StoredPreference>>;
-
-    fn list_preferences(&self) -> NotifyFuture<'_, Vec<StoredPreference>>;
+    fn get_preference(&self) -> NotifyFuture<'_, Option<StoredPreference>>;
 
     /// Moves the reminders recorded for an entry to its new place, so the
     /// planner knows what was already sent there. Returns how many moved.
-    fn move_reminders<'a>(
-        &'a self,
-        from: (&'a SpaceId, &'a str),
-        to: (&'a SpaceId, &'a str),
-    ) -> NotifyFuture<'a, usize>;
-
-    /// Renames a space in recorded reminders and in reminder settings that
-    /// name it. Returns how many reminders moved.
-    fn rename_space<'a>(&'a self, old: &'a SpaceId, new: &'a SpaceId) -> NotifyFuture<'a, usize>;
+    fn move_reminders<'a>(&'a self, from: &'a str, to: &'a str) -> NotifyFuture<'a, usize>;
 
     /// Stores a set reminder, new or changed.
     fn put_set_reminder<'a>(&'a self, reminder: &'a ManualReminder) -> NotifyFuture<'a, ()>;
@@ -63,12 +57,8 @@ pub trait NotifyStorage: Send + Sync {
         reminder_id: &'a str,
     ) -> NotifyFuture<'a, Option<ManualReminder>>;
 
-    /// A person's set reminders, active ones first by next firing.
-    fn list_set_reminders<'a>(
-        &'a self,
-        principal_id: &'a str,
-        include_inactive: bool,
-    ) -> NotifyFuture<'a, Vec<ManualReminder>>;
+    /// The set reminders, active ones first by next firing.
+    fn list_set_reminders(&self, include_inactive: bool) -> NotifyFuture<'_, Vec<ManualReminder>>;
 
     /// Active set reminders due at or before `now`.
     fn due_set_reminders(&self, now: DateTime<Utc>) -> NotifyFuture<'_, Vec<ManualReminder>>;
@@ -110,30 +100,22 @@ pub trait NotifyStorage: Send + Sync {
         last_error: Option<&'a str>,
     ) -> NotifyFuture<'a, ()>;
 
-    /// The recipient's newest reminders first, with delivery outcomes.
-    fn list_reminders<'a>(
-        &'a self,
-        principal_id: &'a str,
-        limit: usize,
-    ) -> NotifyFuture<'a, Vec<ReminderRecord>>;
+    /// The newest reminders first, with delivery outcomes.
+    fn list_reminders(&self, limit: usize) -> NotifyFuture<'_, Vec<ReminderRecord>>;
 
     /// Erases every reminder about one entry (part of a hard forget).
-    fn forget_entry<'a>(
-        &'a self,
-        space_id: &'a SpaceId,
-        entry_path: &'a str,
-    ) -> NotifyFuture<'a, u64>;
+    fn forget_entry<'a>(&'a self, entry_path: &'a str) -> NotifyFuture<'a, u64>;
 
     /// Stores a one-time link code (by hash) and drops expired ones.
     fn create_link_code<'a>(&'a self, code: &'a NewLinkCode) -> NotifyFuture<'a, ()>;
 
-    /// Uses up a link code: `Some` once if the hash is known, unused and
-    /// unexpired at `now`, otherwise `None`.
+    /// Uses up a link code: `true` once if the hash is known, unused and
+    /// unexpired at `now`, otherwise `false`.
     fn redeem_link_code<'a>(
         &'a self,
         code_hash: &'a str,
         now: DateTime<Utc>,
-    ) -> NotifyFuture<'a, Option<RedeemedLinkCode>>;
+    ) -> NotifyFuture<'a, bool>;
 }
 
 /// Turso-backed [`NotifyStorage`] in its own database file.
@@ -165,24 +147,18 @@ impl TursoNotifyStore {
         Ok(reminders)
     }
 
-    /// Gives recorded events of a space (or one entry of it) their new space
-    /// and path, under the ids the planner computes for the new place.
+    /// Gives recorded events of one entry (or all of them) a new path, under
+    /// the ids the planner computes for it.
     async fn rekey_events(
-        &self,
-        space: &SpaceId,
+        connection: &Connection,
         path: Option<&str>,
-        new_space: &SpaceId,
         new_path: Option<&str>,
     ) -> Result<usize, NotifyError> {
-        let connection = self.connection.lock().await;
         let mut rows = connection
             .query(
                 "SELECT event_id, event_json FROM reminder_events
-                 WHERE space_id = ?1 AND (?2 IS NULL OR entry_path = ?2)",
-                [
-                    Value::Text(space.as_str().to_owned()),
-                    path.map_or(Value::Null, |path| Value::Text(path.to_owned())),
-                ],
+                 WHERE ?1 IS NULL OR entry_path = ?1",
+                [path.map_or(Value::Null, |path| Value::Text(path.to_owned()))],
             )
             .await?;
         let mut events = Vec::new();
@@ -194,11 +170,22 @@ impl TursoNotifyStore {
         drop(rows);
         let mut moved = 0;
         for (old_id, mut event) in events {
-            event.space_id = Some(new_space.clone());
             if let Some(new_path) = new_path {
                 event.entry_path = Some(new_path.to_owned());
             }
             event.event_id = event_id(&event);
+            if event.event_id == old_id {
+                connection
+                    .execute(
+                        "UPDATE reminder_events SET event_json = ?2 WHERE event_id = ?1",
+                        [
+                            Value::Text(old_id),
+                            Value::Text(serde_json::to_string(&event)?),
+                        ],
+                    )
+                    .await?;
+                continue;
+            }
             let mut existing = connection
                 .query(
                     "SELECT 1 FROM reminder_events WHERE event_id = ?1",
@@ -222,12 +209,11 @@ impl TursoNotifyStore {
             connection
                 .execute(
                     "UPDATE reminder_events
-                     SET event_id = ?2, space_id = ?3, entry_path = ?4, event_json = ?5
+                     SET event_id = ?2, entry_path = ?3, event_json = ?4
                      WHERE event_id = ?1",
                     [
                         Value::Text(old_id.clone()),
                         Value::Text(event.event_id.clone()),
-                        Value::Text(stored_space(&event)),
                         Value::Text(stored_path(&event)),
                         Value::Text(serde_json::to_string(&event)?),
                     ],
@@ -288,6 +274,9 @@ impl TursoNotifyStore {
                 continue;
             }
             execute_sql_script(&connection, sql).await?;
+            if version == SINGLE_USER_VERSION {
+                single_user_records(&connection).await?;
+            }
             connection
                 .execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
@@ -310,10 +299,7 @@ impl TursoNotifyStore {
         let connection = self.connection.lock().await;
         if source == PreferenceSource::Config {
             let mut rows = connection
-                .query(
-                    "SELECT source FROM notification_preferences WHERE principal_id = ?1",
-                    [Value::Text(preference.principal_id.clone())],
-                )
+                .query("SELECT source FROM owner_preference WHERE id = 1", ())
                 .await?;
             if let Some(row) = rows.next().await? {
                 let existing: String = row.get(0)?;
@@ -324,15 +310,13 @@ impl TursoNotifyStore {
         }
         connection
             .execute(
-                "INSERT INTO notification_preferences
-                    (principal_id, preference_json, source, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(principal_id) DO UPDATE SET
+                "INSERT INTO owner_preference (id, preference_json, source, updated_at)
+                 VALUES (1, ?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
                     preference_json = excluded.preference_json,
                     source = excluded.source,
                     updated_at = excluded.updated_at",
                 [
-                    Value::Text(preference.principal_id.clone()),
                     Value::Text(preference_json),
                     Value::Text(source.as_str().to_owned()),
                     Value::Text(Utc::now().to_rfc3339()),
@@ -342,43 +326,25 @@ impl TursoNotifyStore {
         Ok(())
     }
 
-    async fn query_preferences(
-        &self,
-        principal_id: Option<&str>,
-    ) -> Result<Vec<StoredPreference>, NotifyError> {
+    async fn query_preference(&self) -> Result<Option<StoredPreference>, NotifyError> {
         let connection = self.connection.lock().await;
-        let mut rows = match principal_id {
-            Some(principal_id) => {
-                connection
-                    .query(
-                        "SELECT preference_json, source, updated_at
-                         FROM notification_preferences WHERE principal_id = ?1",
-                        [Value::Text(principal_id.to_owned())],
-                    )
-                    .await?
-            }
-            None => {
-                connection
-                    .query(
-                        "SELECT preference_json, source, updated_at
-                         FROM notification_preferences ORDER BY principal_id",
-                        (),
-                    )
-                    .await?
-            }
+        let mut rows = connection
+            .query(
+                "SELECT preference_json, source, updated_at FROM owner_preference WHERE id = 1",
+                (),
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
         };
-        let mut preferences = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let preference_json: String = row.get(0)?;
-            let source: String = row.get(1)?;
-            let updated_at: String = row.get(2)?;
-            preferences.push(StoredPreference {
-                preference: serde_json::from_str(&preference_json)?,
-                source: source.parse()?,
-                updated_at: parse_timestamp(&updated_at)?,
-            });
-        }
-        Ok(preferences)
+        let preference_json: String = row.get(0)?;
+        let source: String = row.get(1)?;
+        let updated_at: String = row.get(2)?;
+        Ok(Some(StoredPreference {
+            preference: serde_json::from_str(&preference_json)?,
+            source: source.parse()?,
+            updated_at: parse_timestamp(&updated_at)?,
+        }))
     }
 
     async fn record_event_inner(
@@ -404,13 +370,10 @@ impl TursoNotifyStore {
         let outcome = async {
             connection
                 .execute(
-                    "INSERT INTO reminder_events
-                        (event_id, principal_id, space_id, entry_path, event_json, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO reminder_events (event_id, entry_path, event_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
                     [
                         Value::Text(event.event_id.clone()),
-                        Value::Text(event.principal_id.clone()),
-                        Value::Text(stored_space(event)),
                         Value::Text(stored_path(event)),
                         Value::Text(event_json),
                         Value::Text(event.created_at.to_rfc3339()),
@@ -476,20 +439,13 @@ impl TursoNotifyStore {
         Ok(pending)
     }
 
-    async fn list_reminders_inner(
-        &self,
-        principal_id: &str,
-        limit: usize,
-    ) -> Result<Vec<ReminderRecord>, NotifyError> {
+    async fn list_reminders_inner(&self, limit: usize) -> Result<Vec<ReminderRecord>, NotifyError> {
         let connection = self.connection.lock().await;
         let mut rows = connection
             .query(
-                "SELECT event_json FROM reminder_events WHERE principal_id = ?1
-                 ORDER BY created_at DESC, event_id LIMIT ?2",
-                [
-                    Value::Text(principal_id.to_owned()),
-                    Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
-                ],
+                "SELECT event_json FROM reminder_events
+                 ORDER BY created_at DESC, event_id LIMIT ?1",
+                [Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX))],
             )
             .await?;
         let mut events: Vec<ReminderEvent> = Vec::new();
@@ -533,28 +489,21 @@ impl TursoNotifyStore {
         Ok(deliveries)
     }
 
-    async fn forget_entry_inner(
-        &self,
-        space_id: &SpaceId,
-        entry_path: &str,
-    ) -> Result<u64, NotifyError> {
+    async fn forget_entry_inner(&self, entry_path: &str) -> Result<u64, NotifyError> {
         let connection = self.connection.lock().await;
-        let entry_filter = [
-            Value::Text(space_id.as_str().to_owned()),
-            Value::Text(entry_path.to_owned()),
-        ];
+        let entry_filter = [Value::Text(entry_path.to_owned())];
         connection
             .execute(
                 "DELETE FROM reminder_deliveries WHERE event_id IN (
                     SELECT event_id FROM reminder_events
-                    WHERE space_id = ?1 AND entry_path = ?2
+                    WHERE entry_path = ?1
                  )",
                 entry_filter.clone(),
             )
             .await?;
         let removed = connection
             .execute(
-                "DELETE FROM reminder_events WHERE space_id = ?1 AND entry_path = ?2",
+                "DELETE FROM reminder_events WHERE entry_path = ?1",
                 entry_filter,
             )
             .await?;
@@ -581,21 +530,8 @@ impl NotifyStorage for TursoNotifyStore {
         Box::pin(self.write_preference(preference, PreferenceSource::User))
     }
 
-    fn get_preference<'a>(
-        &'a self,
-        principal_id: &'a str,
-    ) -> NotifyFuture<'a, Option<StoredPreference>> {
-        Box::pin(async move {
-            Ok(self
-                .query_preferences(Some(principal_id))
-                .await?
-                .into_iter()
-                .next())
-        })
-    }
-
-    fn list_preferences(&self) -> NotifyFuture<'_, Vec<StoredPreference>> {
-        Box::pin(self.query_preferences(None))
+    fn get_preference(&self) -> NotifyFuture<'_, Option<StoredPreference>> {
+        Box::pin(self.query_preference())
     }
 
     fn record_event<'a>(
@@ -606,22 +542,16 @@ impl NotifyStorage for TursoNotifyStore {
         Box::pin(self.record_event_inner(event, channels))
     }
 
-    fn move_reminders<'a>(
-        &'a self,
-        from: (&'a SpaceId, &'a str),
-        to: (&'a SpaceId, &'a str),
-    ) -> NotifyFuture<'a, usize> {
+    fn move_reminders<'a>(&'a self, from: &'a str, to: &'a str) -> NotifyFuture<'a, usize> {
         Box::pin(async move {
-            let moved = self
-                .rekey_events(from.0, Some(from.1), to.0, Some(to.1))
-                .await?;
+            let moved = {
+                let connection = self.connection.lock().await;
+                Self::rekey_events(&connection, Some(from), Some(to)).await?
+            };
             // Set reminders that link the entry follow it.
             for mut reminder in self.set_reminders_where("1 = 1", Vec::new()).await? {
-                if reminder.space_id.as_ref() == Some(from.0)
-                    && reminder.entry_path.as_deref() == Some(from.1)
-                {
-                    reminder.space_id = Some(to.0.clone());
-                    reminder.entry_path = Some(to.1.to_owned());
+                if reminder.entry_path.as_deref() == Some(from) {
+                    reminder.entry_path = Some(to.to_owned());
                     self.put_set_reminder(&reminder).await?;
                 }
             }
@@ -635,15 +565,14 @@ impl NotifyStorage for TursoNotifyStore {
             connection
                 .execute(
                     "INSERT INTO set_reminders (
-                        reminder_id, principal_id, reminder_json, state, next_fire_at, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                        reminder_id, reminder_json, state, next_fire_at, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(reminder_id) DO UPDATE SET
                         reminder_json = excluded.reminder_json,
                         state = excluded.state,
                         next_fire_at = excluded.next_fire_at",
                     [
                         Value::Text(reminder.reminder_id.clone()),
-                        Value::Text(reminder.principal_id.clone()),
                         Value::Text(serde_json::to_string(reminder)?),
                         Value::Text(reminder.state.as_str().to_owned()),
                         reminder
@@ -673,19 +602,14 @@ impl NotifyStorage for TursoNotifyStore {
         })
     }
 
-    fn list_set_reminders<'a>(
-        &'a self,
-        principal_id: &'a str,
-        include_inactive: bool,
-    ) -> NotifyFuture<'a, Vec<ManualReminder>> {
+    fn list_set_reminders(&self, include_inactive: bool) -> NotifyFuture<'_, Vec<ManualReminder>> {
         Box::pin(async move {
             let filter = if include_inactive {
-                "principal_id = ?1"
+                "1 = 1"
             } else {
-                "principal_id = ?1 AND state = 'active'"
+                "state = 'active'"
             };
-            self.set_reminders_where(filter, vec![Value::Text(principal_id.to_owned())])
-                .await
+            self.set_reminders_where(filter, Vec::new()).await
         })
     }
 
@@ -779,30 +703,6 @@ impl NotifyStorage for TursoNotifyStore {
         })
     }
 
-    fn rename_space<'a>(&'a self, old: &'a SpaceId, new: &'a SpaceId) -> NotifyFuture<'a, usize> {
-        Box::pin(async move {
-            let moved = self.rekey_events(old, None, new, None).await?;
-            for stored in self.query_preferences(None).await? {
-                let mut preference = stored.preference;
-                if preference.spaces.remove(old) {
-                    preference.spaces.insert(new.clone());
-                    let connection = self.connection.lock().await;
-                    connection
-                        .execute(
-                            "UPDATE notification_preferences SET preference_json = ?2
-                             WHERE principal_id = ?1",
-                            [
-                                Value::Text(preference.principal_id.clone()),
-                                Value::Text(serde_json::to_string(&preference)?),
-                            ],
-                        )
-                        .await?;
-                }
-            }
-            Ok(moved)
-        })
-    }
-
     fn pending_deliveries(&self, max_attempts: u32) -> NotifyFuture<'_, Vec<PendingDelivery>> {
         Box::pin(self.pending_deliveries_inner(max_attempts))
     }
@@ -839,20 +739,12 @@ impl NotifyStorage for TursoNotifyStore {
         })
     }
 
-    fn list_reminders<'a>(
-        &'a self,
-        principal_id: &'a str,
-        limit: usize,
-    ) -> NotifyFuture<'a, Vec<ReminderRecord>> {
-        Box::pin(self.list_reminders_inner(principal_id, limit))
+    fn list_reminders(&self, limit: usize) -> NotifyFuture<'_, Vec<ReminderRecord>> {
+        Box::pin(self.list_reminders_inner(limit))
     }
 
-    fn forget_entry<'a>(
-        &'a self,
-        space_id: &'a SpaceId,
-        entry_path: &'a str,
-    ) -> NotifyFuture<'a, u64> {
-        Box::pin(self.forget_entry_inner(space_id, entry_path))
+    fn forget_entry<'a>(&'a self, entry_path: &'a str) -> NotifyFuture<'a, u64> {
+        Box::pin(self.forget_entry_inner(entry_path))
     }
 
     fn create_link_code<'a>(&'a self, code: &'a NewLinkCode) -> NotifyFuture<'a, ()> {
@@ -867,13 +759,10 @@ impl NotifyStorage for TursoNotifyStore {
                 .await?;
             connection
                 .execute(
-                    "INSERT INTO link_codes
-                        (code_hash, principal_id, scope_json, created_at, expires_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO link_codes (code_hash, created_at, expires_at)
+                     VALUES (?1, ?2, ?3)",
                     [
                         Value::Text(code.code_hash.clone()),
-                        Value::Text(code.principal_id.clone()),
-                        Value::Text(code.scope_json.clone()),
                         Value::Text(now.to_rfc3339()),
                         Value::Text(code.expires_at.to_rfc3339()),
                     ],
@@ -887,25 +776,23 @@ impl NotifyStorage for TursoNotifyStore {
         &'a self,
         code_hash: &'a str,
         now: DateTime<Utc>,
-    ) -> NotifyFuture<'a, Option<RedeemedLinkCode>> {
+    ) -> NotifyFuture<'a, bool> {
         Box::pin(async move {
             let connection = self.connection.lock().await;
             let mut rows = connection
                 .query(
-                    "SELECT principal_id, scope_json, expires_at FROM link_codes
+                    "SELECT expires_at FROM link_codes
                      WHERE code_hash = ?1 AND used_at IS NULL",
                     [Value::Text(code_hash.to_owned())],
                 )
                 .await?;
             let Some(row) = rows.next().await? else {
-                return Ok(None);
+                return Ok(false);
             };
-            let principal_id: String = row.get(0)?;
-            let scope_json: String = row.get(1)?;
-            let expires_at: String = row.get(2)?;
+            let expires_at: String = row.get(0)?;
             drop(rows);
             if parse_timestamp(&expires_at)? <= now {
-                return Ok(None);
+                return Ok(false);
             }
             // The conditional update is what makes a code work once.
             let marked = connection
@@ -917,10 +804,7 @@ impl NotifyStorage for TursoNotifyStore {
                     ],
                 )
                 .await?;
-            Ok((marked == 1).then_some(RedeemedLinkCode {
-                principal_id,
-                scope_json,
-            }))
+            Ok(marked == 1)
         })
     }
 }
@@ -946,14 +830,59 @@ fn parse_timestamp(raw: &str) -> Result<DateTime<Utc>, NotifyError> {
         .map_err(|_| NotifyError::CorruptRecord(format!("bad timestamp `{raw}`")))
 }
 
-/// The event's space as the `reminder_events` table keeps it (empty when
-/// the event is about no entry).
-fn stored_space(event: &ReminderEvent) -> String {
-    event
-        .space_id
-        .as_ref()
-        .map(|space| space.as_str().to_owned())
-        .unwrap_or_default()
+/// Brings records from before [`SINGLE_USER_VERSION`] to their new form:
+/// the preference without recipient or spaces, set reminders without their
+/// owner, and events under the ids the planner now gives them (so a reminder
+/// already sent is not sent again).
+async fn single_user_records(connection: &Connection) -> Result<(), NotifyError> {
+    let mut rows = connection
+        .query("SELECT preference_json FROM owner_preference", ())
+        .await?;
+    let stored = match rows.next().await? {
+        Some(row) => Some(row.get::<String>(0)?),
+        None => None,
+    };
+    drop(rows);
+    if let Some(stored) = stored {
+        let mut preference: serde_json::Value = serde_json::from_str(&stored)?;
+        if let Some(fields) = preference.as_object_mut() {
+            for retired in ["principal_id", "principal", "spaces"] {
+                fields.remove(retired);
+            }
+        }
+        let preference: NotificationPreference = serde_json::from_value(preference)?;
+        connection
+            .execute(
+                "UPDATE owner_preference SET preference_json = ?1",
+                [Value::Text(serde_json::to_string(&preference)?)],
+            )
+            .await?;
+    }
+
+    let mut rows = connection
+        .query("SELECT reminder_json FROM set_reminders", ())
+        .await?;
+    let mut reminders = Vec::new();
+    while let Some(row) = rows.next().await? {
+        reminders.push(serde_json::from_str::<ManualReminder>(
+            &row.get::<String>(0)?,
+        )?);
+    }
+    drop(rows);
+    for reminder in reminders {
+        connection
+            .execute(
+                "UPDATE set_reminders SET reminder_json = ?2 WHERE reminder_id = ?1",
+                [
+                    Value::Text(reminder.reminder_id.clone()),
+                    Value::Text(serde_json::to_string(&reminder)?),
+                ],
+            )
+            .await?;
+    }
+
+    TursoNotifyStore::rekey_events(connection, None, None).await?;
+    Ok(())
 }
 
 fn stored_path(event: &ReminderEvent) -> String {

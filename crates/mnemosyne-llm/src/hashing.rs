@@ -14,7 +14,7 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 ///
 /// It knows nothing about meaning (synonyms do not match), but it needs no
 /// model or network, is deterministic, and catches reworded near-duplicates
-/// well enough for small personal spaces and for tests.
+/// well enough for a small personal vault and for tests.
 pub struct HashingEmbedder {
     dimensions: usize,
 }

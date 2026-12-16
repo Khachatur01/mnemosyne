@@ -39,11 +39,7 @@ impl DeliveryChannel for LogChannel {
 
     fn deliver<'a>(&'a self, event: &'a ReminderEvent) -> NotifyFuture<'a, ()> {
         Box::pin(async move {
-            eprintln!(
-                "reminder for {principal}: {message}",
-                principal = event.principal_id,
-                message = event.message()
-            );
+            eprintln!("reminder: {message}", message = event.message());
             Ok(())
         })
     }

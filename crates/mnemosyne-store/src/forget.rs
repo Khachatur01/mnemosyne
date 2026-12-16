@@ -20,7 +20,7 @@ pub struct ForgetReport {
 }
 
 pub(crate) fn hard_forget_in_repository(
-    space_root: &Path,
+    vault_root: &Path,
     repository: &Repository,
     target: &EntryPath,
 ) -> Result<ForgetReport, StoreError> {
@@ -153,8 +153,8 @@ pub(crate) fn hard_forget_in_repository(
     // Remove working-tree files and reset the staging index to match the new HEAD tree.
     for entry_path in &targets {
         remove_working_file_and_empty_parents(
-            space_root,
-            &space_root.join(entry_path.to_path_buf()),
+            vault_root,
+            &vault_root.join(entry_path.to_path_buf()),
         )?;
     }
     if let Ok(head) = repository.head() {
@@ -246,7 +246,7 @@ fn redact_paths_in_message(message: &str, targets: &[EntryPath]) -> String {
 }
 
 fn remove_working_file_and_empty_parents(
-    space_root: &Path,
+    vault_root: &Path,
     file_path: &Path,
 ) -> Result<(), StoreError> {
     if file_path.exists() {
@@ -254,7 +254,7 @@ fn remove_working_file_and_empty_parents(
     }
     let mut current = file_path.parent();
     while let Some(directory) = current {
-        if directory == space_root || !directory.starts_with(space_root) {
+        if directory == vault_root || !directory.starts_with(vault_root) {
             break;
         }
         if directory.exists() && fs::read_dir(directory)?.next().is_none() {

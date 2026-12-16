@@ -190,17 +190,15 @@ impl ProviderConfig {
 pub struct TaskRoutes {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub chat: Vec<TaskRoute>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub private_chat: Vec<TaskRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embed: Option<TaskRoute>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub private_embed: Option<TaskRoute>,
 }
 
-/// Routes as stored, including the task names used before there were four
-/// routes: `extract` became `chat` (or `conflict_check`, when only that was
-/// set), `sensitive` became `private_chat`; `summarize` was never used.
+/// Routes as stored, including earlier task names: `extract` became `chat`
+/// (or `conflict_check`, when only that was set); `summarize` was never used.
+/// The private routes (`private_chat`, earlier `sensitive`, and
+/// `private_embed`) served private spaces. When set they win, so text that
+/// reached only the models chosen for private data still does.
 #[derive(Deserialize)]
 struct StoredTaskRoutes {
     #[serde(default, deserialize_with = "one_or_many")]
@@ -229,11 +227,10 @@ impl From<StoredTaskRoutes> for TaskRoutes {
                 .find(|list| !list.is_empty())
                 .unwrap_or_default()
         };
+        let ordinary_chat = first_set([stored.chat, stored.extract, stored.conflict_check]);
         Self {
-            chat: first_set([stored.chat, stored.extract, stored.conflict_check]),
-            private_chat: first_set([stored.private_chat, stored.sensitive, Vec::new()]),
-            embed: stored.embed,
-            private_embed: stored.private_embed,
+            chat: first_set([stored.private_chat, stored.sensitive, ordinary_chat]),
+            embed: stored.private_embed.or(stored.embed),
         }
     }
 }
@@ -261,34 +258,24 @@ impl TaskRoutes {
     pub fn routes(&self, task: LlmTask) -> &[TaskRoute] {
         match task {
             LlmTask::Chat => &self.chat,
-            LlmTask::PrivateChat => &self.private_chat,
             LlmTask::Embed => self.embed.as_slice(),
-            LlmTask::PrivateEmbed => self.private_embed.as_slice(),
         }
     }
 
     /// Routes `task` to `routes` in order; empty leaves it unrouted. An
     /// embedding route refuses more than one model.
     pub fn set(&mut self, task: LlmTask, routes: Vec<TaskRoute>) -> Result<(), LlmError> {
-        let slot = match task {
-            LlmTask::Embed | LlmTask::PrivateEmbed => {
+        match task {
+            LlmTask::Embed => {
                 if routes.len() > 1 {
                     return Err(LlmError::Config(format!(
                         "`{task}` takes one model: vectors from different models cannot be compared"
                     )));
                 }
-                let model = routes.into_iter().next();
-                if task == LlmTask::Embed {
-                    self.embed = model;
-                } else {
-                    self.private_embed = model;
-                }
-                return Ok(());
+                self.embed = routes.into_iter().next();
             }
-            LlmTask::Chat => &mut self.chat,
-            LlmTask::PrivateChat => &mut self.private_chat,
-        };
-        *slot = routes;
+            LlmTask::Chat => self.chat = routes,
+        }
         Ok(())
     }
 

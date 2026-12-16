@@ -1,12 +1,8 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::config::LlmConfig;
 use crate::error::LlmError;
 use crate::model::{ChatModel, ChatRequest, ChatResponse, EmbeddingModel, LlmFuture, LlmTask};
-
-const CHAT_TASKS: [LlmTask; 2] = [LlmTask::Chat, LlmTask::PrivateChat];
-const EMBED_TASKS: [LlmTask; 2] = [LlmTask::Embed, LlmTask::PrivateEmbed];
 
 /// A task's models in order: each failure (an outage, an error status, a
 /// refusal, an answer cut short or malformed) passes the request to the next
@@ -49,12 +45,11 @@ impl ChatModel for FallbackChain {
     }
 }
 
-/// Resolves each route to the models configured for it. Routes never borrow
-/// from each other, so private text reaches only `private_*` models.
+/// Resolves each route to the models configured for it.
 #[derive(Default, Clone)]
 pub struct ModelRouter {
-    chat_models: BTreeMap<LlmTask, Arc<dyn ChatModel>>,
-    embedders: BTreeMap<LlmTask, Arc<dyn EmbeddingModel>>,
+    chat_model: Option<Arc<dyn ChatModel>>,
+    embedder: Option<Arc<dyn EmbeddingModel>>,
 }
 
 impl ModelRouter {
@@ -65,65 +60,54 @@ impl ModelRouter {
                 LlmError::Config(format!("route `{task}` uses unknown provider `{name}`"))
             })
         };
-        for task in CHAT_TASKS {
-            let routes = config.tasks.routes(task);
-            let mut models = Vec::with_capacity(routes.len());
-            for route in routes {
-                let provider = provider_for(task, &route.provider)?;
-                models.push(provider.adapter.adapter().chat_model(
-                    &route.provider,
-                    provider,
-                    route,
-                )?);
-            }
-            let model: Arc<dyn ChatModel> = match models.len() {
-                0 => continue,
-                1 => models.remove(0),
-                _ => Arc::new(FallbackChain { task, models }),
-            };
-            router.chat_models.insert(task, model);
+        let task = LlmTask::Chat;
+        let routes = config.tasks.routes(task);
+        let mut models = Vec::with_capacity(routes.len());
+        for route in routes {
+            let provider = provider_for(task, &route.provider)?;
+            models.push(
+                provider
+                    .adapter
+                    .adapter()
+                    .chat_model(&route.provider, provider, route)?,
+            );
         }
-        for task in EMBED_TASKS {
-            if let Some(route) = config.tasks.routes(task).first() {
-                let provider = provider_for(task, &route.provider)?;
-                let embedder =
-                    provider
-                        .adapter
-                        .adapter()
-                        .embedding_model(&route.provider, provider, route)?;
-                router.embedders.insert(task, embedder);
-            }
+        router.chat_model = match models.len() {
+            0 => None,
+            1 => Some(models.remove(0)),
+            _ => Some(Arc::new(FallbackChain { task, models })),
+        };
+        if let Some(route) = config.tasks.routes(LlmTask::Embed).first() {
+            let provider = provider_for(LlmTask::Embed, &route.provider)?;
+            router.embedder = Some(provider.adapter.adapter().embedding_model(
+                &route.provider,
+                provider,
+                route,
+            )?);
         }
         Ok(router)
     }
 
-    pub fn with_chat_model(mut self, task: LlmTask, model: Arc<dyn ChatModel>) -> Self {
-        self.chat_models.insert(task, model);
+    pub fn with_chat_model(mut self, model: Arc<dyn ChatModel>) -> Self {
+        self.chat_model = Some(model);
         self
     }
 
-    /// Sets the embedding model of `embed`.
-    pub fn with_embedder(self, embedder: Arc<dyn EmbeddingModel>) -> Self {
-        self.with_embedder_for(LlmTask::Embed, embedder)
-    }
-
-    pub fn with_embedder_for(mut self, task: LlmTask, embedder: Arc<dyn EmbeddingModel>) -> Self {
-        self.embedders.insert(task, embedder);
+    pub fn with_embedder(mut self, embedder: Arc<dyn EmbeddingModel>) -> Self {
+        self.embedder = Some(embedder);
         self
     }
 
-    /// The chat models for text from a private or an ordinary space.
-    pub fn chat_model(&self, private: bool) -> Result<Arc<dyn ChatModel>, LlmError> {
-        let task = LlmTask::chat(private);
-        self.chat_models
-            .get(&task)
-            .cloned()
-            .ok_or(LlmError::Unrouted(task))
+    /// The chat models, in fallback order.
+    pub fn chat_model(&self) -> Result<Arc<dyn ChatModel>, LlmError> {
+        self.chat_model
+            .clone()
+            .ok_or(LlmError::Unrouted(LlmTask::Chat))
     }
 
-    /// The embedding model for a private or an ordinary space, if any.
-    pub fn embedder(&self, private: bool) -> Option<Arc<dyn EmbeddingModel>> {
-        self.embedders.get(&LlmTask::embed(private)).cloned()
+    /// The embedding model, if any.
+    pub fn embedder(&self) -> Option<Arc<dyn EmbeddingModel>> {
+        self.embedder.clone()
     }
 }
 
@@ -134,17 +118,15 @@ mod tests {
     use crate::scripted::ScriptedChatModel;
 
     #[test]
-    fn routes_never_borrow_from_each_other() {
-        let router = ModelRouter::default()
-            .with_chat_model(LlmTask::Chat, Arc::new(ScriptedChatModel::new("cloud", [])))
-            .with_embedder(Arc::new(crate::HashingEmbedder::new(8)));
-        assert_eq!(router.chat_model(false).unwrap().describe(), "cloud");
+    fn an_unrouted_chat_is_an_error() {
+        let router = ModelRouter::default().with_embedder(Arc::new(crate::HashingEmbedder::new(8)));
         assert!(matches!(
-            router.chat_model(true),
-            Err(LlmError::Unrouted(LlmTask::PrivateChat))
+            router.chat_model(),
+            Err(LlmError::Unrouted(LlmTask::Chat))
         ));
-        assert!(router.embedder(false).is_some());
-        assert!(router.embedder(true).is_none());
+        assert!(router.embedder().is_some());
+        let router = router.with_chat_model(Arc::new(ScriptedChatModel::new("cloud", [])));
+        assert_eq!(router.chat_model().unwrap().describe(), "cloud");
     }
 
     #[tokio::test]
@@ -176,7 +158,6 @@ mod tests {
         let mut routes = crate::config::TaskRoutes::default();
         let two = vec![TaskRoute::new("a", "x"), TaskRoute::new("b", "y")];
         assert!(routes.set(LlmTask::Embed, two.clone()).is_err());
-        assert!(routes.set(LlmTask::PrivateEmbed, two.clone()).is_err());
         routes.set(LlmTask::Chat, two).unwrap();
         assert_eq!(routes.routes(LlmTask::Chat).len(), 2);
         assert!(routes.uses_provider("b"));
@@ -187,7 +168,6 @@ mod tests {
         let old: crate::config::TaskRoutes = serde_json::from_value(serde_json::json!({
             "extract": { "provider": "a", "model": "x" },
             "conflict_check": [{ "provider": "b", "model": "y" }],
-            "sensitive": [{ "provider": "local", "model": "z" }],
             "summarize": null,
             "embed": { "provider": "a", "model": "e" }
         }))
@@ -197,9 +177,22 @@ mod tests {
             vec![TaskRoute::new("a", "x")],
             "a single route reads as a list of one"
         );
-        assert_eq!(old.private_chat, vec![TaskRoute::new("local", "z")]);
         assert_eq!(old.embed, Some(TaskRoute::new("a", "e")));
-        assert_eq!(old.private_embed, None);
+        let private: crate::config::TaskRoutes = serde_json::from_value(serde_json::json!({
+            "chat": [{ "provider": "cloud", "model": "x" }],
+            "sensitive": [{ "provider": "local", "model": "z" }],
+            "embed": { "provider": "cloud", "model": "e" },
+            "private_embed": { "provider": "local", "model": "v" }
+        }))
+        .unwrap();
+        assert_eq!(
+            (private.chat, private.embed),
+            (
+                vec![TaskRoute::new("local", "z")],
+                Some(TaskRoute::new("local", "v"))
+            ),
+            "the routes chosen for private data win"
+        );
         let judge_only: crate::config::TaskRoutes = serde_json::from_value(
             serde_json::json!({ "conflict_check": { "provider": "b", "model": "y" } }),
         )

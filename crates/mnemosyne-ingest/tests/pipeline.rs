@@ -1,29 +1,28 @@
-//! End-to-end ingestion against a real git space, raw archive and Turso index,
+//! End-to-end ingestion against a real git vault, raw archive and Turso index,
 //! with a scripted chat model and the local hashing embedder.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
-use mnemosyne_core::{ClaimAttribution, SpaceId};
+use mnemosyne_core::ClaimAttribution;
 use mnemosyne_index::{IndexStorage, SearchQuery, TursoIndex};
 use mnemosyne_ingest::{
     CheckedRelation, ConflictCheck, DuplicateReason, IndexEmbedder, IngestError, IngestOptions,
-    IngestPipeline, IngestSettings, Proposal, SourceFormat, SourceInput, SpaceTarget,
+    IngestPipeline, IngestSettings, Proposal, SourceFormat, SourceInput,
 };
 use mnemosyne_llm::{
     ChatModel, ChatRequest, ChatResponse, HashingEmbedder, LlmError, LlmFuture, LlmTask,
     ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge,
 };
 use mnemosyne_okf::{Document, Frontmatter};
-use mnemosyne_store::{Committer, EntryPath, RawArchive, SpaceRepository};
+use mnemosyne_store::{Committer, EntryPath, RawArchive, Vault};
 use serde_json::json;
 use tokio::sync::Notify;
 
 struct Fixture {
     _directory: tempfile::TempDir,
-    space_id: SpaceId,
-    repository: SpaceRepository,
+    vault: Vault,
     archive: Arc<RawArchive>,
     index: Arc<TursoIndex>,
     extractor: Arc<ScriptedChatModel>,
@@ -33,10 +32,8 @@ struct Fixture {
 
 async fn fixture(seed: &[(&str, Document)]) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
-    let space_id = SpaceId::new("private").unwrap();
     let repository =
-        SpaceRepository::init_or_open(&directory.path().join("space"), Committer::default())
-            .unwrap();
+        Vault::init_or_open(&directory.path().join("vault"), Committer::default()).unwrap();
     for (path, document) in seed {
         repository
             .write(&EntryPath::new(path).unwrap(), document, "seed")
@@ -48,24 +45,17 @@ async fn fixture(seed: &[(&str, Document)]) -> Fixture {
 
     let embedder = Arc::new(HashingEmbedder::new(512));
     index
-        .rebuild_space(
-            &space_id,
-            &repository,
-            Some(&IndexEmbedder::new(embedder.clone())),
-        )
+        .rebuild(&repository, Some(&IndexEmbedder::new(embedder.clone())))
         .await
         .unwrap();
 
     let extractor = Arc::new(ScriptedChatModel::new("scripted", []));
     let judge = Arc::new(ScriptedChatModel::new("judge", []));
     let router = ModelRouter::default()
-        .with_chat_model(
-            LlmTask::Chat,
-            Arc::new(ScriptedReaderAndJudge::new(
-                extractor.clone(),
-                judge.clone(),
-            )),
-        )
+        .with_chat_model(Arc::new(ScriptedReaderAndJudge::new(
+            extractor.clone(),
+            judge.clone(),
+        )))
         .with_embedder(embedder);
     let settings = IngestSettings {
         duplicate_similarity: mnemosyne_core::Fraction::new(0.97).unwrap(),
@@ -75,23 +65,12 @@ async fn fixture(seed: &[(&str, Document)]) -> Fixture {
     let pipeline = IngestPipeline::new(Some(archive.clone()), router, index.clone(), settings);
     Fixture {
         _directory: directory,
-        space_id,
-        repository,
+        vault: repository,
         archive,
         index,
         extractor,
         judge,
         pipeline,
-    }
-}
-
-impl Fixture {
-    fn target(&self) -> SpaceTarget<'_> {
-        SpaceTarget {
-            space_id: &self.space_id,
-            repository: &self.repository,
-            private: false,
-        }
     }
 }
 
@@ -179,7 +158,7 @@ async fn ingests_a_transcript_into_one_verified_inbox_commit() {
 
     let report = fixture
         .pipeline
-        .ingest_source(&fixture.target(), "alice", transcript_source(), &options)
+        .ingest_source(&fixture.vault, "alice", transcript_source(), &options)
         .await
         .unwrap();
 
@@ -227,7 +206,7 @@ async fn ingests_a_transcript_into_one_verified_inbox_commit() {
     );
 
     let document = fixture
-        .repository
+        .vault
         .read(&EntryPath::new(&commitment.inbox_path).unwrap())
         .unwrap();
     let frontmatter = &document.frontmatter;
@@ -250,18 +229,14 @@ async fn ingests_a_transcript_into_one_verified_inbox_commit() {
     let (metadata, payload) = fixture.archive.read(&content_id).unwrap();
     assert_eq!(payload, TRANSCRIPT.as_bytes());
     assert_eq!(metadata.source_kind, "telegram");
-    let history = fixture.repository.history().unwrap();
+    let history = fixture.vault.history().unwrap();
     assert!(
         history[0]
             .starts_with("Ingest telegram:chat-42/messages-100-101 (part 1/1): 2 proposal(s)")
     );
 
     // Proposals are indexed as inbox entries.
-    let mut query = SearchQuery::new(
-        vec![fixture.space_id.clone()],
-        "pitch deck",
-        Utc::now().date_naive(),
-    );
+    let mut query = SearchQuery::new("pitch deck", Utc::now().date_naive());
     query.include_inbox = true;
     let hits = fixture.index.search(&query).await.unwrap();
     assert_eq!(hits[0].path.as_str(), "inbox/aram-sends-the-pitch-deck.md");
@@ -269,7 +244,7 @@ async fn ingests_a_transcript_into_one_verified_inbox_commit() {
     // Ingesting the same payload again is a no-op without calling the model.
     let again = fixture
         .pipeline
-        .ingest_source(&fixture.target(), "alice", transcript_source(), &options)
+        .ingest_source(&fixture.vault, "alice", transcript_source(), &options)
         .await
         .unwrap();
     assert!(again.already_ingested);
@@ -282,7 +257,7 @@ async fn ingests_a_transcript_into_one_verified_inbox_commit() {
     let forced = fixture
         .pipeline
         .ingest_source(
-            &fixture.target(),
+            &fixture.vault,
             "alice",
             transcript_source(),
             &IngestOptions {
@@ -349,7 +324,7 @@ async fn contradictions_and_refinements_are_marked_for_review() {
     let report = fixture
         .pipeline
         .propose_batch(
-            &fixture.target(),
+            &fixture.vault,
             "alice",
             proposals,
             "Remember two things",
@@ -372,7 +347,7 @@ async fn contradictions_and_refinements_are_marked_for_review() {
     assert!(judge_requests[0].user.contains("every Monday"));
 
     let marked = fixture
-        .repository
+        .vault
         .read(&EntryPath::new(&report.proposed[0].inbox_path).unwrap())
         .unwrap();
     assert!(
@@ -404,7 +379,7 @@ async fn near_identical_entries_are_semantic_duplicates() {
     let report = fixture
         .pipeline
         .propose_batch(
-            &fixture.target(),
+            &fixture.vault,
             "agent",
             vec![proposal],
             "Remember VPS",
@@ -424,7 +399,7 @@ async fn near_identical_entries_are_semantic_duplicates() {
     let report = fixture
         .pipeline
         .propose_batch(
-            &fixture.target(),
+            &fixture.vault,
             "agent",
             vec![reworded],
             "Remember VPS",
@@ -439,7 +414,7 @@ async fn near_identical_entries_are_semantic_duplicates() {
 }
 
 #[tokio::test]
-async fn refuses_secrets_unusable_answers_and_unrouted_private_spaces() {
+async fn refuses_secrets_unusable_answers_and_an_unrouted_chat() {
     let fixture = fixture(&[]).await;
 
     let mut leaky = transcript_source();
@@ -448,7 +423,7 @@ async fn refuses_secrets_unusable_answers_and_unrouted_private_spaces() {
     assert!(matches!(
         fixture
             .pipeline
-            .ingest_source(&fixture.target(), "alice", leaky, &IngestOptions::default())
+            .ingest_source(&fixture.vault, "alice", leaky, &IngestOptions::default())
             .await,
         Err(IngestError::InvalidSource(reason)) if reason.contains("Anthropic API key")
     ));
@@ -459,7 +434,7 @@ async fn refuses_secrets_unusable_answers_and_unrouted_private_spaces() {
     let report = fixture
         .pipeline
         .ingest_source(
-            &fixture.target(),
+            &fixture.vault,
             "alice",
             transcript_source(),
             &IngestOptions::default(),
@@ -473,10 +448,11 @@ async fn refuses_secrets_unusable_answers_and_unrouted_private_spaces() {
     );
     assert!(report.commits.is_empty());
 
-    let private = SpaceTarget {
-        private: true,
-        ..fixture.target()
-    };
+    fixture.pipeline.reconfigure(
+        ModelRouter::default(),
+        IngestSettings::default(),
+        fixture.pipeline.entry_types(),
+    );
     let mut other_source = transcript_source();
     other_source.source_reference = "chat-99".to_owned();
     other_source.payload = b"Private health note".to_vec();
@@ -485,15 +461,15 @@ async fn refuses_secrets_unusable_answers_and_unrouted_private_spaces() {
         fixture
             .pipeline
             .ingest_source(
-                &private,
+                &fixture.vault,
                 "alice",
                 other_source.clone(),
                 &IngestOptions::default()
             )
             .await,
-        Err(IngestError::Llm(LlmError::Unrouted(LlmTask::PrivateChat)))
+        Err(IngestError::Llm(LlmError::Unrouted(LlmTask::Chat)))
     ));
-    // Nothing reached the archive for the refused private source.
+    // Nothing reached the archive for the refused source.
     let content_id = mnemosyne_store::RawContentId::from_bytes(&other_source.payload);
     assert!(!fixture.archive.exists(&content_id));
 }
@@ -514,7 +490,7 @@ async fn progress_is_reported_per_part_and_can_stop_an_ingest() {
     };
     fixture
         .pipeline
-        .ingest_source(&fixture.target(), "alice", transcript_source(), &options)
+        .ingest_source(&fixture.vault, "alice", transcript_source(), &options)
         .await
         .unwrap();
     assert_eq!(seen.lock().unwrap().as_slice(), [(0, 1)]);
@@ -528,7 +504,7 @@ async fn progress_is_reported_per_part_and_can_stop_an_ingest() {
     };
     let stopped = fixture
         .pipeline
-        .ingest_source(&fixture.target(), "alice", transcript_source(), &stop)
+        .ingest_source(&fixture.vault, "alice", transcript_source(), &stop)
         .await
         .unwrap();
     assert_eq!(stopped.stopped_after, Some(0));
@@ -536,69 +512,10 @@ async fn progress_is_reported_per_part_and_can_stop_an_ingest() {
 
     // The quick check refuses what ingest would refuse, without a model.
     let pipeline = &fixture.pipeline;
-    assert_eq!(
-        pipeline.check_source(false, &transcript_source()).unwrap(),
-        1
-    );
+    assert_eq!(pipeline.check_source(&transcript_source()).unwrap(), 1);
     let mut leaky = transcript_source();
     leaky.payload = b"token: ghp_0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
-    assert!(pipeline.check_source(false, &leaky).is_err());
-    assert!(
-        pipeline.check_source(true, &transcript_source()).is_err(),
-        "no private model is routed"
-    );
-}
-
-#[tokio::test]
-async fn private_spaces_reach_only_the_private_models() {
-    let fixture = fixture(&[]).await;
-    let local = Arc::new(ScriptedChatModel::new("local", [extraction_answer()]));
-    let router = ModelRouter::default()
-        .with_chat_model(
-            LlmTask::Chat,
-            Arc::new(ScriptedReaderAndJudge::new(
-                fixture.extractor.clone(),
-                fixture.judge.clone(),
-            )),
-        )
-        .with_chat_model(LlmTask::PrivateChat, local.clone())
-        .with_embedder(Arc::new(HashingEmbedder::new(512)));
-    fixture.pipeline.reconfigure(
-        router,
-        IngestSettings::default(),
-        fixture.pipeline.entry_types(),
-    );
-    let private = SpaceTarget {
-        private: true,
-        ..fixture.target()
-    };
-    let report = fixture
-        .pipeline
-        .ingest_source(
-            &private,
-            "alice",
-            transcript_source(),
-            &IngestOptions::default(),
-        )
-        .await
-        .unwrap();
-    assert!(!report.proposed.is_empty());
-    assert_eq!(report.extracted_by.as_deref(), Some("local/local"));
-    assert!(fixture.extractor.requests().is_empty());
-    assert!(fixture.judge.requests().is_empty());
-    // No private embedding model: the ordinary one is not used instead.
-    assert_eq!(
-        fixture.pipeline.embed(true, "anything").await.unwrap(),
-        None
-    );
-    assert!(
-        fixture
-            .pipeline
-            .embed(false, "anything")
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(pipeline.check_source(&leaky).is_err());
 }
 
 #[tokio::test]
@@ -629,12 +546,7 @@ async fn markdown_quotes_match_and_repeats_and_misquotes_are_reported() {
     );
     let report = fixture
         .pipeline
-        .ingest_source(
-            &fixture.target(),
-            "alice",
-            source,
-            &IngestOptions::default(),
-        )
+        .ingest_source(&fixture.vault, "alice", source, &IngestOptions::default())
         .await
         .unwrap();
     assert_eq!(report.proposed.len(), 1, "{report:?}");
@@ -658,13 +570,10 @@ async fn markdown_quotes_match_and_repeats_and_misquotes_are_reported() {
 async fn each_part_is_committed_before_the_next_is_read() {
     let fixture = fixture(&[]).await;
     let router = ModelRouter::default()
-        .with_chat_model(
-            LlmTask::Chat,
-            Arc::new(ScriptedReaderAndJudge::new(
-                fixture.extractor.clone(),
-                fixture.judge.clone(),
-            )),
-        )
+        .with_chat_model(Arc::new(ScriptedReaderAndJudge::new(
+            fixture.extractor.clone(),
+            fixture.judge.clone(),
+        )))
         .with_embedder(Arc::new(HashingEmbedder::new(512)));
     let settings = IngestSettings {
         max_part_chars: std::num::NonZeroUsize::new(80).unwrap(),
@@ -707,7 +616,7 @@ async fn each_part_is_committed_before_the_next_is_read() {
     };
     let report = fixture
         .pipeline
-        .ingest_source(&fixture.target(), "alice", source, &read_two_parts)
+        .ingest_source(&fixture.vault, "alice", source, &read_two_parts)
         .await
         .unwrap();
     assert_eq!(report.parts, 3);
@@ -751,7 +660,7 @@ async fn a_later_conflict_check_marks_the_written_proposal() {
     let report = fixture
         .pipeline
         .propose_batch(
-            &fixture.target(),
+            &fixture.vault,
             "alice",
             vec![proposal],
             "Remember standup",
@@ -764,7 +673,7 @@ async fn a_later_conflict_check_marks_the_written_proposal() {
     assert!(report.proposed[0].conflict_check_pending);
     assert!(fixture.judge.requests().is_empty());
     let path = EntryPath::new(&report.proposed[0].inbox_path).unwrap();
-    let written = fixture.repository.read(&path).unwrap();
+    let written = fixture.vault.read(&path).unwrap();
     assert!(written.frontmatter.extra.contains_key("conflict_check"));
 
     fixture
@@ -772,7 +681,7 @@ async fn a_later_conflict_check_marks_the_written_proposal() {
         .push_answer(r#"{"relation": "contradicts", "entry_id": "E1", "reason": "different day"}"#);
     let relation = fixture
         .pipeline
-        .check_conflicts(&fixture.target(), &path)
+        .check_conflicts(&fixture.vault, &path)
         .await
         .unwrap();
     assert_eq!(
@@ -781,15 +690,15 @@ async fn a_later_conflict_check_marks_the_written_proposal() {
             "decisions/standup-day.md".to_owned()
         ))
     );
-    let checked = fixture.repository.read(&path).unwrap();
+    let checked = fixture.vault.read(&path).unwrap();
     assert!(!checked.frontmatter.extra.contains_key("conflict_check"));
     assert!(checked.frontmatter.extra.contains_key("conflicts_with"));
-    assert!(fixture.repository.history().unwrap()[0].starts_with("Conflict check for"));
+    assert!(fixture.vault.history().unwrap()[0].starts_with("Conflict check for"));
     // Checked once: a second run has nothing to do.
     assert_eq!(
         fixture
             .pipeline
-            .check_conflicts(&fixture.target(), &path)
+            .check_conflicts(&fixture.vault, &path)
             .await
             .unwrap(),
         None
@@ -819,7 +728,7 @@ impl ChatModel for GatedJudge {
 }
 
 #[tokio::test]
-async fn the_space_stays_writable_while_the_judge_thinks() {
+async fn the_vault_stays_writable_while_the_judge_thinks() {
     let fixture = fixture(&[(
         "decisions/standup-day.md",
         active_entry(
@@ -837,13 +746,10 @@ async fn the_space_stays_writable_while_the_judge_thinks() {
         answers: fixture.judge.clone(),
     };
     let router = ModelRouter::default()
-        .with_chat_model(
-            LlmTask::Chat,
-            Arc::new(ScriptedReaderAndJudge::new(
-                fixture.extractor.clone(),
-                Arc::new(judge),
-            )),
-        )
+        .with_chat_model(Arc::new(ScriptedReaderAndJudge::new(
+            fixture.extractor.clone(),
+            Arc::new(judge),
+        )))
         .with_embedder(Arc::new(HashingEmbedder::new(512)));
     let pipeline = IngestPipeline::new(
         Some(fixture.archive.clone()),
@@ -855,13 +761,12 @@ async fn the_space_stays_writable_while_the_judge_thinks() {
             ..IngestSettings::default()
         },
     );
-    let target = fixture.target();
     let remember = |title: &str, body: &str| {
         Proposal::new("decision", title, body, ClaimAttribution::StatedByOwner)
     };
     let report = pipeline
         .propose_batch(
-            &target,
+            &fixture.vault,
             "alice",
             vec![remember(
                 "Team standup day",
@@ -877,13 +782,13 @@ async fn the_space_stays_writable_while_the_judge_thinks() {
         .judge
         .push_answer(r#"{"relation": "contradicts", "entry_id": "E1", "reason": "different day"}"#);
 
-    let check = pipeline.check_conflicts(&target, &path);
+    let check = pipeline.check_conflicts(&fixture.vault, &path);
     let write_while_judging = async {
         thinking.notified().await;
         let written = tokio::time::timeout(
             Duration::from_secs(10),
             pipeline.propose_batch(
-                &target,
+                &fixture.vault,
                 "alice",
                 vec![remember("Lunch place", "The team has lunch at Lavash.")],
                 "Remember lunch",
@@ -905,7 +810,7 @@ async fn the_space_stays_writable_while_the_judge_thinks() {
             "decisions/standup-day.md".to_owned()
         ))
     );
-    let checked = fixture.repository.read(&path).unwrap();
+    let checked = fixture.vault.read(&path).unwrap();
     assert!(!checked.frontmatter.extra.contains_key("conflict_check"));
     assert!(checked.frontmatter.extra.contains_key("conflicts_with"));
 }

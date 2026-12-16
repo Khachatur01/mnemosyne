@@ -7,7 +7,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use chrono::{NaiveDate, TimeZone, Utc};
-use mnemosyne_core::SpaceId;
 use mnemosyne_notify::{
     ChannelConfig, CommitmentDue, DeliveryChannel, DeliverySettings, DeliveryState, NewLinkCode,
     NotificationPreference, NotifyConfig, NotifyStorage, PreferenceSource, RecordingChannel,
@@ -17,11 +16,9 @@ use serde_json::Value;
 
 fn commitment(path: &str, due: NaiveDate) -> CommitmentDue {
     CommitmentDue {
-        space_id: SpaceId::new("private").unwrap(),
         entry_path: path.to_owned(),
         title: format!("Title of {path}"),
         due,
-        assignee: None,
     }
 }
 
@@ -33,19 +30,20 @@ async fn open_store() -> TursoNotifyStore {
 }
 
 #[tokio::test]
-async fn config_seeds_preferences_until_the_user_sets_one() {
+async fn config_seeds_the_preference_until_the_owner_sets_one() {
     let directory = tempfile::tempdir().unwrap();
     let store = TursoNotifyStore::open(&directory.path().join("state/notify.turso"))
         .await
         .unwrap();
     store.migrate().await.unwrap();
+    assert!(store.get_preference().await.unwrap().is_none());
 
     let from_config = NotificationPreference {
         lead_days: mnemosyne_notify::LeadDays::new([2]).unwrap(),
-        ..NotificationPreference::new("alice")
+        ..NotificationPreference::default()
     };
     store.seed_preference(&from_config).await.unwrap();
-    let stored = store.get_preference("alice").await.unwrap().unwrap();
+    let stored = store.get_preference().await.unwrap().unwrap();
     assert_eq!(stored.source, PreferenceSource::Config);
     assert_eq!(stored.preference, from_config);
 
@@ -55,12 +53,7 @@ async fn config_seeds_preferences_until_the_user_sets_one() {
     };
     store.seed_preference(&changed_config).await.unwrap();
     assert_eq!(
-        store
-            .get_preference("alice")
-            .await
-            .unwrap()
-            .unwrap()
-            .preference,
+        store.get_preference().await.unwrap().unwrap().preference,
         changed_config,
         "config changes apply while the user has not set anything"
     );
@@ -71,30 +64,18 @@ async fn config_seeds_preferences_until_the_user_sets_one() {
     };
     store.set_preference(&from_user).await.unwrap();
     store.seed_preference(&changed_config).await.unwrap();
-    let stored = store.get_preference("alice").await.unwrap().unwrap();
+    let stored = store.get_preference().await.unwrap().unwrap();
     assert_eq!(stored.source, PreferenceSource::User);
     assert_eq!(
         stored.preference, from_user,
         "user setting survives a restart"
     );
-
-    store
-        .seed_preference(&NotificationPreference::new("bob"))
-        .await
-        .unwrap();
-    let all = store.list_preferences().await.unwrap();
-    let ids: Vec<_> = all
-        .iter()
-        .map(|stored| stored.preference.principal_id.as_str())
-        .collect();
-    assert_eq!(ids, ["alice", "bob"]);
-    assert!(store.get_preference("carol").await.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn events_fire_once_and_failed_deliveries_retry_until_abandoned() {
     let store = open_store().await;
-    let preference = NotificationPreference::new("alice");
+    let preference = NotificationPreference::default();
     let now = Utc.with_ymd_and_hms(2027, 3, 9, 10, 0, 0).unwrap();
     let due = NaiveDate::from_ymd_opt(2027, 3, 10).unwrap();
     let event = plan_reminder(&commitment("commitments/taxes.md", due), &preference, now).unwrap();
@@ -139,7 +120,7 @@ async fn events_fire_once_and_failed_deliveries_retry_until_abandoned() {
     assert_eq!(flaky.delivered(), std::slice::from_ref(&event));
     assert_eq!(steady.delivered(), std::slice::from_ref(&event));
 
-    let records = store.list_reminders("alice", 10).await.unwrap();
+    let records = store.list_reminders(10).await.unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].event, event);
     let states: Vec<_> = records[0]
@@ -186,7 +167,7 @@ async fn events_fire_once_and_failed_deliveries_retry_until_abandoned() {
 #[tokio::test]
 async fn old_reminders_are_abandoned_and_forget_erases_an_entry() {
     let store = open_store().await;
-    let preference = NotificationPreference::new("alice");
+    let preference = NotificationPreference::default();
     let planned_at = Utc.with_ymd_and_hms(2027, 3, 9, 10, 0, 0).unwrap();
     let due = NaiveDate::from_ymd_opt(2027, 3, 10).unwrap();
     let event = plan_reminder(
@@ -217,12 +198,9 @@ async fn old_reminders_are_abandoned_and_forget_erases_an_entry() {
     assert_eq!(report.abandoned, 1);
     assert!(steady.delivered().is_empty());
 
-    let removed = store
-        .forget_entry(&SpaceId::new("private").unwrap(), "commitments/taxes.md")
-        .await
-        .unwrap();
+    let removed = store.forget_entry("commitments/taxes.md").await.unwrap();
     assert_eq!(removed, 1);
-    assert!(store.list_reminders("alice", 10).await.unwrap().is_empty());
+    assert!(store.list_reminders(10).await.unwrap().is_empty());
     assert!(
         store.record_event(&event, &[]).await.unwrap(),
         "a forgotten event id is free again"
@@ -271,7 +249,7 @@ async fn webhook_channel_posts_the_event_with_a_bearer_token() {
         Duration::from_secs(5),
     )
     .unwrap();
-    let preference = NotificationPreference::new("alice");
+    let preference = NotificationPreference::default();
     let now = Utc.with_ymd_and_hms(2027, 3, 10, 10, 0, 0).unwrap();
     let due = NaiveDate::from_ymd_opt(2027, 3, 10).unwrap();
     let event = plan_reminder(&commitment("commitments/taxes.md", due), &preference, now).unwrap();
@@ -286,10 +264,10 @@ async fn webhook_channel_posts_the_event_with_a_bearer_token() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].0.as_deref(), Some("Bearer hook-secret"));
     assert_eq!(requests[0].1["event"]["kind"], "due_today");
-    assert_eq!(requests[0].1["event"]["principal_id"], "alice");
+    assert!(requests[0].1["event"].get("principal_id").is_none());
     assert_eq!(
         requests[0].1["message"],
-        "Due today (2027-03-10): Title of commitments/taxes.md [private/commitments/taxes.md]"
+        "Due today (2027-03-10): Title of commitments/taxes.md [commitments/taxes.md]"
     );
 
     assert!(WebhookChannel::new("bad", "ftp://x", None, Duration::from_secs(1)).is_err());
@@ -311,8 +289,7 @@ fn notify_config_parses_channels_and_preferences() {
         kind = "webhook"
         url = "https://ntfy.example/reminders"
 
-        [[preferences]]
-        principal = "alice"
+        [preference]
         channels = ["phone"]
         lead_days = [3, 1]
         deliver_at = "08:30"
@@ -324,7 +301,7 @@ fn notify_config_parses_channels_and_preferences() {
     assert_eq!(config.delivery_settings().max_attempts, 5);
     let channels = build_channels(&config.channels).unwrap();
     assert_eq!(channels.keys().collect::<Vec<_>>(), ["journal", "phone"]);
-    assert_eq!(config.preferences[0].principal_id, "alice");
+    assert_eq!(config.preference.unwrap().lead_days.days(), [3, 1]);
 
     let duplicate: Vec<ChannelConfig> = toml::from_str::<NotifyConfig>(
         "[[channels]]\nname = \"a\"\nkind = \"log\"\n[[channels]]\nname = \"a\"\nkind = \"log\"",
@@ -348,48 +325,28 @@ async fn a_link_code_works_once_and_only_before_it_expires() {
     let now = Utc::now();
     let code = |hash: &str, lifetime_minutes: i64| NewLinkCode {
         code_hash: hash.to_owned(),
-        principal_id: "alice".to_owned(),
-        scope_json: "{\"scope\":1}".to_owned(),
         expires_at: now + chrono::Duration::minutes(lifetime_minutes),
     };
     store.create_link_code(&code("fresh", 10)).await.unwrap();
     store.create_link_code(&code("short", 1)).await.unwrap();
 
+    assert!(!store.redeem_link_code("unknown", now).await.unwrap());
+    assert!(store.redeem_link_code("fresh", now).await.unwrap());
     assert!(
-        store
-            .redeem_link_code("unknown", now)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let redeemed = store.redeem_link_code("fresh", now).await.unwrap().unwrap();
-    assert_eq!(redeemed.principal_id, "alice");
-    assert_eq!(redeemed.scope_json, "{\"scope\":1}");
-    assert!(
-        store
-            .redeem_link_code("fresh", now)
-            .await
-            .unwrap()
-            .is_none(),
+        !store.redeem_link_code("fresh", now).await.unwrap(),
         "a code works once"
     );
     let later = now + chrono::Duration::minutes(2);
     assert!(
-        store
-            .redeem_link_code("short", later)
-            .await
-            .unwrap()
-            .is_none(),
+        !store.redeem_link_code("short", later).await.unwrap(),
         "an expired code does not work"
     );
 }
 
 #[tokio::test]
-async fn moved_and_renamed_entries_keep_their_reminders() {
+async fn moved_entries_keep_their_reminders() {
     let store = open_store().await;
-    let mut preference = NotificationPreference::new("alice");
-    preference.spaces.insert(SpaceId::new("private").unwrap());
-    store.set_preference(&preference).await.unwrap();
+    let preference = NotificationPreference::default();
     let now = Utc.with_ymd_and_hms(2027, 3, 9, 10, 0, 0).unwrap();
     let due = NaiveDate::from_ymd_opt(2027, 3, 10).unwrap();
     let event = plan_reminder(&commitment("commitments/taxes.md", due), &preference, now).unwrap();
@@ -400,21 +357,13 @@ async fn moved_and_renamed_entries_keep_their_reminders() {
             .unwrap()
     );
 
-    // Moved to another space: planning there finds the reminder already sent.
-    let family = SpaceId::new("family").unwrap();
-    let private = SpaceId::new("private").unwrap();
+    // Moved to another path: planning there finds the reminder already sent.
     let moved = store
-        .move_reminders(
-            (&private, "commitments/taxes.md"),
-            (&family, "commitments/taxes.md"),
-        )
+        .move_reminders("commitments/taxes.md", "money/taxes.md")
         .await
         .unwrap();
     assert_eq!(moved, 1);
-    let mut there = commitment("commitments/taxes.md", due);
-    there.space_id = family.clone();
-    let everywhere = NotificationPreference::new("alice");
-    let again = plan_reminder(&there, &everywhere, now).unwrap();
+    let again = plan_reminder(&commitment("money/taxes.md", due), &preference, now).unwrap();
     assert!(
         !store
             .record_event(&again, &["log".to_owned()])
@@ -422,18 +371,101 @@ async fn moved_and_renamed_entries_keep_their_reminders() {
             .unwrap(),
         "not sent twice"
     );
-    let records = store.list_reminders("alice", 10).await.unwrap();
+    let records = store.list_reminders(10).await.unwrap();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].event.space_id.as_ref(), Some(&family));
+    assert_eq!(
+        records[0].event.entry_path.as_deref(),
+        Some("money/taxes.md")
+    );
     assert_eq!(records[0].deliveries.len(), 1, "the delivery moved along");
+}
 
-    // A renamed space keeps its reminders and the settings that name it.
-    let household = SpaceId::new("household").unwrap();
-    assert_eq!(store.rename_space(&family, &household).await.unwrap(), 1);
-    assert_eq!(store.rename_space(&private, &household).await.unwrap(), 0);
-    let stored = store.get_preference("alice").await.unwrap().unwrap();
-    assert!(stored.preference.spaces.contains(&household));
-    assert!(!stored.preference.spaces.contains(&private));
+#[tokio::test]
+async fn reminders_of_several_users_become_the_owner_s() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notify.turso");
+    let due = NaiveDate::from_ymd_opt(2027, 3, 10).unwrap();
+    {
+        // The tables and records an older server left behind.
+        let database = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let connection = database.connect().unwrap();
+        let mut script = String::from(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations VALUES (3, 'then'), (7, 'then'), (8, 'then');",
+        );
+        for old in [
+            include_str!("../../../migrations/0003_reminders.sql"),
+            include_str!("../../../migrations/0007_link_codes.sql"),
+            include_str!("../../../migrations/0008_set_reminders.sql"),
+        ] {
+            script.push_str(old);
+        }
+        let event = serde_json::json!({
+            "event_id": "old-id", "principal_id": "owner", "space_id": "private",
+            "entry_path": "commitments/taxes.md", "title": "Taxes", "due": "2027-03-10",
+            "kind": "upcoming", "days_until_due": 1, "slot": "before-1",
+            "scheduled_for": "2027-03-09", "created_at": "2027-03-09T10:00:00Z"
+        });
+        let reminder = serde_json::json!({
+            "reminder_id": "oven", "principal_id": "owner", "created_by": "owner",
+            "message": "Check the oven", "space_id": "private",
+            "schedule": {"repeat": "once", "at": "2027-03-09T10:00:00Z"},
+            "state": "active", "next_fire_at": "2027-03-09T10:00:00Z",
+            "created_at": "2027-03-09T09:00:00Z"
+        });
+        script.push_str(&format!(
+            "INSERT INTO notification_preferences VALUES
+                ('owner', '{{\"principal_id\":\"owner\",\"lead_days\":[2],\"spaces\":[\"private\"]}}', 'user', '2027-01-02T00:00:00Z'),
+                ('agent', '{{\"principal_id\":\"agent\",\"lead_days\":[9]}}', 'config', '2027-01-03T00:00:00Z');
+             INSERT INTO reminder_events VALUES ('old-id', 'owner', 'private', 'commitments/taxes.md', '{event}', '2027-03-09T10:00:00Z');
+             INSERT INTO reminder_deliveries VALUES ('old-id', 'log', 'delivered', 1, NULL, '2027-03-09T10:00:00Z');
+             INSERT INTO set_reminders VALUES ('oven', 'owner', '{reminder}', 'active', '2027-03-09T10:00:00Z', '2027-03-09T09:00:00Z');"
+        ));
+        for statement in script
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .split(';')
+            .map(str::trim)
+            .filter(|statement| !statement.is_empty())
+        {
+            connection.execute(statement, ()).await.unwrap();
+        }
+    }
+
+    let store = TursoNotifyStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+
+    let stored = store.get_preference().await.unwrap().unwrap();
+    assert_eq!(
+        stored.source,
+        PreferenceSource::User,
+        "the owner's own wins"
+    );
+    assert_eq!(stored.preference.lead_days.days(), [2]);
+
+    // The reminder already sent keeps its delivery and is not sent again.
+    let now = Utc.with_ymd_and_hms(2027, 3, 9, 10, 0, 0).unwrap();
+    let planned = plan_reminder(
+        &commitment("commitments/taxes.md", due),
+        &NotificationPreference::default(),
+        now,
+    )
+    .unwrap();
+    assert!(!store.record_event(&planned, &[]).await.unwrap());
+    let records = store.list_reminders(10).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].event.event_id, planned.event_id);
+    assert_eq!(records[0].deliveries[0].state, DeliveryState::Delivered);
+
+    let reminders = store.list_set_reminders(false).await.unwrap();
+    assert_eq!(reminders.len(), 1);
+    assert_eq!(reminders[0].message, "Check the oven");
 }
 
 #[tokio::test]
@@ -443,10 +475,7 @@ async fn set_reminders_fire_once_and_events_can_be_done_and_pruned() {
     let at = Utc.with_ymd_and_hms(2027, 3, 9, 10, 0, 0).unwrap();
     let reminder = ManualReminder {
         reminder_id: "oven".to_owned(),
-        principal_id: "alice".to_owned(),
-        created_by: "alice".to_owned(),
         message: "Check the oven".to_owned(),
-        space_id: None,
         entry_path: None,
         schedule: ReminderSchedule::Once { at },
         channels: Default::default(),
@@ -485,18 +514,8 @@ async fn set_reminders_fire_once_and_events_can_be_done_and_pruned() {
     finished.next_fire_at = None;
     store.put_set_reminder(&finished).await.unwrap();
     assert!(store.due_set_reminders(at).await.unwrap().is_empty());
-    assert_eq!(
-        store
-            .list_set_reminders("alice", false)
-            .await
-            .unwrap()
-            .len(),
-        0
-    );
-    assert_eq!(
-        store.list_set_reminders("alice", true).await.unwrap().len(),
-        1
-    );
+    assert_eq!(store.list_set_reminders(false).await.unwrap().len(), 0);
+    assert_eq!(store.list_set_reminders(true).await.unwrap().len(), 1);
 
     // Done: no more deliveries are owed.
     assert!(store.mark_event_done(&event.event_id, at).await.unwrap());

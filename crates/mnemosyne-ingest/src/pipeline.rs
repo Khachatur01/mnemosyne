@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
-use mnemosyne_core::{ClaimAttribution, EntryTypeCatalog, Fraction, SpaceId, seed_types};
+use mnemosyne_core::{ClaimAttribution, EntryTypeCatalog, Fraction, seed_types};
 use mnemosyne_index::{IndexStorage, SearchQuery};
 use mnemosyne_llm::prompts::{
     ExtractableType, ExtractionContext, OfferedEntry, ProposalRelation, conflict_request,
@@ -11,7 +11,7 @@ use mnemosyne_llm::prompts::{
 };
 use mnemosyne_llm::{ChatModel, LlmError, ModelRouter};
 use mnemosyne_okf::Document;
-use mnemosyne_store::{BatchOperation, EntryPath, RawArchive, SpaceRepository, StoreError};
+use mnemosyne_store::{BatchOperation, EntryPath, RawArchive, StoreError, Vault};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value as YamlValue;
 
@@ -87,14 +87,6 @@ impl Default for IngestSettings {
             min_confidence: default_min_confidence(),
         }
     }
-}
-
-/// The space a batch of proposals goes to.
-pub struct SpaceTarget<'a> {
-    pub space_id: &'a SpaceId,
-    pub repository: &'a SpaceRepository,
-    /// Private spaces use only the `private_chat` and `private_embed` routes.
-    pub private: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -222,7 +214,7 @@ pub struct IngestPipeline {
     index: Arc<dyn IndexStorage>,
     settings: RwLock<IngestSettings>,
     entry_types: RwLock<EntryTypeCatalog>,
-    space_locks: Mutex<BTreeMap<SpaceId, Arc<tokio::sync::Mutex<()>>>>,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct Neighbor {
@@ -243,7 +235,7 @@ impl IngestPipeline {
             index,
             settings: RwLock::new(settings),
             entry_types: RwLock::new(EntryTypeCatalog::new(seed_types())),
-            space_locks: Mutex::new(BTreeMap::new()),
+            write_lock: Arc::default(),
         }
     }
 
@@ -266,8 +258,7 @@ impl IngestPipeline {
             .clone()
     }
 
-    /// Swaps models, thresholds and entry types; per-space write locks stay
-    /// as they are.
+    /// Swaps models, thresholds and entry types; the write lock stays as it is.
     pub fn reconfigure(
         &self,
         router: ModelRouter,
@@ -279,32 +270,26 @@ impl IngestPipeline {
         *self.entry_types.write().expect("entry type lock poisoned") = entry_types;
     }
 
-    /// Embeds one text with the embedding model of a private or an ordinary
-    /// space, if one is routed.
-    pub async fn embed(&self, private: bool, text: &str) -> Result<Option<Vec<f32>>, IngestError> {
-        let Some(embedder) = self.router().embedder(private) else {
+    /// Embeds one text with the embedding model, if one is routed.
+    pub async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>, IngestError> {
+        let Some(embedder) = self.router().embedder() else {
             return Ok(None);
         };
         let mut vectors = embedder.embed_batch(&[text.to_owned()]).await?;
         Ok(vectors.pop())
     }
 
-    /// Serializes writers per space, so concurrent batches never pick the same
+    /// Serializes writers to the vault, so concurrent batches never pick the same
     /// inbox path or miss each other's duplicates.
-    pub fn space_lock(&self, space_id: &SpaceId) -> Arc<tokio::sync::Mutex<()>> {
-        self.space_locks
-            .lock()
-            .expect("space lock map poisoned")
-            .entry(space_id.clone())
-            .or_default()
-            .clone()
+    pub fn write_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.write_lock.clone()
     }
 
     /// Checks a source as `ingest_source` would, without a model: size,
     /// text, secrets, number of parts, an archive, extractable types and a
     /// routed model. Returns the number of parts. Lets a queue refuse a
     /// source at once instead of failing it later.
-    pub fn check_source(&self, private: bool, source: &SourceInput) -> Result<usize, IngestError> {
+    pub fn check_source(&self, source: &SourceInput) -> Result<usize, IngestError> {
         let parts = self.source_parts(source)?;
         self.raw_archive.as_ref().ok_or_else(|| {
             IngestError::NotConfigured("`raw_archive_path` is not set".to_owned())
@@ -314,7 +299,7 @@ impl IngestPipeline {
                 "no entry type may be extracted; mark one as extractable".to_owned(),
             ));
         }
-        self.router().chat_model(private)?;
+        self.router().chat_model()?;
         Ok(parts.len())
     }
 
@@ -350,7 +335,7 @@ impl IngestPipeline {
 
     pub async fn ingest_source(
         &self,
-        target: &SpaceTarget<'_>,
+        vault: &Vault,
         author: &str,
         source: SourceInput,
         options: &IngestOptions,
@@ -364,7 +349,7 @@ impl IngestPipeline {
                 "no entry type may be extracted; mark one as extractable".to_owned(),
             ));
         }
-        let model = self.router().chat_model(target.private)?;
+        let model = self.router().chat_model()?;
 
         let stored = archive.store_at(
             &source.source_kind,
@@ -386,7 +371,7 @@ impl IngestPipeline {
             commits: Vec::new(),
             stopped_after: None,
         };
-        if !options.force && space_cites_source(target.repository, &raw_source)? {
+        if !options.force && vault_cites_source(vault, &raw_source)? {
             report.already_ingested = true;
             return Ok(report);
         }
@@ -494,7 +479,7 @@ impl IngestPipeline {
             );
             let batch = self
                 .propose_batch(
-                    target,
+                    vault,
                     author,
                     proposals,
                     &commit_message,
@@ -513,7 +498,7 @@ impl IngestPipeline {
     /// the inbox in a single commit and indexes them.
     pub async fn propose_batch(
         &self,
-        target: &SpaceTarget<'_>,
+        vault: &Vault,
         author: &str,
         proposals: Vec<Proposal>,
         commit_message: &str,
@@ -523,16 +508,16 @@ impl IngestPipeline {
         if proposals.is_empty() {
             return Ok(report);
         }
-        let space_lock = self.space_lock(target.space_id);
-        let _guard = space_lock.lock().await;
+        let write_lock = self.write_lock();
+        let _guard = write_lock.lock().await;
 
         let existing: BTreeMap<EntryPath, Document> =
-            target.repository.read_all_entries()?.into_iter().collect();
+            vault.read_all_entries()?.into_iter().collect();
         let mut known_hashes: BTreeMap<String, EntryPath> = existing
             .iter()
             .map(|(path, document)| (document_content_hash(document), path.clone()))
             .collect();
-        let judge = self.router().chat_model(target.private).ok();
+        let judge = self.router().chat_model().ok();
 
         let mut reserved_paths = BTreeSet::new();
         let mut operations = Vec::new();
@@ -552,10 +537,7 @@ impl IngestPipeline {
             }
 
             // Without a vector the proposal still gets exact and lexical checks.
-            let embedding = match self
-                .embed(target.private, &proposal.embedding_input())
-                .await
-            {
+            let embedding = match self.embed(&proposal.embedding_input()).await {
                 Ok(embedding) => embedding,
                 Err(error) => {
                     report.warnings.push(format!(
@@ -566,7 +548,7 @@ impl IngestPipeline {
                 }
             };
             let neighbors = self
-                .neighbors(target.space_id, &proposal.title, embedding.as_deref())
+                .neighbors(&proposal.title, embedding.as_deref())
                 .await?;
             let same_type_match = neighbors.iter().find(|neighbor| {
                 neighbor.similarity.is_some_and(|similarity| {
@@ -635,7 +617,7 @@ impl IngestPipeline {
                 &proposal.title,
                 proposal.target_path.as_deref(),
             )?;
-            let inbox_path = allocate_inbox_path(target.repository, &target_path, &reserved_paths)?;
+            let inbox_path = allocate_inbox_path(vault, &target_path, &reserved_paths)?;
             reserved_paths.insert(inbox_path.clone());
 
             let mut document = proposal.to_inbox_document(author, target_path.as_str());
@@ -681,12 +663,12 @@ impl IngestPipeline {
             written.push((inbox_path, document, embedding));
         }
 
-        if let Some(commit_id) = target.repository.apply_batch(&operations, commit_message)? {
+        if let Some(commit_id) = vault.apply_batch(&operations, commit_message)? {
             report.commit = Some(commit_id.to_string());
         }
         for (path, document, embedding) in &written {
             self.index
-                .index_entry(target.space_id, path, document, embedding.as_deref())
+                .index_entry(path, document, embedding.as_deref())
                 .await?;
         }
         Ok(report)
@@ -699,16 +681,16 @@ impl IngestPipeline {
     /// duplicate is recorded as `refines`, so review can merge it.
     pub async fn check_conflicts(
         &self,
-        target: &SpaceTarget<'_>,
+        vault: &Vault,
         inbox_path: &EntryPath,
     ) -> Result<Option<CheckedRelation>, IngestError> {
-        // The judge can take minutes on slow hardware, so the space is not
+        // The judge can take minutes on slow hardware, so the vault is not
         // held while it thinks: read under the lock, judge without it, and
         // write only if the proposal still waits for its check.
-        let space_lock = self.space_lock(target.space_id);
+        let write_lock = self.write_lock();
         let mut existing: BTreeMap<EntryPath, Document> = {
-            let _guard = space_lock.lock().await;
-            target.repository.read_all_entries()?.into_iter().collect()
+            let _guard = write_lock.lock().await;
+            vault.read_all_entries()?.into_iter().collect()
         };
         let Some(pending) = existing.remove(inbox_path) else {
             return Ok(None);
@@ -718,13 +700,11 @@ impl IngestPipeline {
         }
         let title = pending.frontmatter.title.clone().unwrap_or_default();
         let embedding = self
-            .embed(target.private, &format!("{title}\n\n{}", pending.body))
+            .embed(&format!("{title}\n\n{}", pending.body))
             .await
             .ok()
             .flatten();
-        let neighbors = self
-            .neighbors(target.space_id, &title, embedding.as_deref())
-            .await?;
+        let neighbors = self.neighbors(&title, embedding.as_deref()).await?;
         let offered: Vec<(&EntryPath, &Document)> = neighbors
             .iter()
             .filter_map(|neighbor| {
@@ -736,7 +716,7 @@ impl IngestPipeline {
             })
             .take(self.settings().max_neighbors)
             .collect();
-        let relation = match (self.router().chat_model(target.private), offered.is_empty()) {
+        let relation = match (self.router().chat_model(), offered.is_empty()) {
             (Ok(judge), false) => {
                 let proposal = OfferedEntry {
                     entry_type: &pending.frontmatter.entry_type,
@@ -757,9 +737,9 @@ impl IngestPipeline {
             _ => CheckedRelation::Unrelated,
         };
 
-        let _guard = space_lock.lock().await;
+        let _guard = write_lock.lock().await;
         // Reviewed, moved or checked while the judge was thinking.
-        let mut document = match target.repository.read(inbox_path) {
+        let mut document = match vault.read(inbox_path) {
             Ok(document) => document,
             Err(StoreError::NotFound(_)) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -787,13 +767,13 @@ impl IngestPipeline {
                 format!("adds to `{path}`")
             }
         };
-        target.repository.write(
+        vault.write(
             inbox_path,
             &document,
             &format!("Conflict check for `{inbox_path}`: {summary}"),
         )?;
         self.index
-            .index_entry(target.space_id, inbox_path, &document, embedding.as_deref())
+            .index_entry(inbox_path, &document, embedding.as_deref())
             .await?;
         Ok(Some(relation))
     }
@@ -802,11 +782,10 @@ impl IngestPipeline {
     /// otherwise by strong lexical overlap with the title.
     async fn neighbors(
         &self,
-        space_id: &SpaceId,
         title: &str,
         embedding: Option<&[f32]>,
     ) -> Result<Vec<Neighbor>, IngestError> {
-        let mut query = SearchQuery::new(vec![space_id.clone()], "", Utc::now().date_naive());
+        let mut query = SearchQuery::new("", Utc::now().date_naive());
         query.include_inbox = true;
         query.limit = self.settings().max_neighbors.max(1) * 3;
         match embedding {
@@ -867,7 +846,7 @@ async fn judge_proposal<'a>(
     Ok((verdict.relation, path))
 }
 
-fn space_cites_source(repository: &SpaceRepository, source: &str) -> Result<bool, IngestError> {
+fn vault_cites_source(repository: &Vault, source: &str) -> Result<bool, IngestError> {
     Ok(repository.read_all_entries()?.iter().any(|(_, document)| {
         document
             .frontmatter

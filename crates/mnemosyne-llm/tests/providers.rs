@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
-use mnemosyne_llm::{ChatRequest, LlmConfig, LlmError, LlmTask, ModelRouter};
+use mnemosyne_llm::{ChatRequest, LlmConfig, LlmError, ModelRouter};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -103,7 +103,7 @@ effort = "medium"
     )))
     .unwrap();
 
-    let model = router.chat_model(false).unwrap();
+    let model = router.chat_model().unwrap();
     assert_eq!(model.describe(), "claude/claude-opus-5-5");
     let response = model.complete(&extraction_request()).await.unwrap();
     assert_eq!(response.text, "{\"items\": []}");
@@ -151,7 +151,7 @@ model = "claude-haiku-5-5"
         key_file.display()
     )))
     .unwrap();
-    let model = router.chat_model(false).unwrap();
+    let model = router.chat_model().unwrap();
     assert!(matches!(
         model.complete(&extraction_request()).await,
         Err(LlmError::Refusal { .. })
@@ -201,17 +201,14 @@ model = "nomic-embed-text"
     )))
     .unwrap();
 
-    let chat = router.chat_model(true).unwrap();
+    let chat = router.chat_model().unwrap();
     assert_eq!(
         chat.complete(&extraction_request()).await.unwrap().model,
-        "qwen3"
+        "qwen3",
+        "a route saved as `private_chat` reads as `chat`"
     );
-    assert!(matches!(
-        router.chat_model(false),
-        Err(LlmError::Unrouted(LlmTask::Chat))
-    ));
 
-    let embedder = router.embedder(false).unwrap();
+    let embedder = router.embedder().unwrap();
     let vectors = embedder
         .embed_batch(&["first".to_owned(), "second".to_owned()])
         .await
@@ -323,7 +320,7 @@ model = "local"
     )))
     .unwrap();
     let error = router
-        .chat_model(false)
+        .chat_model()
         .unwrap()
         .complete(&extraction_request())
         .await
@@ -364,7 +361,7 @@ async fn without_a_timeout_a_slow_answer_is_awaited() {
     assert_eq!(config.providers["slow"].timeout_seconds, None);
     let response = ModelRouter::from_config(&config)
         .unwrap()
-        .chat_model(false)
+        .chat_model()
         .unwrap()
         .complete(&extraction_request())
         .await

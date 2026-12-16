@@ -10,60 +10,30 @@ use crate::error::LlmError;
 pub type LlmFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, LlmError>> + Send + 'a>>;
 
 /// A model route. Chat models read text (extraction, duplicate and conflict
-/// checks); embedding models turn text into vectors. Spaces marked private
-/// use only the `private_*` routes, so their text stays with the models
-/// chosen for it.
+/// checks, merge drafts); embedding models turn text into vectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmTask {
-    /// Reads text from ordinary spaces. (Was `extract`.)
-    #[serde(alias = "extract")]
+    /// Reads text. (Was `extract`; `private_chat` and `sensitive` were its
+    /// variant for private spaces.)
+    #[serde(alias = "extract", alias = "private_chat", alias = "sensitive")]
     Chat,
-    /// Reads text from private spaces. (Was `sensitive`.)
-    #[serde(alias = "sensitive")]
-    PrivateChat,
-    /// Vectors for ordinary spaces: search by meaning, near duplicates.
+    /// Vectors: search by meaning, near duplicates. (Was also `private_embed`.)
+    #[serde(alias = "private_embed")]
     Embed,
-    /// Vectors for private spaces.
-    PrivateEmbed,
 }
 
 impl LlmTask {
-    pub const ALL: [Self; 4] = [
-        Self::Chat,
-        Self::PrivateChat,
-        Self::Embed,
-        Self::PrivateEmbed,
-    ];
-
-    /// The chat route for text from a private or an ordinary space.
-    pub fn chat(private: bool) -> Self {
-        if private {
-            Self::PrivateChat
-        } else {
-            Self::Chat
-        }
-    }
-
-    /// The embedding route for a private or an ordinary space.
-    pub fn embed(private: bool) -> Self {
-        if private {
-            Self::PrivateEmbed
-        } else {
-            Self::Embed
-        }
-    }
+    pub const ALL: [Self; 2] = [Self::Chat, Self::Embed];
 
     pub fn is_embed(self) -> bool {
-        matches!(self, Self::Embed | Self::PrivateEmbed)
+        self == Self::Embed
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
-            Self::PrivateChat => "private_chat",
             Self::Embed => "embed",
-            Self::PrivateEmbed => "private_embed",
         }
     }
 }

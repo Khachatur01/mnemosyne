@@ -1,5 +1,5 @@
-//! Rebuildable Turso-backed search, vector, and link-graph index over OKF
-//! space repositories, isolated behind the [`IndexStorage`] trait.
+//! Rebuildable Turso-backed search, vector, and link-graph index over the OKF
+//! vault repository, isolated behind the [`IndexStorage`] trait.
 
 mod error;
 mod model;
@@ -10,7 +10,7 @@ mod turso_backend;
 pub use error::IndexError;
 pub use model::{
     BoxFuture, GraphEntry, GraphLink, IncomingLink, IndexStorage, LinkNeighborhood, SearchHit,
-    SearchQuery, SpaceGraph, SpaceWatermark, TextEmbedder,
+    SearchQuery, TextEmbedder, VaultGraph, Watermark,
 };
 pub use ranking::ScoreBreakdown;
 pub use tokenizer::{normalize_link_target, tokenize};

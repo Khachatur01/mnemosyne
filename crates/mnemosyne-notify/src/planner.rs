@@ -1,6 +1,5 @@
 use chrono::{DateTime, Days, Duration, LocalResult, NaiveDate, SecondsFormat, TimeZone, Utc};
 use chrono_tz::Tz;
-use mnemosyne_core::SpaceId;
 use sha2::{Digest, Sha256};
 
 use crate::model::{
@@ -8,11 +7,11 @@ use crate::model::{
     ScheduledEntry,
 };
 
-/// Plans the reminder one recipient is owed about one commitment at `now`.
+/// Plans the reminder the owner is owed about one commitment at `now`.
 ///
 /// Each preference defines reminder slots (lead days before the due date, the
 /// due date, then overdue repeats), and each slot is ready from `deliver_at` on
-/// its local date in the recipient's timezone. The latest ready slot wins:
+/// its local date in the owner's timezone. The latest ready slot wins:
 /// after downtime only the most recent reminder goes out, not a backlog. The
 /// event id is stable per slot, so the caller's event log makes it fire once.
 pub fn plan_reminder(
@@ -20,7 +19,7 @@ pub fn plan_reminder(
     preference: &NotificationPreference,
     now: DateTime<Utc>,
 ) -> Option<ReminderEvent> {
-    if !preference.enabled || !preference.covers_space(&commitment.space_id) {
+    if !preference.enabled {
         return None;
     }
     let local_now = now.with_timezone(&preference.timezone);
@@ -39,9 +38,7 @@ pub fn plan_reminder(
     };
 
     Some(ReminderEvent {
-        event_id: reminder_event_id(commitment, &preference.principal_id, &slot),
-        principal_id: preference.principal_id.clone(),
-        space_id: Some(commitment.space_id.clone()),
+        event_id: reminder_event_id_for(&commitment.entry_path, due, &slot),
         entry_path: Some(commitment.entry_path.clone()),
         title: commitment.title.clone(),
         due: Some(due),
@@ -87,7 +84,7 @@ pub fn plan_scheduled(
     now: DateTime<Utc>,
     max_age: Duration,
 ) -> Option<ReminderEvent> {
-    if !preference.enabled || !preference.covers_space(&entry.space_id) {
+    if !preference.enabled {
         return None;
     }
     let fired = entry
@@ -99,8 +96,6 @@ pub fn plan_scheduled(
     }
     let mut event = ReminderEvent {
         event_id: String::new(),
-        principal_id: preference.principal_id.clone(),
-        space_id: Some(entry.space_id.clone()),
         entry_path: Some(entry.entry_path.clone()),
         title: entry.title.clone(),
         due: None,
@@ -136,8 +131,6 @@ pub fn manual_event(
 ) -> ReminderEvent {
     let mut event = ReminderEvent {
         event_id: String::new(),
-        principal_id: reminder.principal_id.clone(),
-        space_id: reminder.space_id.clone(),
         entry_path: reminder.entry_path.clone(),
         title: reminder.message.clone(),
         due: None,
@@ -152,18 +145,6 @@ pub fn manual_event(
     };
     event.event_id = event_id(&event);
     event
-}
-
-/// True when a commitment's `assignee` names this principal (by id or display
-/// name, ignoring case), or when it has no assignee.
-pub fn assignee_matches(assignee: Option<&str>, principal_id: &str, display_name: &str) -> bool {
-    match assignee.map(str::trim).filter(|name| !name.is_empty()) {
-        None => true,
-        Some(name) => {
-            name.eq_ignore_ascii_case(principal_id)
-                || name.to_lowercase() == display_name.trim().to_lowercase()
-        }
-    }
 }
 
 fn before_or_on_due_slot(
@@ -206,55 +187,24 @@ fn overdue_slot(
     Some((slot_date, format!("overdue-{repeat_number}")))
 }
 
-fn reminder_event_id(commitment: &CommitmentDue, principal_id: &str, slot: &str) -> String {
-    reminder_event_id_for(
-        principal_id,
-        &commitment.space_id,
-        commitment.entry_path.as_str(),
-        commitment.due,
-        slot,
-    )
-}
-
 /// The id an event has for what it is about: the same planned reminder
 /// always gets the same id, so it is recorded once.
 pub fn event_id(event: &ReminderEvent) -> String {
-    let space = event.space_id.as_ref().map_or("", SpaceId::as_str);
     let path = event.entry_path.as_deref().unwrap_or_default();
     match (&event.kind, event.due) {
         (ReminderKind::Manual { reminder_id }, _) => {
-            hash_parts(&[&event.principal_id, "manual", reminder_id, &event.slot])
+            hash_parts(&["manual", reminder_id, &event.slot])
         }
-        (ReminderKind::Scheduled, _) => {
-            hash_parts(&[&event.principal_id, space, path, "schedule", &event.slot])
-        }
-        (_, Some(due)) => hash_parts(&[
-            &event.principal_id,
-            space,
-            path,
-            &due.to_string(),
-            &event.slot,
-        ]),
-        (_, None) => hash_parts(&[&event.principal_id, space, path, &event.slot]),
+        (ReminderKind::Scheduled, _) => hash_parts(&[path, "schedule", &event.slot]),
+        (_, Some(due)) => reminder_event_id_for(path, due, &event.slot),
+        (_, None) => hash_parts(&[path, &event.slot]),
     }
 }
 
-/// The id of the reminder for one recipient, entry, due date and slot. An
-/// entry that moves keeps its reminders by having them re-keyed with this.
-pub fn reminder_event_id_for(
-    principal_id: &str,
-    space_id: &SpaceId,
-    entry_path: &str,
-    due: NaiveDate,
-    slot: &str,
-) -> String {
-    hash_parts(&[
-        principal_id,
-        space_id.as_str(),
-        entry_path,
-        &due.to_string(),
-        slot,
-    ])
+/// The id of the reminder for one entry, due date and slot. An entry that
+/// moves keeps its reminders by having them re-keyed with this.
+pub fn reminder_event_id_for(entry_path: &str, due: NaiveDate, slot: &str) -> String {
+    hash_parts(&[entry_path, &due.to_string(), slot])
 }
 
 fn hash_parts(parts: &[&str]) -> String {
@@ -273,18 +223,15 @@ fn hash_parts(parts: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
-    use mnemosyne_core::SpaceId;
 
     use super::*;
     use crate::model::{DeliveryTime, LeadDays};
 
     fn commitment(due: NaiveDate) -> CommitmentDue {
         CommitmentDue {
-            space_id: SpaceId::new("private").unwrap(),
             entry_path: "commitments/taxes.md".to_owned(),
             title: "File taxes".to_owned(),
             due,
-            assignee: None,
         }
     }
 
@@ -299,7 +246,7 @@ mod tests {
     fn preference() -> NotificationPreference {
         NotificationPreference {
             lead_days: LeadDays::new([3, 1]).unwrap(),
-            ..NotificationPreference::new("alice")
+            ..NotificationPreference::default()
         }
     }
 
@@ -355,12 +302,6 @@ mod tests {
             moved.event_id, first.event_id,
             "a new due date starts a new series"
         );
-        let other_user = NotificationPreference {
-            principal_id: "bob".to_owned(),
-            ..preference.clone()
-        };
-        let for_bob = plan_reminder(&commitment(date(3, 10)), &other_user, utc(3, 7, 9)).unwrap();
-        assert_ne!(for_bob.event_id, first.event_id);
     }
 
     #[test]
@@ -430,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn lead_day_zero_disabled_preferences_and_space_filter() {
+    fn lead_day_zero_and_disabled_preferences() {
         let lead_zero_only = NotificationPreference {
             lead_days: LeadDays::new([]).unwrap(),
             remind_on_due_date: true,
@@ -447,25 +388,6 @@ mod tests {
             ..preference()
         };
         assert_eq!(slot_at(utc(3, 10, 12), &disabled), None);
-
-        let other_space = NotificationPreference {
-            spaces: [SpaceId::new("team").unwrap()].into(),
-            ..preference()
-        };
-        assert_eq!(slot_at(utc(3, 10, 12), &other_space), None);
-    }
-
-    #[test]
-    fn assignee_matching() {
-        assert!(assignee_matches(None, "alice", "Alice"));
-        assert!(assignee_matches(Some(" "), "alice", "Alice"));
-        assert!(assignee_matches(Some("ALICE"), "alice", "Alice Smith"));
-        assert!(assignee_matches(
-            Some("alice smith"),
-            "alice",
-            "Alice Smith"
-        ));
-        assert!(!assignee_matches(Some("bob"), "alice", "Alice"));
     }
 }
 
@@ -478,9 +400,11 @@ mod delivery_time_tests {
 
     #[test]
     fn the_next_delivery_time_is_today_until_it_passes() {
-        let mut preference = NotificationPreference::new("alice");
-        preference.timezone = "Asia/Yerevan".parse().unwrap();
-        preference.deliver_at = "09:00".parse::<DeliveryTime>().unwrap();
+        let preference = NotificationPreference {
+            timezone: "Asia/Yerevan".parse().unwrap(),
+            deliver_at: "09:00".parse::<DeliveryTime>().unwrap(),
+            ..NotificationPreference::default()
+        };
         // 04:00 UTC is 08:00 in Yerevan: today at 09:00 local (05:00 UTC).
         let morning = Utc.with_ymd_and_hms(2026, 12, 16, 4, 0, 0).unwrap();
         assert_eq!(

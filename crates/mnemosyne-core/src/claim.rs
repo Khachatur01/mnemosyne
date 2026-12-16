@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ClaimAttribution {
-    /// Explicitly stated or written by the space owner.
+    /// Explicitly stated or written by the owner.
     StatedByOwner,
     /// Explicitly stated by another person (colleague, family member, contact).
     StatedByOther,

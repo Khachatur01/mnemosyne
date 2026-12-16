@@ -1,33 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::Path;
 
 use chrono::NaiveDate;
-use mnemosyne_core::{LifecycleStatus, SpaceId};
+use mnemosyne_core::LifecycleStatus;
 use mnemosyne_okf::{Document, extract_links};
-use mnemosyne_store::{EntryPath, SpaceRepository};
+use mnemosyne_store::{EntryPath, Vault};
 use tokio::sync::Mutex;
 use turso::{Builder, Connection, Database, Value};
 
 use crate::error::IndexError;
 use crate::model::{
     BoxFuture, GraphEntry, GraphLink, IncomingLink, IndexStorage, LinkNeighborhood, SearchHit,
-    SearchQuery, SpaceGraph, SpaceWatermark, TextEmbedder,
+    SearchQuery, TextEmbedder, VaultGraph, Watermark,
 };
 use crate::ranking::{
     bm25_term_score, combine_hybrid_score, cosine_similarity, decode_vector_le, encode_vector_le,
 };
 use crate::tokenizer::{build_snippet, normalize_link_target, tokenize, weighted_term_frequencies};
 
-const MIGRATIONS: &[(i64, &str)] = &[
-    (
-        1,
-        include_str!("../../../migrations/0001_initial_index.sql"),
-    ),
-    (
-        11,
-        include_str!("../../../migrations/0011_merged_into_index.sql"),
-    ),
-];
+/// Versions 1 and 11 indexed several spaces; 12 replaces them.
+const MIGRATIONS: &[(i64, &str)] = &[(
+    12,
+    include_str!("../../../migrations/0012_single_vault_index.sql"),
+)];
 
 /// The frontmatter field an archived, merged proposal names its target in.
 const MERGED_INTO_KEY: &str = "merged_into";
@@ -106,12 +102,11 @@ impl TursoIndex {
 
     async fn upsert_entry_locked(
         connection: &Connection,
-        space_id: &SpaceId,
         path: &EntryPath,
         document: &Document,
         embedding: Option<&[f32]>,
     ) -> Result<(), IndexError> {
-        Self::delete_entry_locked(connection, space_id, path).await?;
+        Self::delete_entry_locked(connection, path).await?;
 
         let frontmatter = &document.frontmatter;
         let status = frontmatter
@@ -134,11 +129,10 @@ impl TursoIndex {
         connection
             .execute(
                 "INSERT INTO entries (
-                    space_id, entry_path, entry_type, title, status,
+                    entry_path, entry_type, title, status,
                     stale_after, author, sources_json, body, token_count, merged_into
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 [
-                    Value::Text(space_id.as_str().to_owned()),
                     Value::Text(path.as_str().to_owned()),
                     Value::Text(frontmatter.entry_type.clone()),
                     optional_text(frontmatter.title.as_deref()),
@@ -156,10 +150,9 @@ impl TursoIndex {
         for (term, weighted_frequency) in term_frequencies {
             connection
                 .execute(
-                    "INSERT INTO entry_terms (space_id, term, entry_path, weighted_frequency)
-                     VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO entry_terms (term, entry_path, weighted_frequency)
+                     VALUES (?1, ?2, ?3)",
                     [
-                        Value::Text(space_id.as_str().to_owned()),
                         Value::Text(term),
                         Value::Text(path.as_str().to_owned()),
                         Value::Real(weighted_frequency),
@@ -173,10 +166,9 @@ impl TursoIndex {
             connection
                 .execute(
                     "INSERT INTO entry_links (
-                        space_id, source_path, raw_target, normalized_target, position
-                    ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        source_path, raw_target, normalized_target, position
+                    ) VALUES (?1, ?2, ?3, ?4)",
                     [
-                        Value::Text(space_id.as_str().to_owned()),
                         Value::Text(path.as_str().to_owned()),
                         Value::Text(raw_target),
                         Value::Text(normalized),
@@ -191,10 +183,9 @@ impl TursoIndex {
         {
             connection
                 .execute(
-                    "INSERT INTO entry_embeddings (space_id, entry_path, dimensions, vector_le)
-                     VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO entry_embeddings (entry_path, dimensions, vector_le)
+                     VALUES (?1, ?2, ?3)",
                     [
-                        Value::Text(space_id.as_str().to_owned()),
                         Value::Text(path.as_str().to_owned()),
                         Value::Integer(vector.len() as i64),
                         Value::Blob(encode_vector_le(vector)),
@@ -208,200 +199,140 @@ impl TursoIndex {
 
     async fn delete_entry_locked(
         connection: &Connection,
-        space_id: &SpaceId,
         path: &EntryPath,
     ) -> Result<(), IndexError> {
-        let params = || {
-            [
-                Value::Text(space_id.as_str().to_owned()),
-                Value::Text(path.as_str().to_owned()),
-            ]
-        };
+        let params = || [Value::Text(path.as_str().to_owned())];
+        connection
+            .execute("DELETE FROM entry_terms WHERE entry_path = ?1", params())
+            .await?;
+        connection
+            .execute("DELETE FROM entry_links WHERE source_path = ?1", params())
+            .await?;
         connection
             .execute(
-                "DELETE FROM entry_terms WHERE space_id = ?1 AND entry_path = ?2",
+                "DELETE FROM entry_embeddings WHERE entry_path = ?1",
                 params(),
             )
             .await?;
         connection
-            .execute(
-                "DELETE FROM entry_links WHERE space_id = ?1 AND source_path = ?2",
-                params(),
-            )
-            .await?;
-        connection
-            .execute(
-                "DELETE FROM entry_embeddings WHERE space_id = ?1 AND entry_path = ?2",
-                params(),
-            )
-            .await?;
-        connection
-            .execute(
-                "DELETE FROM entries WHERE space_id = ?1 AND entry_path = ?2",
-                params(),
-            )
+            .execute("DELETE FROM entries WHERE entry_path = ?1", params())
             .await?;
         Ok(())
     }
 
-    async fn purge_space_locked(
-        connection: &Connection,
-        space_id: &SpaceId,
-    ) -> Result<(), IndexError> {
-        let param = || [Value::Text(space_id.as_str().to_owned())];
-        connection
-            .execute("DELETE FROM entry_terms WHERE space_id = ?1", param())
-            .await?;
-        connection
-            .execute("DELETE FROM entry_links WHERE space_id = ?1", param())
-            .await?;
-        connection
-            .execute("DELETE FROM entry_embeddings WHERE space_id = ?1", param())
-            .await?;
-        connection
-            .execute("DELETE FROM entries WHERE space_id = ?1", param())
-            .await?;
-        connection
-            .execute("DELETE FROM space_watermarks WHERE space_id = ?1", param())
-            .await?;
+    async fn purge_locked(connection: &Connection) -> Result<(), IndexError> {
+        for table in [
+            "entry_terms",
+            "entry_links",
+            "entry_embeddings",
+            "entries",
+            "vault_watermark",
+        ] {
+            connection
+                .execute(&format!("DELETE FROM {table}"), ())
+                .await?;
+        }
         Ok(())
     }
 
     async fn search_inner(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError> {
-        if query.allowed_spaces.is_empty() || query.limit == 0 {
+        if query.limit == 0 {
             return Ok(Vec::new());
         }
 
-        let unique_spaces: BTreeSet<SpaceId> = query.allowed_spaces.iter().cloned().collect();
         let query_terms: BTreeSet<String> = tokenize(&query.text).into_iter().collect();
         let has_lexical_terms = !query_terms.is_empty();
-        fn usable(vector: &Option<Vec<f32>>) -> Option<&[f32]> {
-            vector.as_deref().filter(|vector| !vector.is_empty())
-        }
-        let query_vector = usable(&query.query_embedding);
-        let private_query_vector = usable(&query.private_query_embedding);
-        let has_query_vector = query_vector.is_some() || private_query_vector.is_some();
+        let query_vector = query
+            .query_embedding
+            .as_deref()
+            .filter(|vector| !vector.is_empty());
+        let has_query_vector = query_vector.is_some();
 
         let connection = self.connection.lock().await;
 
-        let mut total_docs = 0usize;
-        let mut total_tokens = 0usize;
-        for space_id in &unique_spaces {
-            let mut rows = connection
-                .query(
-                    "SELECT COUNT(*), COALESCE(SUM(token_count), 0)
-                     FROM entries WHERE space_id = ?1",
-                    [Value::Text(space_id.as_str().to_owned())],
-                )
-                .await?;
-            if let Some(row) = rows.next().await? {
-                let count: i64 = row.get(0)?;
-                let sum_tokens: i64 = row.get(1)?;
-                total_docs += count.max(0) as usize;
-                total_tokens += sum_tokens.max(0) as usize;
-            }
-        }
-
+        let mut rows = connection
+            .query(
+                "SELECT COUNT(*), COALESCE(SUM(token_count), 0) FROM entries",
+                (),
+            )
+            .await?;
+        let (total_docs, total_tokens) = match rows.next().await? {
+            Some(row) => (
+                row.get::<i64>(0)?.max(0) as usize,
+                row.get::<i64>(1)?.max(0) as usize,
+            ),
+            None => (0, 0),
+        };
         if total_docs == 0 {
             return Ok(Vec::new());
         }
         let average_doc_tokens = (total_tokens as f64 / total_docs as f64).max(1.0);
 
-        // Term -> Vec<(SpaceId, path_str, weighted_frequency)>
-        let mut postings_by_term: BTreeMap<String, Vec<(SpaceId, String, f64)>> = BTreeMap::new();
+        // Term -> Vec<(path, weighted_frequency)>
+        let mut postings_by_term: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
         for term in &query_terms {
+            let mut rows = connection
+                .query(
+                    "SELECT entry_path, weighted_frequency FROM entry_terms WHERE term = ?1",
+                    [Value::Text(term.clone())],
+                )
+                .await?;
             let mut postings = Vec::new();
-            for space_id in &unique_spaces {
-                let mut rows = connection
-                    .query(
-                        "SELECT entry_path, weighted_frequency
-                         FROM entry_terms WHERE space_id = ?1 AND term = ?2",
-                        [
-                            Value::Text(space_id.as_str().to_owned()),
-                            Value::Text(term.clone()),
-                        ],
-                    )
-                    .await?;
-                while let Some(row) = rows.next().await? {
-                    let path_text: String = row.get(0)?;
-                    let frequency: f64 = row.get(1)?;
-                    postings.push((space_id.clone(), path_text, frequency));
-                }
+            while let Some(row) = rows.next().await? {
+                postings.push((row.get::<String>(0)?, row.get::<f64>(1)?));
             }
             postings_by_term.insert(term.clone(), postings);
         }
 
-        let mut vector_scores: BTreeMap<(SpaceId, String), f64> = BTreeMap::new();
-        for space_id in &unique_spaces {
-            // Vectors of a private space come from the private model.
-            let space_vector = if query.private_spaces.contains(space_id) {
-                &private_query_vector
-            } else {
-                &query_vector
-            };
-            if let Some(target_vector) = *space_vector {
-                let mut rows = connection
-                    .query(
-                        "SELECT entry_path, vector_le
-                         FROM entry_embeddings WHERE space_id = ?1",
-                        [Value::Text(space_id.as_str().to_owned())],
-                    )
-                    .await?;
-                while let Some(row) = rows.next().await? {
-                    let path_text: String = row.get(0)?;
-                    let raw_blob: Vec<u8> = row.get(1)?;
-                    let stored_vector = decode_vector_le(&raw_blob)?;
-                    if let Some(similarity) = cosine_similarity(target_vector, &stored_vector)
-                        && similarity > 0.0
-                    {
-                        vector_scores.insert((space_id.clone(), path_text), similarity);
-                    }
+        let mut vector_scores: BTreeMap<String, f64> = BTreeMap::new();
+        if let Some(target_vector) = query_vector {
+            let mut rows = connection
+                .query("SELECT entry_path, vector_le FROM entry_embeddings", ())
+                .await?;
+            while let Some(row) = rows.next().await? {
+                let path_text: String = row.get(0)?;
+                let raw_blob: Vec<u8> = row.get(1)?;
+                let stored_vector = decode_vector_le(&raw_blob)?;
+                if let Some(similarity) = cosine_similarity(target_vector, &stored_vector)
+                    && similarity > 0.0
+                {
+                    vector_scores.insert(path_text, similarity);
                 }
             }
         }
 
-        // Load entry metadata across allowed spaces and score eligible candidates.
-        let mut stored_entries: BTreeMap<(SpaceId, String), StoredEntryRow> = BTreeMap::new();
-        for space_id in &unique_spaces {
-            let mut rows = connection
-                .query(
-                    "SELECT entry_path, entry_type, title, status, stale_after, body, token_count
-                     FROM entries WHERE space_id = ?1",
-                    [Value::Text(space_id.as_str().to_owned())],
-                )
-                .await?;
-            while let Some(row) = rows.next().await? {
-                let path_text: String = row.get(0)?;
-                let entry_type: String = row.get(1)?;
-                let title: Option<String> = row.get(2)?;
-                let status: String = row.get(3)?;
-                let stale_after_raw: Option<String> = row.get(4)?;
-                let body: String = row.get(5)?;
-                let token_count: i64 = row.get(6)?;
-                let stale_after = stale_after_raw
-                    .as_deref()
-                    .and_then(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok());
-
-                stored_entries.insert(
-                    (space_id.clone(), path_text),
-                    StoredEntryRow {
-                        entry_type,
-                        title,
-                        status,
-                        stale_after,
-                        body,
-                        token_count: token_count.max(1) as usize,
-                    },
-                );
-            }
+        let mut stored_entries: BTreeMap<String, StoredEntryRow> = BTreeMap::new();
+        let mut rows = connection
+            .query(
+                "SELECT entry_path, entry_type, title, status, stale_after, body, token_count
+                 FROM entries",
+                (),
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            let path_text: String = row.get(0)?;
+            let stale_after_raw: Option<String> = row.get(4)?;
+            let token_count: i64 = row.get(6)?;
+            stored_entries.insert(
+                path_text,
+                StoredEntryRow {
+                    entry_type: row.get(1)?,
+                    title: row.get(2)?,
+                    status: row.get(3)?,
+                    stale_after: stale_after_raw
+                        .as_deref()
+                        .and_then(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()),
+                    body: row.get(5)?,
+                    token_count: token_count.max(1) as usize,
+                },
+            );
         }
 
-        let mut raw_bm25_scores: BTreeMap<(SpaceId, String), f64> = BTreeMap::new();
+        let mut raw_bm25_scores: BTreeMap<String, f64> = BTreeMap::new();
         for postings in postings_by_term.values() {
             let matching_docs = postings.len();
-            for (space_id, path_text, weighted_frequency) in postings {
-                let key = (space_id.clone(), path_text.clone());
-                if let Some(entry_row) = stored_entries.get(&key) {
+            for (path_text, weighted_frequency) in postings {
+                if let Some(entry_row) = stored_entries.get(path_text) {
                     let contribution = bm25_term_score(
                         *weighted_frequency,
                         entry_row.token_count,
@@ -409,13 +340,13 @@ impl TursoIndex {
                         total_docs,
                         matching_docs,
                     );
-                    *raw_bm25_scores.entry(key).or_insert(0.0) += contribution;
+                    *raw_bm25_scores.entry(path_text.clone()).or_insert(0.0) += contribution;
                 }
             }
         }
 
         let mut hits = Vec::new();
-        for ((space_id, path_text), entry_row) in stored_entries {
+        for (path_text, entry_row) in stored_entries {
             if entry_row.status == "inbox" && !query.include_inbox {
                 continue;
             }
@@ -431,9 +362,8 @@ impl TursoIndex {
                 continue;
             }
 
-            let key = (space_id, path_text);
-            let raw_bm25 = raw_bm25_scores.get(&key).copied().unwrap_or(0.0);
-            let vector_similarity = vector_scores.get(&key).copied();
+            let raw_bm25 = raw_bm25_scores.get(&path_text).copied().unwrap_or(0.0);
+            let vector_similarity = vector_scores.get(&path_text).copied();
 
             let matched = match (has_lexical_terms, has_query_vector) {
                 (true, false) => raw_bm25 > 0.0,
@@ -445,8 +375,6 @@ impl TursoIndex {
                 continue;
             }
 
-            let (space_id, path_text) = key;
-            let entry_path = EntryPath::new(&path_text)?;
             let breakdown = combine_hybrid_score(
                 raw_bm25,
                 has_lexical_terms,
@@ -456,10 +384,8 @@ impl TursoIndex {
                 entry_row.stale_after,
                 query.as_of_date,
             );
-
             hits.push(SearchHit {
-                space_id,
-                path: entry_path,
+                path: EntryPath::new(&path_text)?,
                 entry_type: entry_row.entry_type,
                 title: entry_row.title,
                 status: entry_row.status,
@@ -474,11 +400,28 @@ impl TursoIndex {
             right
                 .score
                 .total_cmp(&left.score)
-                .then_with(|| left.space_id.cmp(&right.space_id))
                 .then_with(|| left.path.cmp(&right.path))
         });
         hits.truncate(query.limit);
         Ok(hits)
+    }
+
+    /// Runs `work` in one transaction, rolling back when it fails.
+    async fn in_transaction<T>(
+        connection: &Connection,
+        work: impl Future<Output = Result<T, IndexError>>,
+    ) -> Result<T, IndexError> {
+        connection.execute("BEGIN", ()).await?;
+        match work.await {
+            Ok(value) => {
+                connection.execute("COMMIT", ()).await?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = connection.execute("ROLLBACK", ()).await;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -528,71 +471,35 @@ impl IndexStorage for TursoIndex {
 
     fn index_entry<'a>(
         &'a self,
-        space_id: &'a SpaceId,
         path: &'a EntryPath,
         document: &'a Document,
         embedding: Option<&'a [f32]>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let connection = self.connection.lock().await;
-            connection.execute("BEGIN", ()).await?;
-            match Self::upsert_entry_locked(&connection, space_id, path, document, embedding).await
-            {
-                Ok(()) => {
-                    connection.execute("COMMIT", ()).await?;
-                    Ok(())
-                }
-                Err(error) => {
-                    let _ = connection.execute("ROLLBACK", ()).await;
-                    Err(error)
-                }
-            }
+            Self::in_transaction(
+                &connection,
+                Self::upsert_entry_locked(&connection, path, document, embedding),
+            )
+            .await
         })
     }
 
-    fn remove_entry<'a>(&'a self, space_id: &'a SpaceId, path: &'a EntryPath) -> BoxFuture<'a, ()> {
+    fn remove_entry<'a>(&'a self, path: &'a EntryPath) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let connection = self.connection.lock().await;
-            connection.execute("BEGIN", ()).await?;
-            match Self::delete_entry_locked(&connection, space_id, path).await {
-                Ok(()) => {
-                    connection.execute("COMMIT", ()).await?;
-                    Ok(())
-                }
-                Err(error) => {
-                    let _ = connection.execute("ROLLBACK", ()).await;
-                    Err(error)
-                }
-            }
+            Self::in_transaction(&connection, Self::delete_entry_locked(&connection, path)).await
         })
     }
 
-    fn purge_space<'a>(&'a self, space_id: &'a SpaceId) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            let connection = self.connection.lock().await;
-            connection.execute("BEGIN", ()).await?;
-            match Self::purge_space_locked(&connection, space_id).await {
-                Ok(()) => {
-                    connection.execute("COMMIT", ()).await?;
-                    Ok(())
-                }
-                Err(error) => {
-                    let _ = connection.execute("ROLLBACK", ()).await;
-                    Err(error)
-                }
-            }
-        })
-    }
-
-    fn rebuild_space<'a>(
+    fn rebuild<'a>(
         &'a self,
-        space_id: &'a SpaceId,
-        repository: &'a SpaceRepository,
+        vault: &'a Vault,
         embedder: Option<&'a dyn TextEmbedder>,
-    ) -> BoxFuture<'a, SpaceWatermark> {
+    ) -> BoxFuture<'a, Watermark> {
         Box::pin(async move {
-            let entries = repository.read_all_entries()?;
-            let head_revision = repository.head_revision()?;
+            let entries = vault.read_all_entries()?;
+            let head_revision = vault.head_revision()?;
 
             // Precompute embeddings before taking the database lock.
             let mut prepared = Vec::with_capacity(entries.len());
@@ -607,72 +514,49 @@ impl IndexStorage for TursoIndex {
                 prepared.push((entry_path, document, vector));
             }
 
-            let entry_count = prepared.len();
+            let watermark = Watermark {
+                head_revision,
+                entry_count: prepared.len(),
+            };
             let connection = self.connection.lock().await;
-            connection.execute("BEGIN", ()).await?;
-
-            let outcome = async {
-                Self::purge_space_locked(&connection, space_id).await?;
+            Self::in_transaction(&connection, async {
+                Self::purge_locked(&connection).await?;
                 for (entry_path, document, vector) in &prepared {
-                    Self::upsert_entry_locked(
-                        &connection,
-                        space_id,
-                        entry_path,
-                        document,
-                        vector.as_deref(),
-                    )
-                    .await?;
+                    Self::upsert_entry_locked(&connection, entry_path, document, vector.as_deref())
+                        .await?;
                 }
                 connection
                     .execute(
-                        "INSERT INTO space_watermarks (space_id, head_revision, entry_count)
-                         VALUES (?1, ?2, ?3)",
+                        "INSERT INTO vault_watermark (id, head_revision, entry_count)
+                         VALUES (1, ?1, ?2)",
                         [
-                            Value::Text(space_id.as_str().to_owned()),
-                            Value::Text(head_revision.clone()),
-                            Value::Integer(entry_count as i64),
+                            Value::Text(watermark.head_revision.clone()),
+                            Value::Integer(watermark.entry_count as i64),
                         ],
                     )
                     .await?;
-                Ok::<(), IndexError>(())
-            }
-            .await;
-
-            match outcome {
-                Ok(()) => {
-                    connection.execute("COMMIT", ()).await?;
-                    Ok(SpaceWatermark {
-                        space_id: space_id.clone(),
-                        head_revision,
-                        entry_count,
-                    })
-                }
-                Err(error) => {
-                    let _ = connection.execute("ROLLBACK", ()).await;
-                    Err(error)
-                }
-            }
+                Ok(())
+            })
+            .await?;
+            Ok(watermark)
         })
     }
 
-    fn watermark<'a>(&'a self, space_id: &'a SpaceId) -> BoxFuture<'a, Option<SpaceWatermark>> {
+    fn watermark(&self) -> BoxFuture<'_, Option<Watermark>> {
         Box::pin(async move {
             let connection = self.connection.lock().await;
             let mut rows = connection
                 .query(
-                    "SELECT head_revision, entry_count
-                     FROM space_watermarks WHERE space_id = ?1",
-                    [Value::Text(space_id.as_str().to_owned())],
+                    "SELECT head_revision, entry_count FROM vault_watermark WHERE id = 1",
+                    (),
                 )
                 .await?;
             let Some(row) = rows.next().await? else {
                 return Ok(None);
             };
-            let head_revision: String = row.get(0)?;
             let entry_count: i64 = row.get(1)?;
-            Ok(Some(SpaceWatermark {
-                space_id: space_id.clone(),
-                head_revision,
+            Ok(Some(Watermark {
+                head_revision: row.get(0)?,
                 entry_count: entry_count.max(0) as usize,
             }))
         })
@@ -682,23 +566,14 @@ impl IndexStorage for TursoIndex {
         Box::pin(async move { self.search_inner(query).await })
     }
 
-    fn outgoing_links<'a>(
-        &'a self,
-        space_id: &'a SpaceId,
-        path: &'a EntryPath,
-    ) -> BoxFuture<'a, Vec<String>> {
+    fn outgoing_links<'a>(&'a self, path: &'a EntryPath) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async move {
             let connection = self.connection.lock().await;
             let mut rows = connection
                 .query(
-                    "SELECT normalized_target
-                     FROM entry_links
-                     WHERE space_id = ?1 AND source_path = ?2
-                     ORDER BY position ASC",
-                    [
-                        Value::Text(space_id.as_str().to_owned()),
-                        Value::Text(path.as_str().to_owned()),
-                    ],
+                    "SELECT normalized_target FROM entry_links
+                     WHERE source_path = ?1 ORDER BY position ASC",
+                    [Value::Text(path.as_str().to_owned())],
                 )
                 .await?;
             let mut targets = Vec::new();
@@ -709,96 +584,65 @@ impl IndexStorage for TursoIndex {
         })
     }
 
-    fn backlinks<'a>(
-        &'a self,
-        space_id: &'a SpaceId,
-        target: &'a str,
-    ) -> BoxFuture<'a, Vec<EntryPath>> {
+    fn backlinks<'a>(&'a self, target: &'a str) -> BoxFuture<'a, Vec<EntryPath>> {
         Box::pin(async move {
-            let normalized = normalize_link_target(target);
             let connection = self.connection.lock().await;
             let mut rows = connection
                 .query(
-                    "SELECT DISTINCT source_path
-                     FROM entry_links
-                     WHERE space_id = ?1 AND normalized_target = ?2
-                     ORDER BY source_path ASC",
-                    [
-                        Value::Text(space_id.as_str().to_owned()),
-                        Value::Text(normalized),
-                    ],
+                    "SELECT DISTINCT source_path FROM entry_links
+                     WHERE normalized_target = ?1 ORDER BY source_path ASC",
+                    [Value::Text(normalize_link_target(target))],
                 )
                 .await?;
             let mut sources = Vec::new();
             while let Some(row) = rows.next().await? {
-                let raw_source: String = row.get(0)?;
-                sources.push(EntryPath::new(&raw_source)?);
+                sources.push(EntryPath::new(&row.get::<String>(0)?)?);
             }
             Ok(sources)
         })
     }
 
-    fn neighborhood<'a>(
-        &'a self,
-        space_id: &'a SpaceId,
-        path: &'a EntryPath,
-    ) -> BoxFuture<'a, LinkNeighborhood> {
+    fn neighborhood<'a>(&'a self, path: &'a EntryPath) -> BoxFuture<'a, LinkNeighborhood> {
         Box::pin(async move {
-            let outgoing_targets = self.outgoing_links(space_id, path).await?;
-            let backlink_sources = self.backlinks(space_id, path.as_str()).await?;
-            let incoming = self.links_to(space_id, path).await?;
             Ok(LinkNeighborhood {
-                outgoing_targets,
-                backlink_sources,
-                incoming,
+                outgoing_targets: self.outgoing_links(path).await?,
+                incoming: self.links_to(path).await?,
             })
         })
     }
 
-    fn links_to<'a>(
-        &'a self,
-        space_id: &'a SpaceId,
-        path: &'a EntryPath,
-    ) -> BoxFuture<'a, Vec<IncomingLink>> {
+    fn links_to<'a>(&'a self, path: &'a EntryPath) -> BoxFuture<'a, Vec<IncomingLink>> {
         Box::pin(async move {
             let relative = normalize_link_target(path.as_str());
-            let full = format!("{space_id}/{relative}");
+            let name = relative.rsplit('/').next().unwrap_or(&relative).to_owned();
             let connection = self.connection.lock().await;
             let mut rows = connection
                 .query(
-                    "SELECT DISTINCT space_id, source_path, normalized_target
-                     FROM entry_links
-                     WHERE (space_id = ?1 AND normalized_target IN (?2, ?3))
-                        OR (space_id != ?1 AND normalized_target = ?3)
-                     ORDER BY space_id, source_path",
-                    [
-                        Value::Text(space_id.as_str().to_owned()),
-                        Value::Text(relative),
-                        Value::Text(full),
-                    ],
+                    "SELECT DISTINCT source_path, normalized_target FROM entry_links
+                     WHERE normalized_target IN (?1, ?2)
+                     ORDER BY source_path",
+                    [Value::Text(relative.clone()), Value::Text(name)],
                 )
                 .await?;
             let mut links = Vec::new();
             while let Some(row) = rows.next().await? {
                 links.push(IncomingLink {
-                    space_id: SpaceId::new(&row.get::<String>(0)?)?,
-                    source: EntryPath::new(&row.get::<String>(1)?)?,
-                    target: row.get(2)?,
+                    source: EntryPath::new(&row.get::<String>(0)?)?,
+                    target: row.get(1)?,
                 });
             }
             Ok(links)
         })
     }
 
-    fn graph<'a>(&'a self, space_id: &'a SpaceId) -> BoxFuture<'a, SpaceGraph> {
+    fn graph(&self) -> BoxFuture<'_, VaultGraph> {
         Box::pin(async move {
             let connection = self.connection.lock().await;
-            let space = Value::Text(space_id.as_str().to_owned());
             let mut rows = connection
                 .query(
                     "SELECT entry_path, entry_type, title, status, merged_into
-                     FROM entries WHERE space_id = ?1 ORDER BY entry_path",
-                    [space.clone()],
+                     FROM entries ORDER BY entry_path",
+                    (),
                 )
                 .await?;
             let mut entries = Vec::new();
@@ -813,10 +657,9 @@ impl IndexStorage for TursoIndex {
             }
             let mut rows = connection
                 .query(
-                    "SELECT DISTINCT source_path, normalized_target
-                     FROM entry_links WHERE space_id = ?1
+                    "SELECT DISTINCT source_path, normalized_target FROM entry_links
                      ORDER BY source_path, normalized_target",
-                    [space],
+                    (),
                 )
                 .await?;
             let mut links = Vec::new();
@@ -826,7 +669,7 @@ impl IndexStorage for TursoIndex {
                     target: row.get(1)?,
                 });
             }
-            Ok(SpaceGraph { entries, links })
+            Ok(VaultGraph { entries, links })
         })
     }
 }

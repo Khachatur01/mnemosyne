@@ -1,8 +1,8 @@
-//! Where proposals live in a space and which frontmatter keys describe them.
+//! Where proposals live in the vault and which frontmatter keys describe them.
 
 use std::collections::BTreeSet;
 
-use mnemosyne_store::{EntryPath, SpaceRepository};
+use mnemosyne_store::{EntryPath, Vault};
 
 use crate::error::IngestError;
 
@@ -118,7 +118,7 @@ pub fn resolve_target_path(
 /// A free `inbox/<stem>[-n].md` path, skipping files on disk and paths
 /// already `reserved` by the same batch.
 pub fn allocate_inbox_path(
-    repository: &SpaceRepository,
+    repository: &Vault,
     target_path: &EntryPath,
     reserved: &BTreeSet<EntryPath>,
 ) -> Result<EntryPath, IngestError> {

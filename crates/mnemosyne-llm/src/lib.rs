@@ -1,6 +1,6 @@
-//! Model router: maps each route (chat and embeddings, each with a private
-//! variant) to configured providers and models, plus the prompts and
-//! answer contracts the ingestion pipeline uses.
+//! Model router: maps each route (chat and embeddings) to configured
+//! providers and models, plus the prompts and answer contracts the ingestion
+//! pipeline uses.
 //!
 //! Providers sit behind adapters (see [`Adapter`]); the rest of the service
 //! uses only generic concepts. This build has adapters for any

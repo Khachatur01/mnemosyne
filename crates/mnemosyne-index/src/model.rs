@@ -1,11 +1,9 @@
-use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 
 use chrono::NaiveDate;
-use mnemosyne_core::SpaceId;
 use mnemosyne_okf::Document;
-use mnemosyne_store::{EntryPath, SpaceRepository};
+use mnemosyne_store::{EntryPath, Vault};
 
 use crate::error::IndexError;
 use crate::ranking::ScoreBreakdown;
@@ -18,27 +16,20 @@ pub trait TextEmbedder: Send + Sync {
     fn embed<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Vec<f32>>;
 }
 
-/// Recorded state of an indexed space after a full rebuild.
+/// Recorded state of the index after a full rebuild of the vault.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpaceWatermark {
-    pub space_id: SpaceId,
+pub struct Watermark {
     pub head_revision: String,
     pub entry_count: usize,
 }
 
-/// Parameters for a scoped lexical, semantic, or hybrid search.
+/// Parameters for a lexical, semantic, or hybrid search.
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
-    /// Spaces the caller is authorized to read. Empty returns zero hits.
-    pub allowed_spaces: Vec<SpaceId>,
     /// Free-text query for BM25 matching (may be empty for pure vector/filter queries).
     pub text: String,
     /// Optional dense vector for semantic/hybrid matching.
     pub query_embedding: Option<Vec<f32>>,
-    /// Spaces whose vectors come from the private embedding model; they are
-    /// compared with `private_query_embedding` instead.
-    pub private_spaces: BTreeSet<SpaceId>,
-    pub private_query_embedding: Option<Vec<f32>>,
     /// Restrict to specific OKF `type` values when non-empty.
     pub entry_types: Vec<String>,
     /// Whether `inbox` items should be returned (default: `false`).
@@ -52,17 +43,10 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
-    pub fn new(
-        allowed_spaces: Vec<SpaceId>,
-        text: impl Into<String>,
-        as_of_date: NaiveDate,
-    ) -> Self {
+    pub fn new(text: impl Into<String>, as_of_date: NaiveDate) -> Self {
         Self {
-            allowed_spaces,
             text: text.into(),
             query_embedding: None,
-            private_spaces: BTreeSet::new(),
-            private_query_embedding: None,
             entry_types: Vec::new(),
             include_inbox: false,
             include_archived: false,
@@ -74,7 +58,6 @@ impl SearchQuery {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
-    pub space_id: SpaceId,
     pub path: EntryPath,
     pub entry_type: String,
     pub title: Option<String>,
@@ -85,11 +68,10 @@ pub struct SearchHit {
     pub breakdown: ScoreBreakdown,
 }
 
-/// One link as stored: from an entry of `space_id`, with its target as written
+/// One link as stored: from an entry, with its target as written
 /// (normalized, without `.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingLink {
-    pub space_id: SpaceId,
     pub source: EntryPath,
     pub target: String,
 }
@@ -98,10 +80,9 @@ pub struct IncomingLink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkNeighborhood {
     pub outgoing_targets: Vec<String>,
-    pub backlink_sources: Vec<EntryPath>,
-    /// Links from any space whose target text could name this entry
-    /// (`path` or `space/path`); callers decide which really do, and show
-    /// only those from spaces the reader may read.
+    /// Links whose target text could name this entry (its path, or its file
+    /// name alone); callers decide which really do, since a bare name
+    /// names an entry only when no other entry has it.
     pub incoming: Vec<IncomingLink>,
 }
 
@@ -124,9 +105,9 @@ pub struct GraphLink {
     pub target: String,
 }
 
-/// Every entry of a space and every link between them.
+/// Every entry of the vault and every link between them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SpaceGraph {
+pub struct VaultGraph {
     pub entries: Vec<GraphEntry>,
     pub links: Vec<GraphLink>,
 }
@@ -137,52 +118,34 @@ pub trait IndexStorage: Send + Sync {
 
     fn index_entry<'a>(
         &'a self,
-        space_id: &'a SpaceId,
         path: &'a EntryPath,
         document: &'a Document,
         embedding: Option<&'a [f32]>,
     ) -> BoxFuture<'a, ()>;
 
-    fn remove_entry<'a>(&'a self, space_id: &'a SpaceId, path: &'a EntryPath) -> BoxFuture<'a, ()>;
+    fn remove_entry<'a>(&'a self, path: &'a EntryPath) -> BoxFuture<'a, ()>;
 
-    fn purge_space<'a>(&'a self, space_id: &'a SpaceId) -> BoxFuture<'a, ()>;
-
-    fn rebuild_space<'a>(
+    /// Indexes every entry of `vault` again, replacing what was there.
+    fn rebuild<'a>(
         &'a self,
-        space_id: &'a SpaceId,
-        repository: &'a SpaceRepository,
+        vault: &'a Vault,
         embedder: Option<&'a dyn TextEmbedder>,
-    ) -> BoxFuture<'a, SpaceWatermark>;
+    ) -> BoxFuture<'a, Watermark>;
 
-    fn watermark<'a>(&'a self, space_id: &'a SpaceId) -> BoxFuture<'a, Option<SpaceWatermark>>;
+    fn watermark(&self) -> BoxFuture<'_, Option<Watermark>>;
 
     fn search<'a>(&'a self, query: &'a SearchQuery) -> BoxFuture<'a, Vec<SearchHit>>;
 
-    fn outgoing_links<'a>(
-        &'a self,
-        space_id: &'a SpaceId,
-        path: &'a EntryPath,
-    ) -> BoxFuture<'a, Vec<String>>;
+    fn outgoing_links<'a>(&'a self, path: &'a EntryPath) -> BoxFuture<'a, Vec<String>>;
 
-    fn backlinks<'a>(
-        &'a self,
-        space_id: &'a SpaceId,
-        target: &'a str,
-    ) -> BoxFuture<'a, Vec<EntryPath>>;
+    /// Entries whose links have exactly this target text.
+    fn backlinks<'a>(&'a self, target: &'a str) -> BoxFuture<'a, Vec<EntryPath>>;
 
-    fn neighborhood<'a>(
-        &'a self,
-        space_id: &'a SpaceId,
-        path: &'a EntryPath,
-    ) -> BoxFuture<'a, LinkNeighborhood>;
+    fn neighborhood<'a>(&'a self, path: &'a EntryPath) -> BoxFuture<'a, LinkNeighborhood>;
 
-    /// Links from any space whose target text could name `path` in `space_id`.
-    fn links_to<'a>(
-        &'a self,
-        space_id: &'a SpaceId,
-        path: &'a EntryPath,
-    ) -> BoxFuture<'a, Vec<IncomingLink>>;
+    /// Links whose target text could name `path`: its path or its file name.
+    fn links_to<'a>(&'a self, path: &'a EntryPath) -> BoxFuture<'a, Vec<IncomingLink>>;
 
-    /// All entries of a space and the links they write, for graph views.
-    fn graph<'a>(&'a self, space_id: &'a SpaceId) -> BoxFuture<'a, SpaceGraph>;
+    /// All entries and the links they write, for graph views.
+    fn graph(&self) -> BoxFuture<'_, VaultGraph>;
 }

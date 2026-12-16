@@ -3,9 +3,9 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::StoreError;
 
-/// A location of an entry inside a space: relative, `/`-separated, ending in
+/// A location of an entry inside the vault: relative, `/`-separated, ending in
 /// `.md`, with no `..`, no empty segments, no hidden components and no escape
-/// from the space.
+/// from the vault.
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -122,9 +122,9 @@ mod tests {
 
     proptest! {
         #[test]
-        fn accepted_paths_never_escape_space_root(candidate in "\\PC{0,80}") {
+        fn accepted_paths_never_escape_the_vault_root(candidate in "\\PC{0,80}") {
             if let Ok(entry_path) = EntryPath::new(&candidate) {
-                let root = Path::new("/space/root");
+                let root = Path::new("/vault/root");
                 let joined = root.join(entry_path.to_path_buf());
                 prop_assert!(joined.starts_with(root));
                 for segment in entry_path.segments() {

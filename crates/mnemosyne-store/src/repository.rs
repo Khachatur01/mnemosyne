@@ -35,15 +35,15 @@ pub enum BatchOperation {
     Remove { path: EntryPath },
 }
 
-/// One space's repository. All writes go through the internal lock, so
+/// The vault's git repository. All writes go through the internal lock, so
 /// commits are made one at a time.
-pub struct SpaceRepository {
+pub struct Vault {
     root: PathBuf,
     committer: Committer,
     repository: Mutex<Repository>,
 }
 
-impl SpaceRepository {
+impl Vault {
     /// Opens the repository at `root`, creating it (with a root `index.md`,
     /// which OKF requires) if the directory is empty or missing.
     pub fn init_or_open(root: &Path, committer: Committer) -> Result<Self, StoreError> {
@@ -52,7 +52,7 @@ impl SpaceRepository {
             Ok(repository) => repository,
             Err(_) => Repository::init(root)?,
         };
-        let space = Self {
+        let vault = Self {
             root: root.to_owned(),
             committer,
             repository: Mutex::new(repository),
@@ -60,11 +60,11 @@ impl SpaceRepository {
         if !root.join(ROOT_INDEX).exists() {
             fs::write(
                 root.join(ROOT_INDEX),
-                "---\ntitle: Knowledge space\n---\n# Knowledge space\n",
+                "---\ntitle: Knowledge vault\n---\n# Knowledge vault\n",
             )?;
-            space.commit_all("Create the space index")?;
+            vault.commit_all("Create the vault index")?;
         }
-        Ok(space)
+        Ok(vault)
     }
 
     pub fn root(&self) -> &Path {
@@ -171,13 +171,13 @@ impl SpaceRepository {
         Ok(report)
     }
 
-    /// Every Markdown file path in the space, excluding the root index, sorted.
+    /// Every Markdown file path in the vault, excluding the root index, sorted.
     pub fn list(&self) -> Result<Vec<EntryPath>, StoreError> {
         let _guard = self.repository.lock().expect("repository lock poisoned");
         self.list_unlocked()
     }
 
-    /// Reads every valid OKF entry in the space, permissively skipping
+    /// Reads every valid OKF entry in the vault, permissively skipping
     /// non-entry Markdown files (such as a `README.md` with no `type`).
     pub fn read_all_entries(&self) -> Result<Vec<(EntryPath, Document)>, StoreError> {
         let _guard = self.repository.lock().expect("repository lock poisoned");
@@ -316,12 +316,12 @@ mod tests {
 
     use super::*;
 
-    fn open_space() -> (tempfile::TempDir, SpaceRepository) {
+    fn open_vault() -> (tempfile::TempDir, Vault) {
         let directory = tempfile::tempdir().unwrap();
-        let space =
-            SpaceRepository::init_or_open(&directory.path().join("space"), Committer::default())
+        let vault =
+            Vault::init_or_open(&directory.path().join("vault"), Committer::default())
                 .unwrap();
-        (directory, space)
+        (directory, vault)
     }
 
     fn sample(title: &str) -> Document {
@@ -332,48 +332,48 @@ mod tests {
     }
 
     #[test]
-    fn a_new_space_has_an_index_and_one_commit() {
-        let (_directory, space) = open_space();
-        assert!(space.root().join("index.md").exists());
-        assert_eq!(space.history().unwrap().len(), 1);
+    fn a_new_vault_has_an_index_and_one_commit() {
+        let (_directory, vault) = open_vault();
+        assert!(vault.root().join("index.md").exists());
+        assert_eq!(vault.history().unwrap().len(), 1);
     }
 
     #[test]
     fn written_entries_can_be_read_back_and_listed() {
-        let (_directory, space) = open_space();
+        let (_directory, vault) = open_vault();
         let path = EntryPath::new("people/sam.md").unwrap();
-        space.write(&path, &sample("Sam"), "Add Sam").unwrap();
-        assert_eq!(space.read(&path).unwrap(), sample("Sam"));
-        assert_eq!(space.list().unwrap(), [path]);
-        assert_eq!(space.history().unwrap()[0], "Add Sam");
+        vault.write(&path, &sample("Sam"), "Add Sam").unwrap();
+        assert_eq!(vault.read(&path).unwrap(), sample("Sam"));
+        assert_eq!(vault.list().unwrap(), [path]);
+        assert_eq!(vault.history().unwrap()[0], "Add Sam");
     }
 
     #[test]
     fn rewriting_identical_content_makes_no_commit() {
-        let (_directory, space) = open_space();
+        let (_directory, vault) = open_vault();
         let path = EntryPath::new("a.md").unwrap();
-        assert!(space.write(&path, &sample("A"), "first").unwrap().is_some());
-        assert!(space.write(&path, &sample("A"), "again").unwrap().is_none());
-        assert_eq!(space.history().unwrap().len(), 2);
+        assert!(vault.write(&path, &sample("A"), "first").unwrap().is_some());
+        assert!(vault.write(&path, &sample("A"), "again").unwrap().is_none());
+        assert_eq!(vault.history().unwrap().len(), 2);
     }
 
     #[test]
     fn archiving_moves_the_entry_and_marks_it() {
-        let (_directory, space) = open_space();
+        let (_directory, vault) = open_vault();
         let path = EntryPath::new("a.md").unwrap();
-        space.write(&path, &sample("A"), "add").unwrap();
-        space.archive(&path, "archive a").unwrap();
-        assert!(matches!(space.read(&path), Err(StoreError::NotFound(_))));
-        let archived = space.read(&path.archived().unwrap()).unwrap();
+        vault.write(&path, &sample("A"), "add").unwrap();
+        vault.archive(&path, "archive a").unwrap();
+        assert!(matches!(vault.read(&path), Err(StoreError::NotFound(_))));
+        let archived = vault.read(&path.archived().unwrap()).unwrap();
         assert_eq!(archived.frontmatter.status.as_deref(), Some("archived"));
     }
 
     #[test]
     fn batch_operations_produce_a_single_commit() {
-        let (_directory, space) = open_space();
+        let (_directory, vault) = open_vault();
         let sam = EntryPath::new("people/sam.md").unwrap();
         let atlas = EntryPath::new("projects/atlas.md").unwrap();
-        space
+        vault
             .apply_batch(
                 &[
                     BatchOperation::Write {
@@ -388,29 +388,29 @@ mod tests {
                 "Promote inbox batch",
             )
             .unwrap();
-        assert_eq!(space.history().unwrap().len(), 2);
-        assert_eq!(space.list().unwrap(), [sam, atlas]);
+        assert_eq!(vault.history().unwrap().len(), 2);
+        assert_eq!(vault.list().unwrap(), [sam, atlas]);
     }
 
     #[test]
     fn read_all_entries_skips_plain_markdown_files() {
-        let (_directory, space) = open_space();
+        let (_directory, vault) = open_vault();
         let valid = EntryPath::new("concepts/okf.md").unwrap();
-        space.write(&valid, &sample("OKF"), "Add concept").unwrap();
+        vault.write(&valid, &sample("OKF"), "Add concept").unwrap();
         fs::write(
-            space.root().join("README.md"),
+            vault.root().join("README.md"),
             "# Human notes without frontmatter\n",
         )
         .unwrap();
 
-        let entries = space.read_all_entries().unwrap();
+        let entries = vault.read_all_entries().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, valid);
     }
 
     #[test]
     fn hard_forget_erases_entry_from_history_archive_and_git_objects() {
-        let (_directory, space) = open_space();
+        let (_directory, vault) = open_vault();
         let secret_phrase = "SUPER-SECRET-PASSPHRASE-99412";
         let secret_path = EntryPath::new("sensitive/credentials.md").unwrap();
         let sibling_path = EntryPath::new("people/sam.md").unwrap();
@@ -419,18 +419,18 @@ mod tests {
         secret_doc.body = format!("Never leak {secret_phrase} anywhere.\n");
 
         // 1. Standalone commit adding secret.
-        space
+        vault
             .write(&secret_path, &secret_doc, "Add sensitive/credentials.md")
             .unwrap();
         // 2. Standalone commit adding a sibling entry.
-        space
+        vault
             .write(&sibling_path, &sample("Sam"), "Add people/sam.md")
             .unwrap();
         // 3. Shared batch commit touching BOTH the secret and another entry.
         let mut updated_secret = secret_doc.clone();
         updated_secret.body = format!("Rotated {secret_phrase} v2.\n");
         let project_path = EntryPath::new("projects/atlas.md").unwrap();
-        space
+        vault
             .apply_batch(
                 &[
                     BatchOperation::Write {
@@ -446,13 +446,13 @@ mod tests {
             )
             .unwrap();
         // 4. Archive the secret entry (moves it to archive/sensitive/credentials.md).
-        space
+        vault
             .archive(&secret_path, "Archive sensitive/credentials.md")
             .unwrap();
 
         // Force a git packfile beforehand so we prove packed objects are purged too.
         {
-            let repo = Repository::open(space.root()).unwrap();
+            let repo = Repository::open(vault.root()).unwrap();
             let mut walk = repo.revwalk().unwrap();
             walk.push_head().unwrap();
             let mut packbuilder = repo.packbuilder().unwrap();
@@ -462,25 +462,25 @@ mod tests {
                 .unwrap();
         }
 
-        let report = space.hard_forget(&secret_path).unwrap();
+        let report = vault.hard_forget(&secret_path).unwrap();
         assert_eq!(report.commits_elided, 2); // commit 1 (add) and commit 4 (archive)
         assert_eq!(report.commits_rewritten, 2); // commit 2 (Sam) and commit 3 (batch)
         assert_eq!(report.trees_cleaned, 4); // commits 1..=4 all held the file in their snapshot trees
 
         // Working tree and active/archived reads are gone; siblings remain.
         assert!(matches!(
-            space.read(&secret_path),
+            vault.read(&secret_path),
             Err(StoreError::NotFound(_))
         ));
         assert!(matches!(
-            space.read(&secret_path.archived().unwrap()),
+            vault.read(&secret_path.archived().unwrap()),
             Err(StoreError::NotFound(_))
         ));
-        assert_eq!(space.read(&sibling_path).unwrap(), sample("Sam"));
-        assert_eq!(space.read(&project_path).unwrap(), sample("Atlas"));
+        assert_eq!(vault.read(&sibling_path).unwrap(), sample("Sam"));
+        assert_eq!(vault.read(&project_path).unwrap(), sample("Atlas"));
 
         // Commit history no longer mentions the forgotten path.
-        let history = space.history().unwrap();
+        let history = vault.history().unwrap();
         assert_eq!(history.len(), 3); // root index + Sam + redacted batch commit
         for message in &history {
             assert!(
@@ -490,7 +490,7 @@ mod tests {
         }
 
         // Inspect EVERY object physically present in the git ODB (loose or packed).
-        let reopened = Repository::open(space.root()).unwrap();
+        let reopened = Repository::open(vault.root()).unwrap();
         let odb = reopened.odb().unwrap();
         let mut inspected_objects = 0usize;
         odb.foreach(|oid| {
@@ -514,19 +514,19 @@ mod tests {
 
     #[test]
     fn reading_a_missing_entry_is_not_found() {
-        let (_directory, space) = open_space();
+        let (_directory, vault) = open_vault();
         let path = EntryPath::new("nope.md").unwrap();
-        assert!(matches!(space.read(&path), Err(StoreError::NotFound(_))));
+        assert!(matches!(vault.read(&path), Err(StoreError::NotFound(_))));
     }
 
     #[test]
     fn reopening_keeps_the_history() {
-        let (directory, space) = open_space();
+        let (directory, vault) = open_vault();
         let path = EntryPath::new("a.md").unwrap();
-        space.write(&path, &sample("A"), "add").unwrap();
-        let root = space.root().to_owned();
-        drop(space);
-        let reopened = SpaceRepository::init_or_open(&root, Committer::default()).unwrap();
+        vault.write(&path, &sample("A"), "add").unwrap();
+        let root = vault.root().to_owned();
+        drop(vault);
+        let reopened = Vault::init_or_open(&root, Committer::default()).unwrap();
         assert_eq!(reopened.history().unwrap().len(), 2);
         drop(directory);
     }

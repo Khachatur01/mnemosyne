@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
-use mnemosyne_core::{ChannelName, SpaceId};
+use mnemosyne_core::ChannelName;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cron::CronSchedule;
@@ -20,7 +20,7 @@ const MAX_LEAD_TIMES: usize = 8;
 const MAX_CHANNELS: usize = 8;
 
 /// What a reminder is about: a commitment and how it stands on the
-/// recipient's local date, an entry's schedule, or a reminder someone set.
+/// owner's local date, an entry's schedule, or a reminder someone set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReminderKind {
@@ -54,19 +54,16 @@ impl ReminderKind {
     }
 }
 
-/// A channel-agnostic reminder for one recipient.
+/// A channel-agnostic reminder for the owner.
 ///
-/// `event_id` is derived from the recipient, what it is about and the slot,
+/// `event_id` is derived from what it is about and the slot,
 /// so planning the same reminder twice yields the same id and it is
 /// delivered once; moving a due date starts a fresh series.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReminderEvent {
     pub event_id: String,
-    pub principal_id: String,
     /// The entry it is about: always for commitments and schedules, for a
     /// set reminder only when it links one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub space_id: Option<SpaceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_path: Option<String>,
     /// The entry's title, or a set reminder's message.
@@ -85,7 +82,7 @@ pub struct ReminderEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
-    /// When the recipient marked it done.
+    /// When the owner marked it done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_at: Option<DateTime<Utc>>,
 }
@@ -93,10 +90,11 @@ pub struct ReminderEvent {
 impl ReminderEvent {
     /// One-line human summary, for channels that send plain text.
     pub fn message(&self) -> String {
-        let place = match (&self.space_id, &self.entry_path) {
-            (Some(space), Some(path)) => format!(" [{space}/{path}]"),
-            _ => String::new(),
-        };
+        let place = self
+            .entry_path
+            .as_ref()
+            .map(|path| format!(" [{path}]"))
+            .unwrap_or_default();
         let when = match (&self.kind, self.due) {
             (ReminderKind::Manual { .. }, _) => return format!("Reminder: {}{place}", self.title),
             (ReminderKind::Scheduled, _) => return format!("Scheduled: {}{place}", self.title),
@@ -127,14 +125,11 @@ impl ReminderEvent {
 /// passes only live entries of types that take schedules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledEntry {
-    pub space_id: SpaceId,
     pub entry_path: String,
     pub title: String,
     pub schedule: CronSchedule,
     /// No reminders after this local date.
     pub until: Option<NaiveDate>,
-    /// Principal id or display name the entry is assigned to, if any.
-    pub assignee: Option<String>,
 }
 
 /// When a set reminder fires: once, or on a cron schedule in a time zone.
@@ -176,24 +171,17 @@ impl ManualReminderState {
     }
 }
 
-/// A reminder someone set for themselves (or an agent for the person it
-/// works for). It is a nudge, not knowledge: it lives in the reminder
-/// store, not in a space.
+/// A reminder the owner (or an agent for them) set. It is a nudge, not
+/// knowledge: it lives in the reminder store, not in the vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManualReminder {
     pub reminder_id: String,
-    /// Who is reminded.
-    pub principal_id: String,
-    /// Who set it: the recipient, or an agent working for them.
-    pub created_by: String,
     pub message: String,
-    /// An entry it is about, as `space` and `path`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub space_id: Option<SpaceId>,
+    /// An entry it is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_path: Option<String>,
     pub schedule: ReminderSchedule,
-    /// Channels to deliver on; empty means the recipient's reminder channels.
+    /// Channels to deliver on; empty means the owner's reminder channels.
     #[serde(default)]
     pub channels: BTreeSet<ChannelName>,
     pub state: ManualReminderState,
@@ -206,12 +194,9 @@ pub struct ManualReminder {
 /// commitments that are live (not inbox, archived or completed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitmentDue {
-    pub space_id: SpaceId,
     pub entry_path: String,
     pub title: String,
     pub due: NaiveDate,
-    /// Principal id or display name the commitment is assigned to, if any.
-    pub assignee: Option<String>,
 }
 
 /// Local time of day, written `HH:MM`.
@@ -319,12 +304,10 @@ impl From<LeadDays> for Vec<u32> {
     }
 }
 
-/// When and where one user wants commitment reminders.
+/// When and where the owner wants commitment reminders.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationPreference {
-    #[serde(alias = "principal")]
-    pub principal_id: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     /// Delivery channel names from `[notify.channels]`. With none, reminders
@@ -346,15 +329,11 @@ pub struct NotificationPreference {
     pub deliver_at: DeliveryTime,
     #[serde(default = "default_timezone")]
     pub timezone: Tz,
-    /// Only remind about these spaces; empty means every space the user can read.
-    #[serde(default)]
-    pub spaces: BTreeSet<SpaceId>,
 }
 
-impl NotificationPreference {
-    pub fn new(principal_id: impl Into<String>) -> Self {
+impl Default for NotificationPreference {
+    fn default() -> Self {
         Self {
-            principal_id: principal_id.into(),
             enabled: true,
             channels: BTreeSet::new(),
             lead_days: default_lead_days(),
@@ -363,18 +342,13 @@ impl NotificationPreference {
             overdue_horizon_days: default_overdue_horizon_days(),
             deliver_at: DeliveryTime::default(),
             timezone: default_timezone(),
-            spaces: BTreeSet::new(),
         }
     }
+}
 
+impl NotificationPreference {
     /// Checks limits and puts lead days and channels in canonical order.
-    pub fn normalize(mut self) -> Result<Self, NotifyError> {
-        self.principal_id = self.principal_id.trim().to_owned();
-        if self.principal_id.is_empty() {
-            return Err(NotifyError::InvalidPreference(
-                "`principal_id` must not be empty".to_owned(),
-            ));
-        }
+    pub fn normalize(self) -> Result<Self, NotifyError> {
         if self.channels.len() > MAX_CHANNELS {
             return Err(NotifyError::InvalidPreference(format!(
                 "at most {MAX_CHANNELS} channels"
@@ -382,13 +356,9 @@ impl NotificationPreference {
         }
         Ok(self)
     }
-
-    pub fn covers_space(&self, space_id: &SpaceId) -> bool {
-        self.spaces.is_empty() || self.spaces.contains(space_id)
-    }
 }
 
-/// Where a stored preference came from: config seeds it, a user override wins.
+/// Where the stored preference came from: config seeds it, the owner's own wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreferenceSource {
@@ -489,22 +459,12 @@ pub struct PendingDelivery {
     pub attempts: u32,
 }
 
-/// A one-time code that links a chat account to a user, as stored: only the
-/// hash of the code is kept.
+/// A one-time code that links a chat account to the owner, as stored: only
+/// the hash of the code is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewLinkCode {
     pub code_hash: String,
-    pub principal_id: String,
-    /// The access a token minted on redemption may have; opaque here.
-    pub scope_json: String,
     pub expires_at: DateTime<Utc>,
-}
-
-/// What redeeming a link code yields.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RedeemedLinkCode {
-    pub principal_id: String,
-    pub scope_json: String,
 }
 
 #[cfg(test)]
@@ -515,7 +475,6 @@ mod tests {
     fn preference_parses_from_config_with_defaults_and_normalizes() {
         let preference: NotificationPreference = toml::from_str(
             r#"
-            principal = "alice"
             channels = ["phone", "log", "phone"]
             lead_days = [1, 7, 1, 3]
             deliver_at = "08:30"
@@ -524,7 +483,6 @@ mod tests {
         )
         .expect("valid preference");
         let preference = preference.normalize().expect("within limits");
-        assert_eq!(preference.principal_id, "alice");
         let channels: Vec<&str> = preference
             .channels
             .iter()
@@ -536,7 +494,6 @@ mod tests {
         assert_eq!(preference.timezone, chrono_tz::Asia::Yerevan);
         assert!(preference.remind_on_due_date);
         assert_eq!(preference.overdue_repeat_days, 7);
-        assert!(preference.covers_space(&SpaceId::new("anything").unwrap()));
 
         let json = serde_json::to_value(&preference).unwrap();
         assert_eq!(json["deliver_at"], "08:30");
@@ -551,22 +508,14 @@ mod tests {
             "the due date has its own switch"
         );
         assert!(LeadDays::new(1..=9).is_err());
+        assert!(toml::from_str::<NotificationPreference>("channels = [\" log \"]").is_err());
         assert!(
-            toml::from_str::<NotificationPreference>("principal = \"a\"\nchannels = [\" log \"]")
-                .is_err()
+            toml::from_str::<NotificationPreference>("principal = \"a\"").is_err(),
+            "there is one owner"
         );
-        assert!(NotificationPreference::new("  ").normalize().is_err());
-        assert!(
-            toml::from_str::<NotificationPreference>("principal = \"a\"\ndeliver_at = \"9am\"")
-                .is_err()
-        );
-        assert!(
-            toml::from_str::<NotificationPreference>("principal = \"a\"\ntimezone = \"Mars/Base\"")
-                .is_err()
-        );
-        assert!(
-            toml::from_str::<NotificationPreference>("principal = \"a\"\nlead_day = [1]").is_err()
-        );
+        assert!(toml::from_str::<NotificationPreference>("deliver_at = \"9am\"").is_err());
+        assert!(toml::from_str::<NotificationPreference>("timezone = \"Mars/Base\"").is_err());
+        assert!(toml::from_str::<NotificationPreference>("lead_day = [1]").is_err());
     }
 
     #[test]
@@ -580,8 +529,6 @@ mod tests {
 
         let event = ReminderEvent {
             event_id: "id".to_owned(),
-            principal_id: "alice".to_owned(),
-            space_id: Some(SpaceId::new("private").unwrap()),
             entry_path: Some("commitments/taxes.md".to_owned()),
             title: "File taxes".to_owned(),
             due: Some(due),
@@ -594,7 +541,7 @@ mod tests {
         };
         assert_eq!(
             event.message(),
-            "Due tomorrow (2027-01-10): File taxes [private/commitments/taxes.md]"
+            "Due tomorrow (2027-01-10): File taxes [commitments/taxes.md]"
         );
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["kind"], "upcoming");
@@ -605,7 +552,6 @@ mod tests {
 
         // A set reminder about no entry.
         let mut set = event.clone();
-        set.space_id = None;
         set.entry_path = None;
         set.due = None;
         set.title = "Check the oven".to_owned();

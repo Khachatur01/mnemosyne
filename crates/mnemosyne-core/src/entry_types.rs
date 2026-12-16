@@ -25,7 +25,7 @@ pub struct EntryType {
     #[serde(default = "extractable_by_default")]
     pub extractable: bool,
     /// Entries can carry a `remind` schedule (cron) that reminds their
-    /// assignee, or the space's readers, each time it fires.
+    /// owner each time it fires.
     #[serde(default)]
     pub schedules: bool,
 }

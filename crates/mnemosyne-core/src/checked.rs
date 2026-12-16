@@ -131,7 +131,7 @@ checked_name!(
     "entry type"
 );
 checked_name!(
-    /// A top-level folder of a space repository.
+    /// A top-level folder of the vault.
     FolderName,
     "folder name"
 );

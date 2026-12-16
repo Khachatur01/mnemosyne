@@ -6,7 +6,6 @@
 use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use mnemosyne_core::SpaceId;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use turso::{Builder, Connection, Database, Value};
@@ -15,8 +14,13 @@ use crate::error::IngestError;
 use crate::pipeline::IngestReport;
 use crate::source::SourceFormat;
 
-const MIGRATIONS: &[(i64, &str)] =
-    &[(10, include_str!("../../../migrations/0010_ingest_jobs.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (10, include_str!("../../../migrations/0010_ingest_jobs.sql")),
+    (
+        13,
+        include_str!("../../../migrations/0013_single_user_jobs.sql"),
+    ),
+];
 
 /// Where a job stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,14 +49,10 @@ impl JobState {
     }
 }
 
-/// One source to ingest into one space, and how far it got.
+/// One source to ingest, and how far it got.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IngestJob {
     pub job_id: String,
-    pub space_id: SpaceId,
-    /// Who submitted it; extraction runs with their access, checked again
-    /// when it starts.
-    pub submitted_by: String,
     pub source_kind: String,
     pub source_reference: String,
     pub format: SourceFormat,
@@ -172,15 +172,13 @@ impl TursoJobQueue {
         let connection = self.connection.lock().await;
         connection
             .execute(
-                "INSERT INTO ingest_jobs (job_id, space_id, submitted_by, state, created_at, job_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO ingest_jobs (job_id, state, created_at, job_json)
+                 VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(job_id) DO UPDATE SET
                     state = excluded.state,
                     job_json = excluded.job_json",
                 [
                     Value::Text(job.job_id.clone()),
-                    Value::Text(job.space_id.as_str().to_owned()),
-                    Value::Text(job.submitted_by.clone()),
                     Value::Text(job.state.as_str().to_owned()),
                     Value::Text(sortable(job.created_at)),
                     Value::Text(serde_json::to_string(job).map_err(queue_error)?),
@@ -203,22 +201,10 @@ impl TursoJobQueue {
             .next())
     }
 
-    /// Someone's jobs, newest first; only those in `space` when given.
-    pub async fn list(
-        &self,
-        submitted_by: &str,
-        space: Option<&SpaceId>,
-        limit: usize,
-    ) -> Result<Vec<IngestJob>, IngestError> {
+    /// The jobs, newest first.
+    pub async fn list(&self, limit: usize) -> Result<Vec<IngestJob>, IngestError> {
         let mut jobs = self
-            .jobs_where(
-                "submitted_by = ?1 AND (?2 IS NULL OR space_id = ?2)",
-                vec![
-                    Value::Text(submitted_by.to_owned()),
-                    space.map_or(Value::Null, |space| Value::Text(space.as_str().to_owned())),
-                ],
-                "created_at DESC, job_id",
-            )
+            .jobs_where("1 = 1", Vec::new(), "created_at DESC, job_id")
             .await?;
         jobs.truncate(limit);
         Ok(jobs)
@@ -307,8 +293,6 @@ mod tests {
     fn job(job_id: &str, created_at: DateTime<Utc>) -> IngestJob {
         IngestJob {
             job_id: job_id.to_owned(),
-            space_id: SpaceId::new("home").unwrap(),
-            submitted_by: "alice".to_owned(),
             source_kind: "note".to_owned(),
             source_reference: job_id.to_owned(),
             format: SourceFormat::Text,
@@ -353,10 +337,10 @@ mod tests {
         );
         assert!(queue.claim_next(start).await.unwrap().is_none());
 
-        let listed = queue.list("alice", None, 10).await.unwrap();
+        let listed = queue.list(10).await.unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].job_id, "second", "newest first");
-        assert!(queue.list("bob", None, 10).await.unwrap().is_empty());
+        assert_eq!(queue.list(1).await.unwrap().len(), 1);
 
         let mut finished = queue.get("first").await.unwrap().unwrap();
         finished.state = JobState::Done;

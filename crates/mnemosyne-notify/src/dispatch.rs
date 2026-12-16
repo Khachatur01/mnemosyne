@@ -22,8 +22,8 @@ fn default_max_delivery_age_hours() -> u32 {
     24
 }
 
-/// `[notify]`: the reminder scheduler, its channels, and per-user preferences
-/// seeded from config (a user's own setting, made through the API, wins).
+/// `[notify]`: the reminder scheduler, its channels, and the owner's preference
+/// seeded from config (the owner's own setting, made through the API, wins).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotifyConfig {
@@ -42,7 +42,7 @@ pub struct NotifyConfig {
     #[serde(default)]
     pub channels: Vec<ChannelConfig>,
     #[serde(default)]
-    pub preferences: Vec<NotificationPreference>,
+    pub preference: Option<NotificationPreference>,
 }
 
 impl NotifyConfig {
@@ -62,7 +62,7 @@ impl Default for NotifyConfig {
             max_attempts: default_max_attempts(),
             max_delivery_age_hours: default_max_delivery_age_hours(),
             channels: Vec::new(),
-            preferences: Vec::new(),
+            preference: None,
         }
     }
 }

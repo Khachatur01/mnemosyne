@@ -18,7 +18,7 @@ const MAX_EXTRACTED_BODY_CHARS: usize = 4_000;
 const MAX_QUOTES: usize = 5;
 const MAX_QUOTE_CHARS: usize = 1_000;
 
-/// A candidate entry on its way into a space's inbox, from an agent's
+/// A candidate entry on its way into the inbox, from an agent's
 /// `remember` call or from extraction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Proposal {
