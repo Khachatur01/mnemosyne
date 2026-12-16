@@ -178,13 +178,16 @@ async fn refuses_other_paths_methods_and_large_bodies() {
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
     }
 
-    let patch = client
-        .patch(format!("{web_url}/api/v1/session"))
+    let other_method = client
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{web_url}/api/v1/session"),
+        )
         .bearer_auth(OWNER_TOKEN)
         .send()
         .await
         .unwrap();
-    assert_eq!(patch.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(other_method.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     let too_large = client
         .post(format!("{web_url}/api/v1/inbox"))

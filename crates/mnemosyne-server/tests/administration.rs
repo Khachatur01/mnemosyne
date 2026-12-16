@@ -1293,3 +1293,247 @@ async fn the_inbox_says_when_a_destination_is_taken() {
         .await;
     assert_eq!(archived["title"], "Mnemosyne once more", "{archived}");
 }
+
+impl Running {
+    async fn patch(&self, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = self
+            .http
+            .patch(format!("{}/v1/entries/{path}", self.base_url))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn delete(&self, token: &str, path: &str) -> (StatusCode, Value) {
+        let response = self
+            .http
+            .delete(format!("{}/v1/entries/{path}", self.base_url))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test]
+async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
+    use chrono::{Duration, Utc};
+    let directory = tempfile::tempdir().unwrap();
+    let (server, token_path) = start(directory.path()).await;
+    let owner = read_token(&token_path.unwrap());
+    server
+        .act_ok(
+            &owner,
+            json!({ "action": "put_channel", "name": "journal", "kind": "log" }),
+        )
+        .await;
+    let response = server
+        .http
+        .put(format!("{}/v1/notifications/preferences", server.base_url))
+        .bearer_auth(&owner)
+        .json(&json!({ "channels": ["journal"], "deliver_at": "00:00", "timezone": "UTC" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let today = Utc::now().date_naive().to_string();
+    for entry in [
+        json!({ "entry_type": "person", "title": "Sam", "body": "A friend.", "extra": { "nickname": "sammy" } }),
+        json!({ "entry_type": "commitment", "title": "Call Sam", "body": "About [[sam]].", "due": today }),
+        json!({ "entry_type": "decision", "title": "Plan", "body": "Ask [[sam]] and [[people/sam|Sam]]. `[[people/sam]]` stays code." }),
+    ] {
+        accept(&server, &owner, entry).await;
+    }
+
+    // Fields change, and `null` removes optional ones.
+    let (status, edited) = server
+        .patch(
+            &owner,
+            "people/sam.md",
+            json!({ "title": "Sam Smith", "stale_after": "2030-01-01", "author": "me", "sources": ["met at work"], "extra": { "nickname": null, "team": "firmware" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["path"], "people/sam.md");
+    let (_, sam) = server.get(&owner, "/v1/entries/people/sam.md").await;
+    assert_eq!(sam["title"], "Sam Smith");
+    assert_eq!(sam["stale_after"], "2030-01-01");
+    assert_eq!(sam["sources"], json!(["met at work"]));
+    assert_eq!(sam["extra"]["team"], "firmware");
+    assert!(sam["extra"].get("nickname").is_none(), "{sam}");
+    let (status, _) = server
+        .patch(&owner, "people/sam.md", json!({ "stale_after": null }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, sam) = server.get(&owner, "/v1/entries/people/sam.md").await;
+    assert!(sam["stale_after"].is_null());
+
+    // What cannot work is refused before anything changes.
+    for (refused, expected) in [
+        (json!({}), StatusCode::BAD_REQUEST),
+        (json!({ "colour": "blue" }), StatusCode::BAD_REQUEST),
+        (
+            json!({ "extra": { "status": "x" } }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({ "due": "2030-01-01" }), StatusCode::BAD_REQUEST),
+        (json!({ "entry_type": "nothing" }), StatusCode::BAD_REQUEST),
+        (json!({ "status": "inbox" }), StatusCode::BAD_REQUEST),
+        (json!({ "path": "inbox/sam.md" }), StatusCode::BAD_REQUEST),
+        (json!({ "path": "archive/sam.md" }), StatusCode::BAD_REQUEST),
+        (json!({ "path": "decisions/plan.md" }), StatusCode::CONFLICT),
+    ] {
+        let (status, reply) = server.patch(&owner, "people/sam.md", refused.clone()).await;
+        assert_eq!(status, expected, "{refused} -> {reply}");
+    }
+    let (status, _) = server
+        .patch(
+            &owner,
+            "commitments/call-sam.md",
+            json!({ "entry_type": "decision" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a due date needs its type");
+    let (status, _) = server
+        .patch(&owner, "people/nobody.md", json!({ "title": "x" }))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, proposal) = server
+        .post(
+            &owner,
+            "/v1/inbox",
+            json!({ "entry_type": "decision", "title": "Later", "body": "Maybe." }),
+        )
+        .await;
+    let inbox_path = proposal["inbox_path"].as_str().unwrap();
+    let (status, _) = server
+        .patch(&owner, inbox_path, json!({ "title": "Sooner" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "proposals are reviewed");
+
+    // A reminder is recorded for the commitment before it moves.
+    let report = server
+        .service
+        .run_reminder_tick(Utc::now() + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(report.new_reminders, 1);
+
+    // Renaming rewrites every link to the entry; code stays as written.
+    let (status, moved) = server
+        .patch(
+            &owner,
+            "people/sam.md",
+            json!({ "path": "people/sam-smith.md" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(
+        moved["relinked"],
+        json!(["commitments/call-sam.md", "decisions/plan.md"])
+    );
+    let (_, plan) = server.get(&owner, "/v1/entries/decisions/plan.md").await;
+    assert_eq!(
+        plan["body"].as_str().unwrap().trim(),
+        "Ask [[people/sam-smith]] and [[people/sam-smith|Sam]]. `[[people/sam]]` stays code."
+    );
+    assert_eq!(
+        server.get(&owner, "/v1/entries/people/sam.md").await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, sam) = server.get(&owner, "/v1/entries/people/sam-smith.md").await;
+    assert_eq!(
+        sam["backlinks"],
+        json!(["commitments/call-sam.md", "decisions/plan.md"])
+    );
+
+    // A moved commitment keeps its reminders: nothing fires twice.
+    let (_, moved) = server
+        .patch(
+            &owner,
+            "commitments/call-sam.md",
+            json!({ "path": "commitments/call-sam-smith.md", "title": "Call Sam Smith" }),
+        )
+        .await;
+    assert_eq!(moved["reminders_moved"], 1, "{moved}");
+    let report = server
+        .service
+        .run_reminder_tick(Utc::now() + Duration::minutes(2))
+        .await
+        .unwrap();
+    assert_eq!(report.new_reminders, 0, "already reminded");
+
+    // Archiving moves the entry under archive/; making it active brings it back.
+    let (status, archived) = server
+        .patch(&owner, "decisions/plan.md", json!({ "status": "archived" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert_eq!(archived["path"], "archive/decisions/plan.md");
+    let (status, _) = server
+        .patch(
+            &owner,
+            "archive/decisions/plan.md",
+            json!({ "status": "stale" }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "archived entries come back as active"
+    );
+    let (_, restored) = server
+        .patch(
+            &owner,
+            "archive/decisions/plan.md",
+            json!({ "status": "active" }),
+        )
+        .await;
+    assert_eq!(restored["path"], "decisions/plan.md");
+    assert_eq!(restored["status"], "active");
+
+    // Deleting says which links now lead nowhere; index.md stays.
+    let (status, deleted) = server.delete(&owner, "people/sam-smith.md").await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(
+        deleted["dangling_links_from"],
+        json!(["commitments/call-sam-smith.md", "decisions/plan.md"])
+    );
+    assert_eq!(
+        server
+            .get(&owner, "/v1/entries/people/sam-smith.md")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, graph) = server.get(&owner, "/v1/graph").await;
+    assert!(
+        graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == "people/sam-smith" && node["missing"] == true),
+        "{graph}"
+    );
+    assert_eq!(
+        server.delete(&owner, "index.md").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        server.delete(&owner, "people/sam-smith.md").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        server
+            .patch(&owner, "index.md", json!({ "body": "# My vault\n" }))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST,
+        "index.md is not an entry"
+    );
+}

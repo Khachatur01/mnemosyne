@@ -125,6 +125,8 @@ Sign in with the owner token. Tick **Keep me signed in on this device** to remem
 
 Forms offer choices instead of free text wherever the set is known (entry types, time zones, reminder days), and actions that would be refused are disabled with the reason beside them. The server checks everything again.
 
+**Changing an entry.** Below an entry, **Edit** changes its title, type, text, status, stale-after date, attribution, author and sources, plus the due date or schedule when its type has them; only what you changed is saved, and an emptied field is removed. Status offers only the allowed next steps: archiving moves the entry under `archive/`, making an archived entry active moves it back. **Move or rename** gives it a new path; links to it in other entries are rewritten and its reminders follow it. **Delete** removes it after you confirm (git history keeps it) and lists the entries whose links now lead nowhere. Inbox proposals are changed through review instead, and the vault's `index.md` offers none of these.
+
 ---
 
 ## 4. The command line
@@ -406,6 +408,7 @@ Other MCP clients take the same URL and header, often as JSON:
 |---|---|
 | `search` | Search entries |
 | `read` | Read an entry and its links |
+| `update_entry`, `delete_entry` | Change, rename, archive or delete an entry |
 | `remember` | Propose an entry (goes to the inbox, attributed `ai-inferred` unless it says otherwise) |
 | `ingest` | Queue a text or transcript for extraction; returns a job at once. Needs a chat model |
 | `ingest_jobs`, `ingest_job`, `cancel_ingest_job` | Follow, read and cancel ingest jobs |
@@ -664,6 +667,8 @@ All endpoints except `/healthz` and `POST /v1/link-codes/redeem` need `Authoriza
 | `GET` | `/v1/session` | | Checks the token: `reminders_available` and the `entry_types` |
 | `POST` | `/v1/search` | `query`, `entry_types`, `include_inbox`, `include_archived`, `as_of_date`, `limit`, `offset` | Search |
 | `GET` | `/v1/entries/{path}` | | Read an entry and its links (`links` maps each link as written to the entry path it leads to) |
+| `PATCH` | `/v1/entries/{path}` | `path`, `title`, `entry_type`, `body`, `status`, `stale_after`, `due`, `remind`, `remind_until`, `attribution`, `author`, `sources`, `extra` | Change an entry (not an inbox proposal, not `index.md`): fields left out stay, `null` removes an optional one, `extra` values set your own fields and `null` removes them. A new `path` renames or moves it: every link and path reference to it is rewritten and its reminders follow, in one commit. `status: archived` moves it under `archive/`, `active` brings it back. Answers `previous_path`, `path`, `status`, `relinked`, `reminders_moved` |
+| `DELETE` | `/v1/entries/{path}` | | Delete an entry (git history keeps it); `dangling_links_from` lists entries whose links now lead nowhere |
 | `GET` | `/v1/inbox` | `limit`, `offset` | List the inbox |
 | `POST` | `/v1/inbox` | `entry_type`, `title`, `body`, `attribution`, `sources`, `target_path`, `stale_after`, `due`, `extra` | Propose an entry (201, or 200 with `outcome: duplicate`) |
 | `POST` | `/v1/inbox/review` | `inbox_path`, `decision`, and only what that decision takes: `accept`/`edit`: `destination_path`, `title`, `body`, `entry_type`, `stale_after` (an edit changes at least one); `merge`: `merge_into`, `body`; `reject`: nothing | Review a proposal |
@@ -714,7 +719,7 @@ The answer is `{"summary": "...", "revision": 7}` (the new configuration revisio
 
 ### MCP tools
 
-`search`, `read`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `link_chat`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`. The endpoint is `POST /mcp` with the owner token; `tools/list` describes each tool's arguments.
+`search`, `read`, `update_entry` (the entry is `path`, a rename is `new_path`), `delete_entry`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `link_chat`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`. The endpoint is `POST /mcp` with the owner token; `tools/list` describes each tool's arguments.
 
 ### CLI commands
 
@@ -725,6 +730,9 @@ List commands (`search`, `inbox list`, `commitments`, `reminders`, `upcoming`, `
 | `mnemosyne-cli whoami` | Check the token; whether reminders are available, and the entry types |
 | `mnemosyne-cli search <query> [--type T]… [--include-inbox] [--include-archived] [--as-of D] [--limit N]` | Search |
 | `mnemosyne-cli read <path>` | Read an entry |
+| `mnemosyne-cli edit <path> [--title …] [--type …] [--body …\|--body-file …] [--status …] [--stale-after …] [--due …] [--remind …] [--attribution …] [--author …] [--source …]… [--extra KEY=VALUE]… [--unset KEY]…` | Change an entry; `--clear-<field>` removes an optional field |
+| `mnemosyne-cli mv <path> <new-path>` | Rename or move an entry; links and reminders follow |
+| `mnemosyne-cli rm <path>` | Delete an entry |
 | `mnemosyne-cli remember --type T --title … --body … [--attribution A] [--source X]… [--target-path P] [--stale-after D] [--due D] [--extra KEY=VALUE]…` | Propose an entry |
 | `mnemosyne-cli ingest [FILE or -] [--format text\|markdown\|chat-json] [--owner NAME]… [--source-kind K] [--source-reference R] [--captured-at TIME] [--force]` | Queue a source; prints the job id |
 | `mnemosyne-cli ingest-jobs`, `ingest-job ID`, `cancel-ingest ID` | Follow, read and cancel ingest jobs |

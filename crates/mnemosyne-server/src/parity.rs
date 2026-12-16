@@ -7,7 +7,10 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
     ("/healthz", &[]),
     ("/v1/session", &["whoami"]),
     ("/v1/search", &["search"]),
-    ("/v1/entries/{*entry_path}", &["read"]),
+    (
+        "/v1/entries/{*entry_path}",
+        &["read", "update_entry", "delete_entry"],
+    ),
     ("/v1/inbox", &["review_inbox", "remember"]),
     ("/v1/inbox/review", &["review_inbox"]),
     ("/v1/inbox/merge-draft", &["review_inbox"]),

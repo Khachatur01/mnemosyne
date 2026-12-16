@@ -1049,6 +1049,362 @@ async function entryView(route) {
     VIEWS.graph && entry.status !== "inbox"
       ? element("p", null, element("a", { href: routeHref("graph", { focus: entry.path }) }, "Show in the graph"))
       : null,
+    entryManagement(entry),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Changing an entry: edit, move, delete
+
+/** The statuses an entry may be given next (the server's lifecycle rules). */
+const STATUS_TRANSITIONS = {
+  active: ["contested", "stale", "archived"],
+  contested: ["active", "archived"],
+  stale: ["active", "archived"],
+  archived: ["active"],
+};
+
+/** A path as the server would take it: inside the vault, ending in `.md`. */
+const ENTRY_PATH_PATTERN = /^[^\s]+\.md$/;
+
+function plural(count, one, many) {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** What happened besides the edit itself, for the notice after saving. */
+function updateSummary(verb, response) {
+  const parts = [verb];
+  if (response.path !== response.previous_path) {
+    parts.push(`now at ${response.path}`);
+  }
+  if (response.relinked.length) {
+    parts.push(`${plural(response.relinked.length, "entry", "entries")} relinked`);
+  }
+  if (response.reminders_moved) {
+    parts.push(`${plural(response.reminders_moved, "reminder", "reminders")} moved with it`);
+  }
+  return `${parts.join("; ")}.`;
+}
+
+/** A button that is disabled with its reason beside it while `reason()` gives one. */
+function guardedButton(button, reason) {
+  const why = element("span", { class: "hint" });
+  const sync = () => {
+    const text = reason();
+    button.disabled = Boolean(text);
+    button.title = text || "";
+    why.textContent = text || "";
+  };
+  return { element: element("span", { class: "row-inline" }, button, why), sync };
+}
+
+/** Whether every visible control of `container` is valid; reports the first that is not. */
+function visibleControlsValid(container) {
+  const invalid = [...container.querySelectorAll("input, textarea, select")].find(
+    (control) => !control.closest("[hidden]") && !control.checkValidity(),
+  );
+  if (invalid) {
+    invalid.reportValidity();
+    return false;
+  }
+  return true;
+}
+
+/** Text kept in `extra` under `key`, or "" when there is none. */
+function extraText(entry, key) {
+  const value = entry.extra[key];
+  return typeof value === "string" ? value : "";
+}
+
+/**
+ * Edits an entry's fields. Only changed fields are sent; clearing an
+ * optional one sends `null`.
+ */
+function entryEditor(entry) {
+  const titleInput = element("input", { type: "text", value: entry.title || "", maxlength: 300 });
+  const bodyInput = element("textarea", { class: "tall", required: true });
+  bodyInput.value = entry.body;
+
+  const offered = entryTypes().some((definition) => definition.name === entry.entry_type);
+  // A type the server no longer offers stays selectable only as it is.
+  const typeSelect = offered
+    ? entryTypeSelect(entry.entry_type)
+    : select(
+        [[entry.entry_type, `${entry.entry_type} (no longer offered)`], ...entryTypes().map((definition) => [definition.name, definition.name])],
+        entry.entry_type,
+      );
+  const statusChoices = [entry.status, ...(STATUS_TRANSITIONS[entry.status] || [])];
+  const statusSelect = select(
+    statusChoices.map((status) => [status, status === entry.status ? `${status} (now)` : status]),
+    entry.status,
+  );
+  const statusHint = element("span", { class: "hint" });
+  const staleInput = element("input", { type: "date", value: entry.stale_after || "" });
+
+  const currentDue = extraText(entry, "due");
+  const currentRemind = extraText(entry, "remind");
+  const currentUntil = extraText(entry, "remind_until");
+  const dueInput = element("input", { type: "date", value: currentDue });
+  const dueFields = element("div", { class: "row" }, labelled("Due", dueInput, "Empty for no due date."));
+  const repeats = checkbox("Remind on a schedule", Boolean(currentRemind));
+  const repeatBuilder = scheduleBuilder(currentRemind || undefined);
+  const repeatUntil = element("input", { type: "date", value: currentUntil, "aria-label": "Until" });
+  const repeatDetails = element(
+    "div",
+    { class: "stack" },
+    repeatBuilder.element,
+    labelled("Until", repeatUntil, "Optional; no reminders after this date."),
+  );
+  const scheduleFields = element("div", { class: "stack" }, repeats.label, repeatDetails);
+  const typeWarning = element("div");
+
+  const attributionSelect = select([["", "None"], ...Object.entries(ATTRIBUTIONS)], entry.attribution || "");
+  const authorInput = element("input", { type: "text", value: entry.author || "", maxlength: 300 });
+  const sources = listEditor(entry.sources, "https://…, meeting 2026-12-01", "Add source");
+
+  const changes = () => {
+    const update = {};
+    const title = titleInput.value.trim();
+    if (title !== (entry.title || "")) {
+      update.title = title || null;
+    }
+    if (bodyInput.value.trimEnd() !== entry.body.trimEnd()) {
+      update.body = bodyInput.value;
+    }
+    const entryType = typeSelect.value;
+    if (entryType !== entry.entry_type) {
+      update.entry_type = entryType;
+    }
+    if (statusSelect.value !== entry.status) {
+      update.status = statusSelect.value;
+    }
+    if (staleInput.value !== (entry.stale_after || "")) {
+      update.stale_after = staleInput.value || null;
+    }
+    // Fields the chosen type does not have are removed.
+    const due = hasDueDates(entryType) ? dueInput.value : "";
+    if (due !== currentDue) {
+      update.due = due || null;
+    }
+    const remind = hasSchedules(entryType) && repeats.input.checked ? repeatBuilder.value() : "";
+    if (remind !== currentRemind) {
+      update.remind = remind || null;
+    }
+    const until = remind ? repeatUntil.value : "";
+    if (until !== currentUntil) {
+      update.remind_until = until || null;
+    }
+    if (attributionSelect.value !== (entry.attribution || "")) {
+      update.attribution = attributionSelect.value || null;
+    }
+    const author = authorInput.value.trim();
+    if (author !== (entry.author || "")) {
+      update.author = author || null;
+    }
+    const sourceValues = sources.values();
+    if (sourceValues.join("\n") !== entry.sources.join("\n")) {
+      update.sources = sourceValues;
+    }
+    return update;
+  };
+
+  const messageArea = element("div");
+  const saveButton = element("button", { type: "submit", class: "primary" }, "Save");
+  const save = guardedButton(saveButton, () => (Object.keys(changes()).length ? null : "Nothing changed yet."));
+  const sync = () => {
+    const entryType = typeSelect.value;
+    dueFields.hidden = !hasDueDates(entryType);
+    scheduleFields.hidden = !hasSchedules(entryType);
+    repeatDetails.hidden = !repeats.input.checked;
+    const dropped = [
+      currentDue && !hasDueDates(entryType) ? "due date" : null,
+      currentRemind && !hasSchedules(entryType) ? "schedule" : null,
+    ].filter(Boolean);
+    typeWarning.replaceChildren(
+      dropped.length ? notice("warning", `Saving removes the ${dropped.join(" and ")}: ${entryType} entries have none.`) : "",
+    );
+    const wanted = statusSelect.value;
+    const unarchived = entry.path.startsWith("archive/") ? entry.path.slice("archive/".length) : entry.path;
+    statusHint.textContent =
+      wanted === "archived" && entry.status !== "archived"
+        ? `Archiving moves it to archive/${entry.path}.`
+        : wanted === "active" && entry.status === "archived"
+          ? `Making it active moves it back to ${unarchived}.`
+          : "";
+    save.sync();
+  };
+
+  const form = element(
+    "form",
+    {
+      class: "stack",
+      novalidate: true,
+      onsubmit: (event) => {
+        event.preventDefault();
+        if (!visibleControlsValid(form)) {
+          return;
+        }
+        busy(saveButton, messageArea, async () => {
+          const response = await api("PATCH", `/v1/entries/${entryPathSegments(entry.path)}`, changes());
+          setFlash("success", updateSummary("Saved", response));
+          navigate(entryHref(response.path));
+        }).then(sync);
+      },
+    },
+    element(
+      "div",
+      { class: "row" },
+      labelled("Title", titleInput),
+      labelled("Type", typeSelect),
+      labelled("Status", element("div", { class: "stack" }, statusSelect, statusHint)),
+      labelled("Stale after", staleInput),
+    ),
+    typeWarning,
+    dueFields,
+    scheduleFields,
+    labelled("Text", bodyInput, "Markdown. Link other entries with [[path/to/entry]]."),
+    element(
+      "div",
+      { class: "row" },
+      labelled("Attribution", attributionSelect),
+      labelled("Author", authorInput, "Empty for none."),
+    ),
+    labelled("Sources", sources.element),
+    element("div", { class: "actions" }, save.element),
+    messageArea,
+  );
+  // Removing a source is a click, not an input; check again after it.
+  for (const kind of ["input", "change", "click"]) {
+    form.addEventListener(kind, () => setTimeout(sync));
+  }
+  sync();
+  return form;
+}
+
+/** Renames or moves an entry; links to it everywhere follow. */
+function entryMover(entry) {
+  const archived = entry.status === "archived";
+  const pathInput = element("input", {
+    type: "text",
+    class: "path",
+    value: entry.path,
+    required: true,
+    spellcheck: "false",
+    autocomplete: "off",
+    "aria-label": "New path",
+  });
+  const reason = () => {
+    const target = pathInput.value.trim();
+    if (target === entry.path) {
+      return "Type the new path first.";
+    }
+    if (!ENTRY_PATH_PATTERN.test(target)) {
+      return "A path ends in .md and has no spaces.";
+    }
+    if (target.startsWith("/") || target.split("/").some((segment) => segment === ".." || segment === "." || segment === "")) {
+      return "A path stays inside the vault, without empty, . or .. parts.";
+    }
+    if (target === "index.md") {
+      return "index.md is the vault's own page.";
+    }
+    if (target.startsWith("inbox/")) {
+      return "inbox/ holds proposals only.";
+    }
+    if (archived && !target.startsWith("archive/")) {
+      return "An archived entry stays under archive/; make it active (Edit → Status) to bring it back.";
+    }
+    if (!archived && target.startsWith("archive/")) {
+      return "Only archived entries live under archive/; archive it with Edit → Status.";
+    }
+    return null;
+  };
+  const messageArea = element("div");
+  const moveButton = element("button", { type: "submit", class: "primary" }, "Move");
+  const move = guardedButton(moveButton, reason);
+  pathInput.addEventListener("input", move.sync);
+  move.sync();
+  return element(
+    "form",
+    {
+      class: "stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        if (reason()) {
+          return;
+        }
+        busy(moveButton, messageArea, async () => {
+          const response = await api("PATCH", `/v1/entries/${entryPathSegments(entry.path)}`, {
+            path: pathInput.value.trim(),
+          });
+          setFlash("success", updateSummary("Moved", response));
+          navigate(entryHref(response.path));
+        }).then(move.sync);
+      },
+    },
+    labelled("New path", pathInput, "Links to it in other entries are rewritten, and its reminders follow it."),
+    element("div", { class: "actions" }, move.element),
+    messageArea,
+  );
+}
+
+/** Deletes an entry; git history keeps it. */
+function entryDeleter(entry) {
+  const messageArea = element("div");
+  const linkedFrom = entry.backlinks.length;
+  const deleteButton = element("button", { type: "button", class: "danger" }, "Delete entry");
+  deleteButton.addEventListener("click", () => {
+    if (!confirm(`Delete ${entry.path}? Git history keeps it, but links to it will lead nowhere.`)) {
+      return;
+    }
+    busy(deleteButton, messageArea, async () => {
+      const response = await api("DELETE", `/v1/entries/${entryPathSegments(entry.path)}`);
+      const dangling = response.dangling_links_from;
+      setFlash(
+        dangling.length ? "warning" : "success",
+        dangling.length
+          ? [
+              `Deleted ${response.path}. These entries still link to it, now to nothing: `,
+              dangling.map((path, index) => [index ? ", " : "", entryLink(path)]),
+              ".",
+            ]
+          : `Deleted ${response.path}.`,
+      );
+      navigate(defaultRoute());
+    });
+  });
+  return element(
+    "div",
+    { class: "stack" },
+    element(
+      "p",
+      { class: "hint" },
+      linkedFrom
+        ? `${plural(linkedFrom, "entry links", "entries link")} here; those links will lead nowhere. Git history keeps the entry.`
+        : "No entry links here. Git history keeps the entry.",
+    ),
+    element("div", { class: "actions" }, deleteButton),
+    messageArea,
+  );
+}
+
+/**
+ * Edit, move and delete for an entry. Proposals are changed in the inbox
+ * instead, and the vault's own `index.md` is not an entry the server changes.
+ */
+function entryManagement(entry) {
+  if (entry.status === "inbox" || entry.path.startsWith("inbox/")) {
+    return element("p", { class: "hint" }, "This is a proposal: ", element("a", { href: "#/inbox" }, "review it in the inbox"), ".");
+  }
+  if (entry.path === "index.md") {
+    return null;
+  }
+  return element(
+    "section",
+    { class: "stack" },
+    element("h3", null, "Change this entry"),
+    details("Edit", false, entryEditor(entry)),
+    details("Move or rename", false, entryMover(entry)),
+    details("Delete", false, entryDeleter(entry)),
   );
 }
 

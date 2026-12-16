@@ -149,23 +149,7 @@ impl TryFrom<WriteInboxFields> for WriteInboxRequest {
             return Err("`remind_until` needs a `remind` schedule".to_owned());
         }
         for key in fields.extra.keys() {
-            if SERVICE_KEYS.contains(&key.as_str()) {
-                return Err(format!(
-                    "`extra` cannot set `{key}`; it is a field of its own or set by the service"
-                ));
-            }
-            let well_formed = !key.is_empty()
-                && key.len() <= 64
-                && key.chars().all(|character| {
-                    character.is_ascii_lowercase()
-                        || character.is_ascii_digit()
-                        || matches!(character, '_' | '-')
-                });
-            if !well_formed {
-                return Err(format!(
-                    "`extra` field name `{key}`: use lowercase letters, digits, `_` or `-`"
-                ));
-            }
+            check_extra_key(key)?;
         }
         Ok(Self { fields })
     }
@@ -1030,4 +1014,223 @@ pub struct IngestJobsQuery {
 pub struct IngestJobsResponse {
     pub jobs: Vec<IngestJobView>,
     pub page: PageInfo,
+}
+
+/// A change to a field that may be absent: a new value, or `null` to remove it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Patch<T> {
+    Set(T),
+    Clear,
+}
+
+impl<T> Patch<T> {
+    pub fn into_option(self) -> Option<T> {
+        match self {
+            Self::Set(value) => Some(value),
+            Self::Clear => None,
+        }
+    }
+}
+
+impl<T: Serialize> Serialize for Patch<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Set(value) => value.serialize(serializer),
+            Self::Clear => serializer.serialize_none(),
+        }
+    }
+}
+
+/// Reads a field that is left out (no change), `null` (remove it) or a value.
+fn patch<'de, D, T>(deserializer: D) -> Result<Option<Patch<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(match Option::<T>::deserialize(deserializer)? {
+        Some(value) => Patch::Set(value),
+        None => Patch::Clear,
+    }))
+}
+
+/// The statuses an entry may be given directly; `inbox` is the review's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    Active,
+    Contested,
+    Stale,
+    /// Moves the entry under `archive/` unless `path` says where.
+    Archived,
+}
+
+impl From<EntryStatus> for mnemosyne_core::LifecycleStatus {
+    fn from(status: EntryStatus) -> Self {
+        match status {
+            EntryStatus::Active => Self::Active,
+            EntryStatus::Contested => Self::Contested,
+            EntryStatus::Stale => Self::Stale,
+            EntryStatus::Archived => Self::Archived,
+        }
+    }
+}
+
+/// Changes to an existing entry: any of its fields, and its path. Fields
+/// left out stay as they are; `null` removes an optional one. Whether `due`
+/// and `remind` suit the entry's type, and whether the new path is free, is
+/// checked when the request runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "UpdateEntryFields", into = "UpdateEntryFields")]
+pub struct UpdateEntryRequest {
+    fields: UpdateEntryFields,
+}
+
+/// The wire form of [`UpdateEntryRequest`], before its rules are checked.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateEntryFields {
+    /// A new path: the entry is renamed or moved, and every link to it with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<EntryPath>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title: Option<Patch<Line>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_type: Option<EntryTypeName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Text>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<EntryStatus>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stale_after: Option<Patch<NaiveDate>>,
+    /// Types with due dates only.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub due: Option<Patch<NaiveDate>>,
+    /// Types with schedules only.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remind: Option<Patch<CronSchedule>>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remind_until: Option<Patch<NaiveDate>>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attribution: Option<Patch<ClaimAttribution>>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub author: Option<Patch<Line>>,
+    /// Replaces the sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<Line>>,
+    /// Fields of your own: a value sets one, `null` removes it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Option<Value>>,
+}
+
+impl TryFrom<UpdateEntryFields> for UpdateEntryRequest {
+    type Error = String;
+
+    fn try_from(fields: UpdateEntryFields) -> Result<Self, Self::Error> {
+        let unchanged = fields.path.is_none()
+            && fields.title.is_none()
+            && fields.entry_type.is_none()
+            && fields.body.is_none()
+            && fields.status.is_none()
+            && fields.stale_after.is_none()
+            && fields.due.is_none()
+            && fields.remind.is_none()
+            && fields.remind_until.is_none()
+            && fields.attribution.is_none()
+            && fields.author.is_none()
+            && fields.sources.is_none()
+            && fields.extra.is_empty();
+        if unchanged {
+            return Err("an update needs at least one changed field".to_owned());
+        }
+        if matches!(fields.remind, Some(Patch::Clear))
+            && matches!(fields.remind_until, Some(Patch::Set(_)))
+        {
+            return Err("`remind_until` needs a `remind` schedule".to_owned());
+        }
+        for key in fields.extra.keys() {
+            check_extra_key(key)?;
+        }
+        Ok(Self { fields })
+    }
+}
+
+impl From<UpdateEntryRequest> for UpdateEntryFields {
+    fn from(request: UpdateEntryRequest) -> Self {
+        request.fields
+    }
+}
+
+impl UpdateEntryRequest {
+    pub fn into_fields(self) -> UpdateEntryFields {
+        self.fields
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateEntryResponse {
+    pub previous_path: String,
+    pub path: String,
+    pub status: String,
+    /// Other entries whose links (or references) were rewritten to the new path.
+    pub relinked: Vec<String>,
+    /// Recorded and set reminders that moved with the entry.
+    pub reminders_moved: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteEntryResponse {
+    pub path: String,
+    /// Entries whose links led here and now lead nowhere.
+    pub dangling_links_from: Vec<String>,
+}
+
+/// A field of the caller's own: a well-formed name the service does not use.
+fn check_extra_key(key: &str) -> Result<(), String> {
+    if SERVICE_KEYS.contains(&key) {
+        return Err(format!(
+            "`extra` cannot set `{key}`; it is a field of its own or set by the service"
+        ));
+    }
+    let well_formed = !key.is_empty()
+        && key.len() <= 64
+        && key.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '_' | '-')
+        });
+    if well_formed {
+        Ok(())
+    } else {
+        Err(format!(
+            "`extra` field name `{key}`: use lowercase letters, digits, `_` or `-`"
+        ))
+    }
 }

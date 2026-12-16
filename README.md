@@ -68,6 +68,9 @@ Every request is checked when it is read: identifiers, URLs, emails and numbers 
 ```bash
 mnemosyne-cli search "dentist appointment"
 mnemosyne-cli read people/bob.md
+mnemosyne-cli edit people/bob.md --title "Bob Lee" --extra team=firmware
+mnemosyne-cli mv people/bob.md people/bob-lee.md
+mnemosyne-cli rm people/bob-lee.md
 
 mnemosyne-cli remember --type commitment \
   --title "Renew passport" --body "Before the March trip." --due 2027-02-01
@@ -139,6 +142,8 @@ All endpoints except `/healthz` and `POST /v1/link-codes/redeem` need `Authoriza
 | `GET` | `/v1/session` | Checks the token: whether reminders are available, the entry types |
 | `POST` | `/v1/search` | Hybrid (BM25 + vector) search |
 | `GET` | `/v1/entries/{path}` | Read an entry and its link neighborhood |
+| `PATCH` | `/v1/entries/{path}` | Change any field, the status or the path (links to it follow) |
+| `DELETE` | `/v1/entries/{path}` | Delete an entry |
 | `GET` `POST` | `/v1/inbox` | List the inbox; propose an entry |
 | `POST` | `/v1/inbox/review` | `accept`, `edit`, `merge` or `reject` a proposal |
 | `POST` | `/v1/inbox/merge-draft` | The chat model's draft of a merged text; changes nothing |
@@ -158,7 +163,7 @@ All endpoints except `/healthz` and `POST /v1/link-codes/redeem` need `Authoriza
 | `GET` | `/v1/admin/providers/{provider}/models` | The models a provider offers, to pick one for a task |
 | `GET` | `/v1/admin/history` | Configuration revisions |
 
-The MCP endpoint `/mcp` serves the tools `search`, `read`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `link_chat`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `administer`, `provider_models` and `admin_history`, with the same token. Every REST function has an MCP tool and the other way round (only `/healthz` is REST-only); a test in `crates/mnemosyne-server/src/parity.rs` fails when a route is added without its counterpart.
+The MCP endpoint `/mcp` serves the tools `search`, `read`, `update_entry`, `delete_entry`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `link_chat`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `administer`, `provider_models` and `admin_history`, with the same token. Every REST function has an MCP tool and the other way round (only `/healthz` is REST-only); a test in `crates/mnemosyne-server/src/parity.rs` fails when a route is added without its counterpart.
 
 The admin actions are `put_model_provider`, `remove_model_provider`, `route_task`, `put_channel`, `remove_channel`, `set_reminder_schedule`, `set_ingest_settings`, `set_committer`, `set_owner_names`, `put_entry_type` and `remove_entry_type`; the MCP `administer` tool describes the fields of each. Secrets go in as `"api_key": {"set": "..."}` (or `"clear"`) and never come back out.
 

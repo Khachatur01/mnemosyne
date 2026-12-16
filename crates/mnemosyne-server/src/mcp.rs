@@ -16,13 +16,15 @@ use crate::admin::{AdminAction, HistoryQueryParams};
 use crate::api_types::{
     CompleteCommitmentRequest, DEFAULT_PAGE_SIZE, IngestRequest, ListCommitmentsOptions,
     MergeDraftRequest, NotificationPreferenceUpdate, PageQuery, RemindersQueryParams,
-    ReviewInboxRequest, SearchRequest, SetReminderRequest, SnoozeRequest, WriteInboxRequest,
+    ReviewInboxRequest, SearchRequest, SetReminderRequest, SnoozeRequest, UpdateEntryRequest,
+    WriteInboxRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
 use crate::paging::{Page, PageOffset, PageSize};
 use crate::rest::extract_bearer_token;
 use crate::service::MnemosyneService;
+use mnemosyne_store::EntryPath;
 
 const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_MCP_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -307,6 +309,16 @@ struct McpListCommitmentsArgs {
 
 /// Parses a tool's arguments as the REST body type, so MCP and REST accept
 /// and refuse exactly the same requests.
+/// Takes the entry `path` out of a tool's arguments.
+fn take_path(tool: &str, arguments: &mut Value) -> Result<EntryPath, McpCallFailure> {
+    let raw = arguments
+        .as_object_mut()
+        .and_then(|fields| fields.remove("path"))
+        .and_then(|path| path.as_str().map(str::to_owned))
+        .ok_or_else(|| McpCallFailure::InvalidParams(format!("`{tool}` needs a `path`")))?;
+    EntryPath::new(&raw).map_err(|error| McpCallFailure::InvalidParams(format!("`path`: {error}")))
+}
+
 fn body<T: DeserializeOwned>(tool: &str, arguments: Value) -> Result<T, McpCallFailure> {
     serde_json::from_value(arguments).map_err(|error| {
         McpCallFailure::InvalidParams(format!("invalid `{tool}` arguments: {error}"))
@@ -350,6 +362,26 @@ async fn handle_tool_call(
             })?;
             let response = service.read_entry(raw_token, &args.path).await?;
             Ok(serde_json::to_value(response).expect("serializable EntryView"))
+        }
+        "update_entry" => {
+            let mut arguments = parsed.arguments;
+            let path = take_path("update_entry", &mut arguments)?;
+            // The entry is `path`; where it moves to is `new_path`.
+            if let Some(fields) = arguments.as_object_mut()
+                && let Some(new_path) = fields.remove("new_path")
+            {
+                fields.insert("path".to_owned(), new_path);
+            }
+            let request: UpdateEntryRequest = body("update_entry", arguments)?;
+            let response = service.update_entry(raw_token, path, request).await?;
+            Ok(serde_json::to_value(response).expect("serializable UpdateEntryResponse"))
+        }
+        "delete_entry" => {
+            let args: McpReadArgs = body("delete_entry", parsed.arguments)?;
+            let path = EntryPath::new(&args.path)
+                .map_err(|error| McpCallFailure::InvalidParams(format!("`path`: {error}")))?;
+            let response = service.delete_entry(raw_token, path).await?;
+            Ok(serde_json::to_value(response).expect("serializable DeleteEntryResponse"))
         }
         "remember" => {
             // What an agent writes is its inference unless it says otherwise.
@@ -657,6 +689,41 @@ pub(crate) fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Markdown entry path in the vault (e.g. `people/sam.md` or `index.md`)." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "update_entry",
+            "description": "Change an existing entry (not an inbox proposal; review those): any field, its status, or its path. Fields left out stay; `null` removes an optional one. A new `path` renames or moves the entry, rewriting every link and path reference to it, and its reminders follow. Status `archived` moves it under `archive/`; `active` brings it back. One commit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "The entry to change, e.g. `people/sam.md`." },
+                    "new_path": { "type": "string", "description": "Rename or move the entry to this path (e.g. `people/sam-smith.md`)." },
+                    "title": { "type": ["string", "null"] },
+                    "entry_type": { "type": "string", "description": "An entry type the server offers (`whoami`)." },
+                    "body": { "type": "string", "description": "The whole new Markdown body (supports `[[wikilinks]]`)." },
+                    "status": { "type": "string", "enum": ["active", "contested", "stale", "archived"] },
+                    "stale_after": { "type": ["string", "null"], "format": "date" },
+                    "due": { "type": ["string", "null"], "format": "date", "description": "Types with due dates only." },
+                    "remind": { "type": ["string", "null"], "description": "A cron line (`0 9 * * SAT`); types with schedules only." },
+                    "remind_until": { "type": ["string", "null"], "format": "date" },
+                    "attribution": { "type": ["string", "null"], "enum": ["stated-by-owner", "stated-by-other", "ai-inferred", null] },
+                    "author": { "type": ["string", "null"] },
+                    "sources": { "type": "array", "items": { "type": "string" }, "description": "Replaces the sources." },
+                    "extra": { "type": "object", "description": "Fields of your own (lowercase names): a value sets one, `null` removes it." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "delete_entry",
+            "description": "Delete an entry in one commit (git history keeps it). Links to it are left as they are and now lead nowhere; the answer lists the entries that have them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "The entry to delete, e.g. `people/sam.md`." }
                 },
                 "required": ["path"]
             }

@@ -440,6 +440,8 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
         BTreeSet::from([
             "search",
             "read",
+            "update_entry",
+            "delete_entry",
             "remember",
             "ingest",
             "list_commitments",
@@ -542,4 +544,36 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
     )
     .await;
     assert_eq!(with_space["error"]["code"], -32602, "{with_space}");
+
+    // Entries are renamed and deleted through MCP too.
+    let moved = call_tool(
+        &http,
+        base_url,
+        11,
+        "update_entry",
+        json!({ "path": "people/sam.md", "new_path": "people/sam-lee.md", "title": "Sam Lee" }),
+    )
+    .await;
+    assert_eq!(moved["path"], "people/sam-lee.md", "{moved}");
+    let read = call_tool(
+        &http,
+        base_url,
+        12,
+        "read",
+        json!({ "path": promoted_path }),
+    )
+    .await;
+    assert_eq!(read["outgoing_links"], json!(["people/sam-lee"]));
+    let deleted = call_tool(
+        &http,
+        base_url,
+        13,
+        "delete_entry",
+        json!({ "path": "people/sam-lee.md" }),
+    )
+    .await;
+    assert_eq!(
+        deleted["dangling_links_from"],
+        json!(["commitments/existing.md", promoted_path])
+    );
 }

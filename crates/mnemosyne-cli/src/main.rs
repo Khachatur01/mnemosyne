@@ -9,7 +9,7 @@ use mnemosyne_cli::{
     CliCommitmentsFilter, CliCompleteCommitmentRequest, CliError, CliIngestJob, CliIngestRequest,
     CliMergeDraftRequest, CliNotificationPreferenceUpdate, CliNotificationPreferenceView, CliPage,
     CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest,
-    CliSourceFormat, CliWriteInboxRequest, MnemosyneRestClient,
+    CliSourceFormat, CliUpdateEntryResponse, CliWriteInboxRequest, MnemosyneRestClient,
 };
 use mnemosyne_core::ClaimAttribution;
 
@@ -148,6 +148,20 @@ enum Command {
 
     /// Read a full OKF entry (or `index.md`) and its link neighborhood.
     Read { path: String },
+
+    /// Change an entry: any field or its status. Fields not given stay;
+    /// `--clear-*` removes an optional one. Not for inbox proposals (review them).
+    Edit {
+        path: String,
+        #[command(flatten)]
+        changes: EntryChanges,
+    },
+
+    /// Rename or move an entry; every link to it follows, and its reminders.
+    Mv { path: String, new_path: String },
+
+    /// Delete an entry (git history keeps it); lists links that now lead nowhere.
+    Rm { path: String },
 
     /// Propose a new memory entry into the review inbox.
     Remember {
@@ -499,6 +513,41 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     );
                 }
                 print_next_page(response.page.and_then(|page| page.next_offset));
+            }
+        }
+        Command::Edit { path, changes } => {
+            let changes = changes
+                .into_request()
+                .map_err(|error| CliError::Config(format!("cannot read the new body: {error}")))?;
+            let update = client.update_entry(&path, &changes).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&update)?);
+            } else {
+                print_update(&update);
+            }
+        }
+        Command::Mv { path, new_path } => {
+            let update = client
+                .update_entry(&path, &serde_json::json!({ "path": new_path }))
+                .await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&update)?);
+            } else {
+                print_update(&update);
+            }
+        }
+        Command::Rm { path } => {
+            let deleted = client.delete_entry(&path).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&deleted)?);
+            } else {
+                println!("Deleted `{}`", deleted.path);
+                if !deleted.dangling_links_from.is_empty() {
+                    println!(
+                        "Links to it now lead nowhere in: {}",
+                        deleted.dangling_links_from.join(", ")
+                    );
+                }
             }
         }
         Command::Read { path } => {
@@ -1189,6 +1238,138 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+/// The fields `edit` can change.
+#[derive(Debug, clap::Args)]
+struct EntryChanges {
+    #[arg(long, conflicts_with = "clear_title")]
+    title: Option<String>,
+    #[arg(long)]
+    clear_title: bool,
+    #[arg(long = "type")]
+    entry_type: Option<String>,
+    /// The whole new body; `-` reads it from stdin.
+    #[arg(long, conflicts_with = "body_file")]
+    body: Option<String>,
+    /// Read the new body from a file.
+    #[arg(long)]
+    body_file: Option<std::path::PathBuf>,
+    #[arg(long, value_parser = ["active", "contested", "stale", "archived"])]
+    status: Option<String>,
+    #[arg(long, conflicts_with = "clear_stale_after")]
+    stale_after: Option<NaiveDate>,
+    #[arg(long)]
+    clear_stale_after: bool,
+    #[arg(long, conflicts_with = "clear_due")]
+    due: Option<NaiveDate>,
+    #[arg(long)]
+    clear_due: bool,
+    /// A cron line, such as `0 9 * * SAT`.
+    #[arg(long, conflicts_with = "clear_remind")]
+    remind: Option<String>,
+    #[arg(long)]
+    clear_remind: bool,
+    #[arg(long, conflicts_with = "clear_remind_until")]
+    remind_until: Option<NaiveDate>,
+    #[arg(long)]
+    clear_remind_until: bool,
+    #[arg(long, value_parser = ["stated-by-owner", "stated-by-other", "ai-inferred"], conflicts_with = "clear_attribution")]
+    attribution: Option<String>,
+    #[arg(long)]
+    clear_attribution: bool,
+    #[arg(long, conflicts_with = "clear_author")]
+    author: Option<String>,
+    #[arg(long)]
+    clear_author: bool,
+    /// Replaces the sources (repeatable).
+    #[arg(long = "source")]
+    sources: Vec<String>,
+    /// Set a field of your own, `KEY=VALUE` (VALUE is JSON or text; repeatable).
+    #[arg(long = "extra", value_parser = parse_extra_field)]
+    extra: Vec<(String, serde_json::Value)>,
+    /// Remove a field of your own (repeatable).
+    #[arg(long = "unset")]
+    unset: Vec<String>,
+}
+
+impl EntryChanges {
+    /// The request body: only what was asked for.
+    fn into_request(self) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        use serde_json::{Value, json};
+        let mut request = serde_json::Map::new();
+        let mut put = |key: &str, value: Option<Value>, clear: bool| {
+            if let Some(value) = value {
+                request.insert(key.to_owned(), value);
+            } else if clear {
+                request.insert(key.to_owned(), Value::Null);
+            }
+        };
+        put("title", self.title.map(Value::from), self.clear_title);
+        put("entry_type", self.entry_type.map(Value::from), false);
+        let body = match (self.body, self.body_file) {
+            (Some(body), _) if body == "-" => {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+                Some(text)
+            }
+            (Some(body), _) => Some(body),
+            (None, Some(file)) => Some(std::fs::read_to_string(file)?),
+            (None, None) => None,
+        };
+        put("body", body.map(Value::from), false);
+        put("status", self.status.map(Value::from), false);
+        put(
+            "stale_after",
+            self.stale_after.map(|date| json!(date)),
+            self.clear_stale_after,
+        );
+        put("due", self.due.map(|date| json!(date)), self.clear_due);
+        put("remind", self.remind.map(Value::from), self.clear_remind);
+        put(
+            "remind_until",
+            self.remind_until.map(|date| json!(date)),
+            self.clear_remind_until,
+        );
+        put(
+            "attribution",
+            self.attribution.map(Value::from),
+            self.clear_attribution,
+        );
+        put("author", self.author.map(Value::from), self.clear_author);
+        if !self.sources.is_empty() {
+            put("sources", Some(json!(self.sources)), false);
+        }
+        let mut extra = serde_json::Map::new();
+        for (key, value) in self.extra {
+            extra.insert(key, value);
+        }
+        for key in self.unset {
+            extra.insert(key, Value::Null);
+        }
+        if !extra.is_empty() {
+            put("extra", Some(Value::Object(extra)), false);
+        }
+        Ok(Value::Object(request))
+    }
+}
+
+/// Prints what moving or editing an entry did.
+fn print_update(update: &CliUpdateEntryResponse) {
+    if update.path == update.previous_path {
+        println!("Saved `{}` (status={})", update.path, update.status);
+    } else {
+        println!(
+            "Moved `{}` -> `{}` (status={})",
+            update.previous_path, update.path, update.status
+        );
+    }
+    if !update.relinked.is_empty() {
+        println!("Links rewritten in: {}", update.relinked.join(", "));
+    }
+    if update.reminders_moved > 0 {
+        println!("{} reminders moved with it", update.reminders_moved);
+    }
+}
+
 /// Parses `--extra KEY=VALUE`: VALUE as JSON when it parses, else as text.
 fn parse_extra_field(text: &str) -> Result<(String, serde_json::Value), String> {
     let (key, value) = text
@@ -1582,6 +1763,51 @@ mod tests {
         assert!(
             CliArgs::try_parse_from(["mnemosyne-cli", "read", "private", "people/sam.md"]).is_err()
         );
+    }
+
+    #[test]
+    fn edit_sends_only_what_was_asked_for() {
+        let edit = CliArgs::try_parse_from([
+            "mnemosyne-cli",
+            "edit",
+            "people/sam.md",
+            "--title",
+            "Sam Lee",
+            "--clear-stale-after",
+            "--extra",
+            "team=firmware",
+            "--unset",
+            "nickname",
+            "--status",
+            "archived",
+        ])
+        .unwrap();
+        let Command::Edit { path, changes } = edit.command else {
+            panic!("edit");
+        };
+        assert_eq!(path, "people/sam.md");
+        assert_eq!(
+            changes.into_request().unwrap(),
+            serde_json::json!({
+                "title": "Sam Lee",
+                "stale_after": null,
+                "status": "archived",
+                "extra": { "team": "firmware", "nickname": null }
+            })
+        );
+        assert!(
+            CliArgs::try_parse_from([
+                "mnemosyne-cli",
+                "edit",
+                "a.md",
+                "--due",
+                "2030-01-01",
+                "--clear-due"
+            ])
+            .is_err()
+        );
+        assert!(CliArgs::try_parse_from(["mnemosyne-cli", "mv", "a.md", "b.md"]).is_ok());
+        assert!(CliArgs::try_parse_from(["mnemosyne-cli", "rm", "a.md"]).is_ok());
     }
 
     #[test]

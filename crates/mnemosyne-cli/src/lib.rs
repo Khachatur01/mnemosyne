@@ -970,3 +970,55 @@ async fn decode_json_response<T: DeserializeOwned>(response: Response) -> Result
         })
     }
 }
+
+/// What `PATCH /v1/entries/{path}` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliUpdateEntryResponse {
+    pub previous_path: String,
+    pub path: String,
+    pub status: String,
+    #[serde(default)]
+    pub relinked: Vec<String>,
+    #[serde(default)]
+    pub reminders_moved: usize,
+}
+
+/// What `DELETE /v1/entries/{path}` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliDeleteEntryResponse {
+    pub path: String,
+    #[serde(default)]
+    pub dangling_links_from: Vec<String>,
+}
+
+impl MnemosyneRestClient {
+    /// Changes an entry's fields, status or path. `changes` is the request
+    /// body: fields left out stay, `null` removes an optional one.
+    pub async fn update_entry(
+        &self,
+        path: &str,
+        changes: &serde_json::Value,
+    ) -> Result<CliUpdateEntryResponse, CliError> {
+        let clean_path = path.trim_start_matches('/');
+        let response = self
+            .http
+            .patch(format!("{}/v1/entries/{clean_path}", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(changes)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Deletes an entry (git history keeps it).
+    pub async fn delete_entry(&self, path: &str) -> Result<CliDeleteEntryResponse, CliError> {
+        let clean_path = path.trim_start_matches('/');
+        let response = self
+            .http
+            .delete(format!("{}/v1/entries/{clean_path}", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+}

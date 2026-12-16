@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mnemosyne_core::ProviderName;
+use mnemosyne_store::EntryPath;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
@@ -14,14 +15,14 @@ use crate::admin::{
     AdminAction, AdminOutcome, AdminOverview, HistoryPage, HistoryQueryParams, ProviderModels,
 };
 use crate::api_types::{
-    CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse, EntryView,
-    IngestJobView, IngestJobsQuery, IngestJobsResponse, IngestRequest, LinkCodeView,
-    LinkedAccountView, ListCommitmentsResponse, ListInboxResponse, ListRemindersResponse,
-    MergeDraftRequest, MergeDraftResponse, NotificationPreferenceUpdate,
+    CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse,
+    DeleteEntryResponse, EntryView, IngestJobView, IngestJobsQuery, IngestJobsResponse,
+    IngestRequest, LinkCodeView, LinkedAccountView, ListCommitmentsResponse, ListInboxResponse,
+    ListRemindersResponse, MergeDraftRequest, MergeDraftResponse, NotificationPreferenceUpdate,
     NotificationPreferenceView, PageQuery, ProposalOutcome, RedeemLinkCodeRequest,
     RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse, SearchRequest, SearchResponse,
     SessionView, SetReminderRequest, SetReminderView, SnoozeRequest, UpcomingRemindersResponse,
-    WriteInboxRequest, WriteInboxResponse,
+    UpdateEntryRequest, UpdateEntryResponse, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphOptions, GraphView};
@@ -84,7 +85,12 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
         .route("/healthz", get(health_check))
         .route("/v1/session", get(handle_session))
         .route("/v1/search", post(handle_search))
-        .route("/v1/entries/{*entry_path}", get(handle_read_entry))
+        .route(
+            "/v1/entries/{*entry_path}",
+            get(handle_read_entry)
+                .patch(handle_update_entry)
+                .delete(handle_delete_entry),
+        )
         .route("/v1/inbox", get(handle_list_inbox).post(handle_write_inbox))
         .route("/v1/inbox/review", post(handle_review_inbox))
         .route("/v1/inbox/merge-draft", post(handle_draft_merge))
@@ -160,6 +166,27 @@ async fn handle_read_entry(
     let trimmed_path = entry_path.trim_start_matches('/');
     let entry = service.read_entry(token, trimmed_path).await?;
     Ok(Json(entry))
+}
+
+async fn handle_update_entry(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(entry_path): Path<String>,
+    ApiJson(request): ApiJson<UpdateEntryRequest>,
+) -> Result<Json<UpdateEntryResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let path = EntryPath::new(entry_path.trim_start_matches('/'))?;
+    Ok(Json(service.update_entry(token, path, request).await?))
+}
+
+async fn handle_delete_entry(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(entry_path): Path<String>,
+) -> Result<Json<DeleteEntryResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let path = EntryPath::new(entry_path.trim_start_matches('/'))?;
+    Ok(Json(service.delete_entry(token, path).await?))
 }
 
 async fn handle_write_inbox(
