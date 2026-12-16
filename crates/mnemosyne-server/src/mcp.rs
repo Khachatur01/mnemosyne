@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use crate::admin::{AdminAction, AuditLogQueryParams, HistoryQueryParams};
 use crate::api_types::{
     CompleteCommitmentRequest, DEFAULT_PAGE_SIZE, IngestRequest, ListCommitmentsOptions,
-    NotificationPreferenceUpdate, PageQuery, RemindersQueryParams, ReviewInboxRequest,
-    SearchRequest, SetReminderRequest, SnoozeRequest, WriteInboxRequest,
+    MergeDraftRequest, NotificationPreferenceUpdate, PageQuery, RemindersQueryParams,
+    ReviewInboxRequest, SearchRequest, SetReminderRequest, SnoozeRequest, WriteInboxRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
@@ -516,6 +516,12 @@ async fn handle_tool_call(
                 let response = service.list_inbox(raw_token, &space, page).await?;
                 return Ok(serde_json::to_value(response).expect("serializable ListInboxResponse"));
             }
+            if action == "draft_merge" {
+                let (space, request): (String, MergeDraftRequest) =
+                    space_and_body("review_inbox", arguments)?;
+                let response = service.draft_merge(raw_token, &space, request).await?;
+                return Ok(serde_json::to_value(response).expect("serializable MergeDraftResponse"));
+            }
             if let Some(fields) = arguments.as_object_mut() {
                 fields.insert("decision".to_owned(), Value::String(action));
             }
@@ -833,14 +839,14 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "review_inbox",
-            "description": "List pending inbox items in a space (`action: \"list\"`), or review one: `accept` (promote, with optional edits), `edit` (change it and keep it in the inbox), `merge` (fold it into the existing entry `merge_into`), or `reject` (archive it).",
+            "description": "List pending inbox items in a space (`action: \"list\"`), or review one: `accept` (promote, with optional edits), `edit` (change it and keep it in the inbox), `merge` (fold it into the existing entry `merge_into`), or `reject` (archive it). `draft_merge` changes nothing: the space's chat model writes a combined body for `merge_into`, to check and pass as `body` to `merge`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "space": { "type": "string", "description": "Space slug." },
-                    "action": { "type": "string", "enum": ["list", "accept", "edit", "merge", "reject"] },
+                    "action": { "type": "string", "enum": ["list", "accept", "edit", "merge", "draft_merge", "reject"] },
                     "inbox_path": { "type": "string", "description": "Path under `inbox/` (required for every action except `list`)." },
-                    "merge_into": { "type": "string", "description": "Existing entry path to merge into (`merge` only)." },
+                    "merge_into": { "type": "string", "description": "Existing entry path to merge into (`merge` and `draft_merge`)." },
                     "destination_path": { "type": "string", "description": "Optional destination path when accepting." },
                     "title": { "type": "string", "description": "Optional edited title when accepting." },
                     "body": { "type": "string", "description": "Optional edited Markdown body; for `merge`, the full merged body (default: appended)." },

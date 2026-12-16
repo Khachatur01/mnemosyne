@@ -225,6 +225,21 @@ pub struct CliReviewInboxResponse {
     pub updated_paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliMergeDraftRequest {
+    pub inbox_path: String,
+    pub merge_into: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliMergeDraftResponse {
+    pub space_id: SpaceId,
+    pub inbox_path: String,
+    pub merge_into: String,
+    pub body: String,
+    pub drafted_by: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum CliSourceFormat {
@@ -660,6 +675,23 @@ impl MnemosyneRestClient {
         request: &CliReviewInboxRequest,
     ) -> Result<CliReviewInboxResponse, CliError> {
         let endpoint = format!("{}/v1/spaces/{space}/inbox/review", self.base_url);
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Asks the space's chat model for a merged body; changes nothing.
+    pub async fn draft_merge(
+        &self,
+        space: &SpaceId,
+        request: &CliMergeDraftRequest,
+    ) -> Result<CliMergeDraftResponse, CliError> {
+        let endpoint = format!("{}/v1/spaces/{space}/inbox/merge-draft", self.base_url);
         let response = self
             .http
             .post(endpoint)

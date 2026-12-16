@@ -197,7 +197,7 @@ The decisions:
 |---|---|
 | **Accept** | The entry moves to its destination path with status `active` and `reviewed_by` set to you |
 | **Edit…** | Change title, type, destination, stale date or text. **Save, keep in inbox** keeps it for later; **Accept with changes** saves and accepts in one step |
-| **Merge…** | Folds the proposal into an existing entry: its text is appended (or replaced by the text you give), sources and quotes are combined, and the proposal is archived with `merged_into` pointing at the target |
+| **Merge…** | Folds the proposal into an existing entry: its text is appended (or replaced by the text you give), sources and quotes are combined, and the proposal is archived with `merged_into` pointing at the target. **Draft merged text** asks the chat model (**private_chat** in a private space) to combine both texts into one, saying each fact once; nothing changes until you check the draft and press **Merge** |
 | **Reject** | Moves the proposal to `archive/` with status `archived`. A rejected item is remembered, so the same text is not proposed again |
 
 CLI equivalents:
@@ -207,6 +207,9 @@ mnemosyne-cli inbox list private
 mnemosyne-cli inbox accept private inbox/sam-moved.md --destination people/sam.md --title "Sam"
 mnemosyne-cli inbox edit private inbox/sam-moved.md --body "Moved to Gyumri in 2026."
 mnemosyne-cli inbox merge private inbox/sam-moved.md --into people/sam.md
+# Let the chat model draft the merged text, check it, then merge with it:
+mnemosyne-cli inbox draft-merge private inbox/sam-moved.md --into people/sam.md > merged.md
+mnemosyne-cli inbox merge private inbox/sam-moved.md --into people/sam.md --body "$(cat merged.md)"
 mnemosyne-cli inbox reject private inbox/noise.md
 ```
 
@@ -427,7 +430,7 @@ Other MCP clients take the same URL and header, often as JSON:
 | `graph` | Entries and the wikilinks between them | `read` |
 | `list_commitments` | List commitments | `list_commitments` |
 | `complete_commitment` | Mark a commitment done | `update_commitment` (not in `agent-only`) |
-| `review_inbox` | List or review the inbox | `review_inbox` (not in `agent-only`) |
+| `review_inbox` | List or review the inbox; `draft_merge` has the chat model write a merged text | `review_inbox` (not in `agent-only`) |
 | `whoami` | Who the token belongs to, its spaces, roles and operations | any valid token |
 | `reminder_settings` | Show your reminder settings (no arguments) or change them (any field) | `manage_notifications`, users only |
 | `list_reminders` | Reminders sent to you, and their delivery | `manage_notifications` (users, or an agent working for one) |
@@ -572,7 +575,7 @@ The service uses models through four **routes**: two kinds of work (reading text
 
 | Route | Used for | Without it |
 |---|---|---|
-| `chat` | Text from ordinary spaces: extracting entries from ingested sources, and judging whether a new entry (written or ingested) refines or contradicts existing ones | Ingest is unavailable; new entries are not checked for contradictions (exact duplicates are still caught) |
+| `chat` | Text from ordinary spaces: extracting entries from ingested sources, and judging whether a new entry (written or ingested) refines or contradicts existing ones, and drafting merged text on request | Ingest is unavailable; new entries are not checked for contradictions (exact duplicates are still caught) |
 | `private_chat` | The same work for private spaces | Ingest into private spaces is unavailable |
 | `embed` | Vectors for ordinary spaces: search by meaning, near-duplicate detection | Search there matches words only; only exact duplicates are caught |
 | `private_embed` | Vectors for private spaces | The same, for private spaces |
@@ -793,6 +796,7 @@ All endpoints except `/healthz` need `Authorization: Bearer <token>`. Every list
 | `GET` | `/v1/spaces/{space}/inbox` | | List the inbox |
 | `POST` | `/v1/spaces/{space}/inbox` | `entry_type`, `title`, `body`, `attribution`, `sources`, `target_path`, `stale_after`, `due`, `assignee`, `extra` | Propose an entry (201, or 200 with `outcome: duplicate`) |
 | `POST` | `/v1/spaces/{space}/inbox/review` | `inbox_path`, `decision`, and only what that decision takes: `accept`/`edit`: `destination_path`, `title`, `body`, `entry_type`, `stale_after` (an edit changes at least one); `merge`: `merge_into`, `body`; `reject`: nothing | Review a proposal |
+| `POST` | `/v1/spaces/{space}/inbox/merge-draft` | `inbox_path`, `merge_into` | The chat model's draft of the merged `body` (and `drafted_by`); changes nothing. Needs `review_inbox` |
 | `POST` | `/v1/spaces/{space}/ingest` | `source_kind`, `source_reference`, `format`, `content`, `captured_at`, `owner_names`, `force` | Queue a source; answers 202 with the job |
 | `GET` | `/v1/ingest/jobs` | `space?`, `limit`, `offset` | Your ingest jobs, newest first |
 | `GET` | `/v1/ingest/jobs/{job_id}` | | One job: state, progress, report or error |
@@ -871,6 +875,7 @@ List commands (`search`, `inbox list`, `commitments`, `reminders`, `admin histor
 | `mnemosyne-cli inbox accept <space> <inbox-path> [--destination P] [--title …] [--body …] [--type T] [--stale-after D]` | Accept, optionally with edits |
 | `mnemosyne-cli inbox edit <space> <inbox-path> [same options]` | Edit, keep in the inbox |
 | `mnemosyne-cli inbox merge <space> <inbox-path> --into P [--body …]` | Merge into an entry |
+| `mnemosyne-cli inbox draft-merge <space> <inbox-path> --into P` | Print the chat model's merged text; changes nothing |
 | `mnemosyne-cli inbox reject <space> <inbox-path>` | Reject |
 | `mnemosyne-cli graph [--space S]… [--include-inbox] [--include-archived]` | The knowledge graph, as `source -> target` lines (`--json` for all of it) |
 | `mnemosyne-cli commitments [--space S]… [--include-completed] [--include-inbox] [--include-archived] [--limit N] [--offset N]` | List commitments |

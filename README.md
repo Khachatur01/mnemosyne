@@ -150,6 +150,7 @@ All endpoints except `/healthz` need `Authorization: Bearer <token>`.
 | `GET` | `/v1/spaces/{space}/entries/{path}` | Read an entry and its link neighborhood |
 | `GET` `POST` | `/v1/spaces/{space}/inbox` | List the inbox; propose an entry |
 | `POST` | `/v1/spaces/{space}/inbox/review` | `accept`, `edit`, `merge` or `reject` a proposal |
+| `POST` | `/v1/spaces/{space}/inbox/merge-draft` | The chat model's draft of a merged text; changes nothing |
 | `POST` | `/v1/spaces/{space}/ingest` | Queue a source for extraction into the inbox (202, a job) |
 | `GET` | `/v1/ingest/jobs`, `/v1/ingest/jobs/{id}` | Your ingest jobs and their progress; `DELETE` cancels |
 | `GET` | `/v1/commitments`, `/v1/spaces/{space}/commitments` | List commitments |

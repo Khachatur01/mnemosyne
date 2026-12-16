@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use mnemosyne_cli::{
-    CliIngestRequest, CliPage, CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest,
-    CliSourceFormat, CliWriteInboxRequest, MnemosyneRestClient,
+    CliIngestRequest, CliMergeDraftRequest, CliPage, CliProposalOutcome, CliReviewDecision,
+    CliReviewInboxRequest, CliSourceFormat, CliWriteInboxRequest, MnemosyneRestClient,
 };
 use mnemosyne_core::SpaceId;
 use mnemosyne_ingest::IngestSettings;
@@ -586,4 +586,142 @@ async fn mcp_ingest_and_merge_tools() {
     .await
     .unwrap();
     assert_eq!(denied["error"]["code"], -32003, "{denied}");
+    let denied: Value = call(
+        "review_inbox",
+        json!({
+            "space": "private",
+            "action": "draft_merge",
+            "inbox_path": "inbox/anything.md",
+            "merge_into": "projects/atlas.md"
+        }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(denied["error"]["code"], -32003, "{denied}");
+}
+
+#[tokio::test]
+async fn the_chat_model_drafts_a_merge_that_the_reviewer_applies() {
+    let server = start().await;
+    let private = SpaceId::new("private").unwrap();
+    let health = SpaceId::new("health").unwrap();
+    let agent = MnemosyneRestClient::new(&server.base_url, AGENT_TOKEN).unwrap();
+    let owner = MnemosyneRestClient::new(&server.base_url, OWNER_TOKEN).unwrap();
+
+    let proposal = agent
+        .write_inbox(
+            &private,
+            &remember(
+                "project",
+                "Atlas launch date",
+                "Atlas launches on 2027-03-15.",
+            ),
+        )
+        .await
+        .unwrap();
+    let inbox_path = proposal.inbox_path.unwrap();
+    let draft_request = CliMergeDraftRequest {
+        inbox_path: inbox_path.clone(),
+        merge_into: "projects/atlas.md".to_owned(),
+    };
+
+    // Only reviewers may ask for a draft.
+    assert_eq!(
+        agent
+            .draft_merge(&private, &draft_request)
+            .await
+            .unwrap_err()
+            .http_status(),
+        Some(403)
+    );
+
+    server
+        .extractor
+        .push_answer(r#"{"body": "Atlas launches on 2027-03-15 with the billing module.\n\n"}"#);
+    let draft = owner.draft_merge(&private, &draft_request).await.unwrap();
+    assert_eq!(
+        draft.body,
+        "Atlas launches on 2027-03-15 with the billing module.\n"
+    );
+    assert_eq!(draft.drafted_by, "scripted/scripted");
+    let asked = server.extractor.requests().pop().unwrap();
+    assert!(
+        asked
+            .user
+            .contains("Atlas launches in March with the billing module.")
+    );
+    assert!(asked.user.contains("Atlas launches on 2027-03-15."));
+
+    // A draft changes nothing.
+    let atlas = owner
+        .read_entry(&private, "projects/atlas.md")
+        .await
+        .unwrap();
+    assert_eq!(
+        atlas.body,
+        "Atlas launches in March with the billing module.\n"
+    );
+    let waiting = owner.read_entry(&private, &inbox_path).await.unwrap();
+    assert_eq!(waiting.status, "inbox");
+
+    // There is nothing to draft into an entry that does not exist.
+    let missing = CliMergeDraftRequest {
+        merge_into: "projects/missing.md".to_owned(),
+        ..draft_request.clone()
+    };
+    assert_eq!(
+        owner
+            .draft_merge(&private, &missing)
+            .await
+            .unwrap_err()
+            .http_status(),
+        Some(404)
+    );
+
+    // The reviewer merges with the draft as the body.
+    let mut merge = review(&inbox_path, CliReviewDecision::Merge);
+    merge.merge_into = Some("projects/atlas.md".to_owned());
+    merge.body = Some(draft.body.clone());
+    owner.review_inbox(&private, &merge).await.unwrap();
+    let atlas = owner
+        .read_entry(&private, "projects/atlas.md")
+        .await
+        .unwrap();
+    assert_eq!(atlas.body, draft.body);
+
+    // A private space reaches only the private chat model, which is unset here.
+    let doctor = owner
+        .write_inbox(&health, &remember("reference", "Doctor", "Dr. Petrosyan."))
+        .await
+        .unwrap();
+    let mut accept = review(
+        doctor.inbox_path.as_deref().unwrap(),
+        CliReviewDecision::Accept,
+    );
+    accept.destination_path = Some("references/doctor.md".to_owned());
+    owner.review_inbox(&health, &accept).await.unwrap();
+    let doctor_update = agent
+        .write_inbox(
+            &health,
+            &remember("reference", "Doctor", "Dr. Petrosyan, clinic on Abovyan."),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        owner
+            .draft_merge(
+                &health,
+                &CliMergeDraftRequest {
+                    inbox_path: doctor_update.inbox_path.unwrap(),
+                    merge_into: "references/doctor.md".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .http_status(),
+        Some(503)
+    );
 }

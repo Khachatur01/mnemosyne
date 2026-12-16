@@ -7,9 +7,9 @@ use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use mnemosyne_cli::{
     CliCommitmentsFilter, CliCompleteCommitmentRequest, CliError, CliIngestJob, CliIngestRequest,
-    CliNotificationPreferenceUpdate, CliNotificationPreferenceView, CliPage, CliProposalOutcome,
-    CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliSourceFormat,
-    CliWriteInboxRequest, MnemosyneRestClient,
+    CliMergeDraftRequest, CliNotificationPreferenceUpdate, CliNotificationPreferenceView, CliPage,
+    CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest,
+    CliSourceFormat, CliWriteInboxRequest, MnemosyneRestClient,
 };
 use mnemosyne_core::{ClaimAttribution, SpaceId};
 
@@ -451,6 +451,15 @@ enum InboxCommand {
         #[arg(long)]
         body: Option<String>,
     },
+    /// Have the space's chat model combine an inbox item with an existing
+    /// entry and print the draft; nothing changes. Pass it to `merge --body`.
+    DraftMerge {
+        space: SpaceId,
+        inbox_path: String,
+        /// Existing entry to merge into.
+        #[arg(long = "into")]
+        merge_into: String,
+    },
     /// Reject an inbox item, moving it to `archive/`.
     Reject { space: SpaceId, inbox_path: String },
 }
@@ -846,6 +855,27 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                         "Merged `{}` into `{}` (reviewed_by={})",
                         response.previous_path, response.final_path, response.reviewed_by
                     );
+                }
+            }
+            InboxCommand::DraftMerge {
+                space,
+                inbox_path,
+                merge_into,
+            } => {
+                let response = client
+                    .draft_merge(
+                        &space,
+                        &CliMergeDraftRequest {
+                            inbox_path,
+                            merge_into,
+                        },
+                    )
+                    .await?;
+                if output_json {
+                    println!("{}", serde_json::to_string_pretty(&response)?);
+                } else {
+                    print!("{}", response.body);
+                    eprintln!("(drafted by {})", response.drafted_by);
                 }
             }
             InboxCommand::Reject { space, inbox_path } => {
@@ -1618,6 +1648,23 @@ mod tests {
             merge.command,
             Command::Inbox {
                 action: InboxCommand::Merge { .. }
+            }
+        ));
+
+        let draft = CliArgs::try_parse_from([
+            "mnemosyne-cli",
+            "inbox",
+            "draft-merge",
+            "private",
+            "inbox/standup.md",
+            "--into",
+            "decisions/standup.md",
+        ])
+        .unwrap();
+        assert!(matches!(
+            draft.command,
+            Command::Inbox {
+                action: InboxCommand::DraftMerge { .. }
             }
         ));
     }

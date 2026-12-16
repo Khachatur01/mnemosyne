@@ -15,6 +15,7 @@ use mnemosyne_ingest::inbox::{ARCHIVE_FOLDER, INBOX_FOLDER, keys, validate_promo
 use mnemosyne_ingest::{
     ConflictCheck, IndexEmbedder, IngestPipeline, Proposal, SpaceTarget, TursoJobQueue,
 };
+use mnemosyne_llm::prompts::{self, OfferedEntry};
 use mnemosyne_llm::{LlmTask, ModelRouter, ProviderConfig, TaskRoute};
 use mnemosyne_notify::{
     CommitmentDue, DeliveryChannel, DeliveryReport, DeliverySettings, ManualReminderState,
@@ -33,11 +34,11 @@ use serde_yaml_ng::Value as YamlValue;
 use crate::api_types::{
     CommitmentChange, CommitmentView, CompleteCommitmentRequest, CompleteCommitmentResponse,
     DEFAULT_PAGE_SIZE, EntryEdits, EntryView, InboxItemView, ListCommitmentsOptions,
-    ListCommitmentsResponse, ListInboxResponse, ListRemindersResponse,
-    NotificationPreferenceUpdate, NotificationPreferenceView, PageQuery, PreferenceOrigin,
-    ProposalOutcome, RemindersQueryParams, ReviewAction, ReviewInboxRequest, ReviewInboxResponse,
-    SearchHitView, SearchRequest, SearchResponse, SessionSpaceView, SessionView, SpaceMemberView,
-    WriteInboxRequest, WriteInboxResponse,
+    ListCommitmentsResponse, ListInboxResponse, ListRemindersResponse, MergeDraftRequest,
+    MergeDraftResponse, NotificationPreferenceUpdate, NotificationPreferenceView, PageQuery,
+    PreferenceOrigin, ProposalOutcome, RemindersQueryParams, ReviewAction, ReviewInboxRequest,
+    ReviewInboxResponse, SearchHitView, SearchRequest, SearchResponse, SessionSpaceView,
+    SessionView, SpaceMemberView, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::config::{ServerConfig, SpaceConfig};
 use crate::error::ServerError;
@@ -1373,6 +1374,56 @@ impl MnemosyneService {
         })
     }
 
+    /// Asks the space's chat model (the private one for a private space) to
+    /// combine an inbox proposal with an existing entry. Nothing is written:
+    /// the draft is offered as the `body` of a later `merge` review.
+    pub async fn draft_merge(
+        &self,
+        raw_token: Option<&str>,
+        raw_space_id: &str,
+        request: MergeDraftRequest,
+    ) -> Result<MergeDraftResponse, ServerError> {
+        let space_id = SpaceId::new(raw_space_id)?;
+        self.authorize(
+            raw_token,
+            &space_id,
+            Operation::ReviewInbox,
+            request.inbox_path.as_str(),
+        )
+        .await?;
+        let repository = self.require_space(&space_id)?;
+        let proposal = repository.read(&request.inbox_path)?;
+        if proposal.frontmatter.status.as_deref() != Some(LifecycleStatus::Inbox.as_str()) {
+            return Err(ServerError::Conflict(format!(
+                "entry `{}` is not waiting in the inbox",
+                request.inbox_path
+            )));
+        }
+        let target_path = validate_promoted_path(request.merge_into.as_str())?;
+        let target = repository.read(&target_path)?;
+        if target.frontmatter.status.as_deref() == Some(LifecycleStatus::Archived.as_str()) {
+            return Err(ServerError::Conflict(format!(
+                "cannot merge into archived entry `{target_path}`"
+            )));
+        }
+
+        let runtime = self.runtime();
+        let model = runtime.router.chat_model(runtime.is_private(&space_id))?;
+        let chat_request = prompts::merge_request(
+            &offered_entry(target_path.as_str(), &target),
+            &offered_entry(request.inbox_path.as_str(), &proposal),
+        );
+        let response = model.complete(&chat_request).await?;
+        let body = prompts::parse_merge_draft(&response.text)?;
+        Ok(MergeDraftResponse {
+            space_id,
+            inbox_path: request.inbox_path.to_string(),
+            merge_into: target_path.to_string(),
+            body,
+            drafted_by: format!("{}/{}", response.provider, response.model),
+        })
+    }
+
     pub async fn list_commitments(
         &self,
         raw_token: Option<&str>,
@@ -2123,6 +2174,15 @@ struct InboxReview<'a> {
     inbox_path: EntryPath,
     document: Document,
     reviewer: String,
+}
+
+/// An entry as a prompt shows it; untitled entries go by their path.
+fn offered_entry<'a>(path: &'a str, document: &'a Document) -> OfferedEntry<'a> {
+    OfferedEntry {
+        entry_type: &document.frontmatter.entry_type,
+        title: document.frontmatter.title.as_deref().unwrap_or(path),
+        body: &document.body,
+    }
 }
 
 fn apply_entry_edits(document: &mut Document, edits: &EntryEdits) {

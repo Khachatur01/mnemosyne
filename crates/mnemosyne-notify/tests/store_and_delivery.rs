@@ -343,7 +343,9 @@ fn notify_config_parses_channels_and_preferences() {
 #[tokio::test]
 async fn a_link_code_works_once_and_only_before_it_expires() {
     let store = open_store().await;
-    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    // Creating a code prunes ones long expired by the real clock, so the test
+    // follows it too.
+    let now = Utc::now();
     let code = |hash: &str, lifetime_minutes: i64| NewLinkCode {
         code_hash: hash.to_owned(),
         principal_id: "alice".to_owned(),

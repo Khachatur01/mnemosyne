@@ -18,10 +18,11 @@ use crate::api_types::{
     CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse, EntryView,
     IngestJobView, IngestJobsQuery, IngestJobsResponse, IngestRequest, LinkCodeView,
     LinkedAccountView, ListCommitmentsResponse, ListInboxResponse, ListRemindersResponse,
-    NotificationPreferenceUpdate, NotificationPreferenceView, PageQuery, ProposalOutcome,
-    RedeemLinkCodeRequest, RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse,
-    SearchRequest, SearchResponse, SessionView, SetReminderRequest, SetReminderView, SnoozeRequest,
-    UnlinkView, UpcomingRemindersResponse, WriteInboxRequest, WriteInboxResponse,
+    MergeDraftRequest, MergeDraftResponse, NotificationPreferenceUpdate,
+    NotificationPreferenceView, PageQuery, ProposalOutcome, RedeemLinkCodeRequest,
+    RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse, SearchRequest, SearchResponse,
+    SessionView, SetReminderRequest, SetReminderView, SnoozeRequest, UnlinkView,
+    UpcomingRemindersResponse, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphQueryParams, GraphView};
@@ -95,6 +96,10 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
         .route(
             "/v1/spaces/{space_id}/inbox/review",
             post(handle_review_inbox),
+        )
+        .route(
+            "/v1/spaces/{space_id}/inbox/merge-draft",
+            post(handle_draft_merge),
         )
         .route("/v1/spaces/{space_id}/ingest", post(handle_ingest))
         .route("/v1/ingest/jobs", get(handle_ingest_jobs))
@@ -251,6 +256,17 @@ async fn handle_review_inbox(
 ) -> Result<Json<ReviewInboxResponse>, ServerError> {
     let token = extract_bearer_token(&headers);
     let response = service.review_inbox(token, &space_id, request).await?;
+    Ok(Json(response))
+}
+
+async fn handle_draft_merge(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(space_id): Path<String>,
+    ApiJson(request): ApiJson<MergeDraftRequest>,
+) -> Result<Json<MergeDraftResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let response = service.draft_merge(token, &space_id, request).await?;
     Ok(Json(response))
 }
 

@@ -412,6 +412,26 @@ pub struct ReviewInboxResponse {
     pub updated_paths: Vec<String>,
 }
 
+/// Ask the space's chat model to combine a proposal with an existing entry.
+/// Nothing changes: the draft is a suggested `body` for a `merge` review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeDraftRequest {
+    pub inbox_path: EntryPath,
+    pub merge_into: EntryPath,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeDraftResponse {
+    pub space_id: SpaceId,
+    pub inbox_path: String,
+    pub merge_into: String,
+    /// The suggested merged body, to check and edit before merging.
+    pub body: String,
+    /// `provider/model` that wrote the draft.
+    pub drafted_by: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngestRequest {

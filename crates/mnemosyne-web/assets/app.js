@@ -1219,9 +1219,34 @@ function inboxEditor(spaceId, item, reload) {
 
 function mergeEditorFor(spaceId, item, reload) {
   const picker = entryPicker(spaceId, item.refines || "", { required: true });
-  const bodyInput = element("textarea", { placeholder: "Leave empty to append this proposal's text to the entry." });
+  const bodyInput = element("textarea", { class: "tall", placeholder: "Leave empty to append this proposal's text to the entry." });
   const messageArea = element("div");
   const mergeButton = element("button", { type: "submit", class: "primary" }, "Merge");
+  const draftButton = element("button", { type: "button" }, "Draft merged text");
+  // A draft needs the entry to combine with.
+  const syncDraft = () => {
+    const ready = picker.input.value.trim() !== "" && picker.input.checkValidity();
+    draftButton.disabled = !ready;
+    draftButton.title = ready
+      ? "The space's chat model combines both texts; nothing changes until you merge."
+      : "Choose the entry to merge into first.";
+  };
+  picker.input.addEventListener("input", syncDraft);
+  picker.input.addEventListener("change", syncDraft);
+  syncDraft();
+  draftButton.addEventListener("click", () =>
+    busy(draftButton, messageArea, async () => {
+      messageArea.replaceChildren(spinnerNotice("The model is combining both texts; slow models can take a few minutes…"));
+      const draft = await api("POST", `${spacePath(spaceId)}/inbox/merge-draft`, {
+        inbox_path: item.path,
+        merge_into: picker.input.value.trim(),
+      });
+      bodyInput.value = draft.body;
+      messageArea.replaceChildren(
+        notice("info", `Drafted by ${draft.drafted_by}. Check it, edit it if needed, then merge.`),
+      );
+    }).then(syncDraft),
+  );
   return element(
     "form",
     {
@@ -1241,8 +1266,8 @@ function mergeEditorFor(spaceId, item, reload) {
       },
     },
     labelled("Merge into", picker.element, "An existing entry in this space."),
-    labelled("Merged text (optional)", bodyInput),
-    element("div", { class: "actions" }, mergeButton),
+    labelled("Merged text (optional)", bodyInput, "Write it, or let the model draft it."),
+    element("div", { class: "actions" }, mergeButton, draftButton),
     messageArea,
   );
 }
