@@ -1760,3 +1760,77 @@ async fn ingest_runs_in_the_background_and_can_be_cancelled() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn the_inbox_says_when_a_destination_is_taken() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, admin_token) = start(directory.path()).await;
+    let admin = read_token(&admin_token.unwrap());
+    server
+        .act_ok(&admin, json!({ "action": "put_space", "space_id": "home" }))
+        .await;
+    let propose = |title: &'static str, target: Option<&'static str>| {
+        let server = &server;
+        let admin = admin.clone();
+        async move {
+            let mut body = json!({ "entry_type": "project", "title": title, "body": "Notes." });
+            if let Some(target) = target {
+                body["target_path"] = json!(target);
+            }
+            let (status, proposal) = server.post(&admin, "/v1/spaces/home/inbox", body).await;
+            assert_eq!(status, StatusCode::CREATED, "{proposal}");
+            proposal["inbox_path"].as_str().unwrap().to_owned()
+        }
+    };
+    let first = propose("Mnemosyne", None).await;
+    let (_, inbox) = server.get(&admin, "/v1/spaces/home/inbox").await;
+    assert_eq!(inbox["items"][0]["destination"], "projects/mnemosyne.md");
+    assert_eq!(inbox["items"][0]["destination_exists"], false);
+    server
+        .post(
+            &admin,
+            "/v1/spaces/home/inbox/review",
+            json!({ "inbox_path": first, "decision": "accept" }),
+        )
+        .await;
+
+    // A second proposal for the same path: flagged, Accept refused, merge works.
+    let second = propose("Mnemosyne fix", Some("projects/mnemosyne.md")).await;
+    let (_, inbox) = server.get(&admin, "/v1/spaces/home/inbox").await;
+    assert_eq!(inbox["items"][0]["destination_exists"], true, "{inbox}");
+    let (status, _) = server
+        .post(
+            &admin,
+            "/v1/spaces/home/inbox/review",
+            json!({ "inbox_path": second, "decision": "accept" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, merged) = server
+        .post(
+            &admin,
+            "/v1/spaces/home/inbox/review",
+            json!({ "inbox_path": second, "decision": "merge", "merge_into": "projects/mnemosyne.md" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+
+    // Reject is never blocked by a taken destination.
+    let third = propose("Mnemosyne again", Some("projects/mnemosyne.md")).await;
+    let (status, rejected) = server
+        .post(
+            &admin,
+            "/v1/spaces/home/inbox/review",
+            json!({ "inbox_path": third, "decision": "reject" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rejected}");
+    // Archived proposals of the same name do not collide.
+    let (_, archived) = server
+        .get(
+            &admin,
+            "/v1/spaces/home/entries/archive/inbox/mnemosyne-2.md",
+        )
+        .await;
+    assert_eq!(archived["title"], "Mnemosyne again", "{archived}");
+}

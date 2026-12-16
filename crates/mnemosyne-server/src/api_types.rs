@@ -231,6 +231,13 @@ pub struct WriteInboxResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboxItemView {
     pub path: String,
+    /// Where Accept puts it unless an edit names another path.
+    #[serde(default)]
+    pub destination: Option<String>,
+    /// An entry already exists there: Accept would be refused, so merge into
+    /// it or choose another path.
+    #[serde(default)]
+    pub destination_exists: bool,
     pub target_path: Option<String>,
     pub entry_type: String,
     pub title: Option<String>,

@@ -1217,7 +1217,7 @@ function inboxEditor(spaceId, item, reload) {
   );
 }
 
-function mergeEditor(spaceId, item, reload) {
+function mergeEditorFor(spaceId, item, reload) {
   const picker = entryPicker(spaceId, item.refines || "", { required: true });
   const bodyInput = element("textarea", { placeholder: "Leave empty to append this proposal's text to the entry." });
   const messageArea = element("div");
@@ -1265,7 +1265,18 @@ function inboxCard(spaceId, item, reload) {
       reload();
     });
 
-  const acceptButton = element("button", { type: "button", class: "primary small" }, "Accept");
+  // Accept never overwrites an entry: when the destination is taken, it is
+  // disabled and merging into that entry is offered instead.
+  const taken = item.destination_exists ? item.destination : null;
+  const mergeItem = taken && !item.refines ? { ...item, refines: taken } : item;
+  const openMerge = () => toggleEditor(function mergeEditor(space, _item, done) {
+    return mergeEditorFor(space, mergeItem, done);
+  });
+  const acceptButton = element(
+    "button",
+    { type: "button", class: "primary small", disabled: Boolean(taken), title: taken ? `An entry already exists at ${taken}` : null },
+    "Accept",
+  );
   acceptButton.addEventListener("click", () => decide("accept", acceptButton));
   const rejectButton = element("button", { type: "button", class: "danger small" }, "Reject");
   rejectButton.addEventListener("click", () => {
@@ -1293,8 +1304,18 @@ function inboxCard(spaceId, item, reload) {
     element(
       "div",
       { class: "meta" },
-      element("span", { class: "path" }, item.target_path ? `→ ${item.target_path}` : item.path),
+      element("span", { class: "path" }, item.destination ? `→ ${item.destination}` : item.path),
     ),
+    taken
+      ? notice(
+          "warning",
+          "An entry already exists at ",
+          entryLink(spaceId, taken),
+          ". Accept would not overwrite it: merge this proposal into it, or choose another path with Edit.",
+          " ",
+          element("button", { type: "button", class: "small", onclick: openMerge }, "Merge into it"),
+        )
+      : null,
     item.conflicts_with.length
       ? notice(
           "error",
@@ -1322,7 +1343,7 @@ function inboxCard(spaceId, item, reload) {
       { class: "actions" },
       acceptButton,
       element("button", { type: "button", class: "small", onclick: () => toggleEditor(inboxEditor) }, "Edit…"),
-      element("button", { type: "button", class: "small", onclick: () => toggleEditor(mergeEditor) }, "Merge…"),
+      element("button", { type: "button", class: "small", onclick: openMerge }, "Merge…"),
       rejectButton,
     ),
     messageArea,

@@ -859,6 +859,26 @@ impl MnemosyneService {
         Ok(response)
     }
 
+    /// Where Accept puts an inbox entry unless told otherwise: the path the
+    /// proposal asked for, or its type's folder.
+    fn default_destination(
+        &self,
+        inbox_path: &EntryPath,
+        recorded_target: Option<&str>,
+        entry_type: &str,
+    ) -> Result<EntryPath, ServerError> {
+        if let Some(recorded) = recorded_target {
+            return Ok(validate_promoted_path(recorded)?);
+        }
+        Ok(match inbox_path.as_str().strip_prefix(INBOX_FOLDER) {
+            Some(stripped) => {
+                let folder = self.runtime().catalog.folder_for(entry_type).to_owned();
+                EntryPath::new(&format!("{folder}/{stripped}"))?
+            }
+            None => inbox_path.clone(),
+        })
+    }
+
     pub async fn list_inbox(
         &self,
         raw_token: Option<&str>,
@@ -876,9 +896,23 @@ impl MnemosyneService {
                 continue;
             }
             let extra = &document.frontmatter.extra;
+            let target_path = extra_text(extra, keys::TARGET_PATH);
+            // Accept never overwrites: say so before anyone tries.
+            let destination = self
+                .default_destination(
+                    &path,
+                    target_path.as_deref(),
+                    &document.frontmatter.entry_type,
+                )
+                .ok();
+            let destination_exists = destination.as_ref().is_some_and(|destination| {
+                *destination != path && path_exists(&repository, destination)
+            });
             items.push(InboxItemView {
                 path: path.to_string(),
-                target_path: extra_text(extra, keys::TARGET_PATH),
+                destination: destination.map(|destination| destination.to_string()),
+                destination_exists,
+                target_path,
                 entry_type: document.frontmatter.entry_type.clone(),
                 title: document.frontmatter.title.clone(),
                 attribution: extract_attribution(&document.frontmatter),
@@ -988,17 +1022,12 @@ impl MnemosyneService {
             .and_then(|value| value.as_str().map(ToOwned::to_owned));
         let destination_path = if let Some(explicit) = &edits.destination_path {
             validate_promoted_path(explicit.as_str())?
-        } else if let Some(recorded) = recorded_target {
-            validate_promoted_path(&recorded)?
-        } else if let Some(stripped) = inbox_path.as_str().strip_prefix(INBOX_FOLDER) {
-            let folder = self
-                .runtime()
-                .catalog
-                .folder_for(&document.frontmatter.entry_type)
-                .to_owned();
-            EntryPath::new(&format!("{folder}/{stripped}"))?
         } else {
-            inbox_path.clone()
+            self.default_destination(
+                &inbox_path,
+                recorded_target.as_deref(),
+                &document.frontmatter.entry_type,
+            )?
         };
         if destination_path != inbox_path && path_exists(repository, &destination_path) {
             return Err(ServerError::Conflict(format!(
@@ -2064,12 +2093,28 @@ fn archived_path_for(
             "entry `{inbox_path}` is already under archive/"
         )));
     }
-    if path_exists(repository, &archived_path) {
-        return Err(ServerError::Conflict(format!(
-            "archived path `{archived_path}` already exists"
-        )));
+    free_path(repository, archived_path)
+}
+
+/// `path`, or the first of `name-2.md`, `name-3.md`, … that is free: an
+/// archived proposal never collides with one archived before under the
+/// same name.
+fn free_path(repository: &SpaceRepository, path: EntryPath) -> Result<EntryPath, ServerError> {
+    if !path_exists(repository, &path) {
+        return Ok(path);
     }
-    Ok(archived_path)
+    let stem = path
+        .as_str()
+        .strip_suffix(".md")
+        .unwrap_or(path.as_str())
+        .to_owned();
+    for number in 2.. {
+        let candidate = EntryPath::new(&format!("{stem}-{number}.md"))?;
+        if !path_exists(repository, &candidate) {
+            return Ok(candidate);
+        }
+    }
+    unreachable!("some numbered name is free")
 }
 
 fn set_text(extra: &mut BTreeMap<String, YamlValue>, key: &str, value: &str) {

@@ -144,8 +144,17 @@ impl SpaceRepository {
         }
         let guard = self.repository.lock().expect("repository lock poisoned");
         let mut document = self.read_unlocked(path)?;
-        if self.root.join(target.to_path_buf()).exists() {
-            return Err(StoreError::AlreadyExists(target.to_string()));
+        // An entry archived before under the same name keeps its place.
+        let mut target = target;
+        let stem = target
+            .as_str()
+            .strip_suffix(".md")
+            .unwrap_or(target.as_str())
+            .to_owned();
+        let mut number = 1;
+        while self.root.join(target.to_path_buf()).exists() {
+            number += 1;
+            target = EntryPath::new(&format!("{stem}-{number}.md"))?;
         }
         document.frontmatter.status = Some(LifecycleStatus::Archived.to_string());
         self.write_file(&target, &document.render()?)?;
