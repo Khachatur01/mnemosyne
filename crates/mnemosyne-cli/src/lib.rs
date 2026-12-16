@@ -498,20 +498,6 @@ pub struct CliListRemindersResponse {
     pub page: Option<CliPageInfo>,
 }
 
-/// A one-time code for linking a chat account.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliLinkCode {
-    /// `XXXX-XXXX-XXXX`.
-    pub code: String,
-    pub expires_at: DateTime<Utc>,
-}
-
-/// What redeeming a link code yields: the owner token.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliLinkedAccount {
-    pub token: String,
-}
-
 #[derive(Debug, Clone)]
 pub struct MnemosyneRestClient {
     http: Client,
@@ -676,34 +662,6 @@ impl MnemosyneRestClient {
             .post(endpoint)
             .bearer_auth(&self.bearer_token)
             .json(request)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    /// A one-time code to link a chat account.
-    pub async fn create_link_code(&self) -> Result<CliLinkCode, CliError> {
-        let endpoint = format!("{}/v1/notifications/link-codes", self.base_url);
-        let response = self
-            .http
-            .post(endpoint)
-            .bearer_auth(&self.bearer_token)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    /// Trades a link code for the owner token. Needs no token: the code is
-    /// the credential.
-    pub async fn redeem_link_code(
-        base_url: &str,
-        code: &str,
-        label: Option<&str>,
-    ) -> Result<CliLinkedAccount, CliError> {
-        let endpoint = format!("{}/v1/link-codes/redeem", base_url.trim_end_matches('/'));
-        let response = Client::new()
-            .post(endpoint)
-            .json(&serde_json::json!({ "code": code, "label": label }))
             .send()
             .await?;
         decode_json_response(response).await

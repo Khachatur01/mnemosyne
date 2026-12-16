@@ -17,13 +17,12 @@ use crate::admin::{
 use crate::api_types::{
     CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse, ConverseRequest,
     ConverseResponse, DeleteEntryResponse, EntryView, IngestJobView, IngestJobsQuery,
-    IngestJobsResponse, IngestRequest, LinkCodeView, LinkedAccountView, ListCommitmentsResponse,
-    ListInboxResponse, ListRemindersResponse, MergeDraftRequest, MergeDraftResponse,
-    NotificationPreferenceUpdate, NotificationPreferenceView, PageQuery, ProposalOutcome,
-    RedeemLinkCodeRequest, RemindersQueryParams, ReviewInboxRequest, ReviewInboxResponse,
-    SearchRequest, SearchResponse, SessionView, SetReminderRequest, SetReminderView, SnoozeRequest,
-    UpcomingRemindersResponse, UpdateEntryRequest, UpdateEntryResponse, WriteInboxRequest,
-    WriteInboxResponse,
+    IngestJobsResponse, IngestRequest, ListCommitmentsResponse, ListInboxResponse,
+    ListRemindersResponse, MergeDraftRequest, MergeDraftResponse, NotificationPreferenceUpdate,
+    NotificationPreferenceView, PageQuery, ProposalOutcome, RemindersQueryParams,
+    ReviewInboxRequest, ReviewInboxResponse, SearchRequest, SearchResponse, SessionView,
+    SetReminderRequest, SetReminderView, SnoozeRequest, UpcomingRemindersResponse,
+    UpdateEntryRequest, UpdateEntryResponse, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphOptions, GraphView};
@@ -109,11 +108,6 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
             "/v1/notifications/preferences",
             get(handle_get_preferences).put(handle_update_preferences),
         )
-        .route(
-            "/v1/notifications/link-codes",
-            post(handle_create_link_code),
-        )
-        .route("/v1/link-codes/redeem", post(handle_redeem_link_code))
         .route(
             "/v1/reminders",
             get(handle_list_reminders).post(handle_set_reminder),
@@ -432,22 +426,4 @@ async fn handle_provider_models(
     let provider = ProviderName::new(&provider)
         .map_err(|error| ServerError::BadRequest(format!("provider: {error}")))?;
     Ok(Json(service.provider_models(token, &provider).await?))
-}
-
-async fn handle_create_link_code(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-) -> Result<(StatusCode, Json<LinkCodeView>), ServerError> {
-    let token = extract_bearer_token(&headers);
-    Ok((
-        StatusCode::CREATED,
-        Json(service.create_link_code(token).await?),
-    ))
-}
-
-async fn handle_redeem_link_code(
-    State(service): State<Arc<MnemosyneService>>,
-    ApiJson(request): ApiJson<RedeemLinkCodeRequest>,
-) -> Result<Json<LinkedAccountView>, ServerError> {
-    Ok(Json(service.redeem_link_code(request).await?))
 }

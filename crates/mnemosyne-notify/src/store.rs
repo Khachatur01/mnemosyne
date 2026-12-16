@@ -6,9 +6,8 @@ use turso::{Builder, Connection, Database, Value};
 
 use crate::error::NotifyError;
 use crate::model::{
-    DeliveryState, DeliveryStatus, ManualReminder, NewLinkCode, NotificationPreference,
-    NotifyFuture, PendingDelivery, PreferenceSource, ReminderEvent, ReminderRecord,
-    StoredPreference,
+    DeliveryState, DeliveryStatus, ManualReminder, NotificationPreference, NotifyFuture,
+    PendingDelivery, PreferenceSource, ReminderEvent, ReminderRecord, StoredPreference,
 };
 use crate::planner::event_id;
 
@@ -22,6 +21,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         SINGLE_USER_VERSION,
         include_str!("../../../migrations/0014_single_user_reminders.sql"),
+    ),
+    (
+        16,
+        include_str!("../../../migrations/0016_no_link_codes.sql"),
     ),
 ];
 
@@ -105,17 +108,6 @@ pub trait NotifyStorage: Send + Sync {
 
     /// Erases every reminder about one entry (part of a hard forget).
     fn forget_entry<'a>(&'a self, entry_path: &'a str) -> NotifyFuture<'a, u64>;
-
-    /// Stores a one-time link code (by hash) and drops expired ones.
-    fn create_link_code<'a>(&'a self, code: &'a NewLinkCode) -> NotifyFuture<'a, ()>;
-
-    /// Uses up a link code: `true` once if the hash is known, unused and
-    /// unexpired at `now`, otherwise `false`.
-    fn redeem_link_code<'a>(
-        &'a self,
-        code_hash: &'a str,
-        now: DateTime<Utc>,
-    ) -> NotifyFuture<'a, bool>;
 }
 
 /// Turso-backed [`NotifyStorage`] in its own database file.
@@ -745,67 +737,6 @@ impl NotifyStorage for TursoNotifyStore {
 
     fn forget_entry<'a>(&'a self, entry_path: &'a str) -> NotifyFuture<'a, u64> {
         Box::pin(self.forget_entry_inner(entry_path))
-    }
-
-    fn create_link_code<'a>(&'a self, code: &'a NewLinkCode) -> NotifyFuture<'a, ()> {
-        Box::pin(async move {
-            let connection = self.connection.lock().await;
-            let now = Utc::now();
-            connection
-                .execute(
-                    "DELETE FROM link_codes WHERE expires_at < ?1 OR used_at IS NOT NULL",
-                    [Value::Text((now - chrono::Duration::days(1)).to_rfc3339())],
-                )
-                .await?;
-            connection
-                .execute(
-                    "INSERT INTO link_codes (code_hash, created_at, expires_at)
-                     VALUES (?1, ?2, ?3)",
-                    [
-                        Value::Text(code.code_hash.clone()),
-                        Value::Text(now.to_rfc3339()),
-                        Value::Text(code.expires_at.to_rfc3339()),
-                    ],
-                )
-                .await?;
-            Ok(())
-        })
-    }
-
-    fn redeem_link_code<'a>(
-        &'a self,
-        code_hash: &'a str,
-        now: DateTime<Utc>,
-    ) -> NotifyFuture<'a, bool> {
-        Box::pin(async move {
-            let connection = self.connection.lock().await;
-            let mut rows = connection
-                .query(
-                    "SELECT expires_at FROM link_codes
-                     WHERE code_hash = ?1 AND used_at IS NULL",
-                    [Value::Text(code_hash.to_owned())],
-                )
-                .await?;
-            let Some(row) = rows.next().await? else {
-                return Ok(false);
-            };
-            let expires_at: String = row.get(0)?;
-            drop(rows);
-            if parse_timestamp(&expires_at)? <= now {
-                return Ok(false);
-            }
-            // The conditional update is what makes a code work once.
-            let marked = connection
-                .execute(
-                    "UPDATE link_codes SET used_at = ?2 WHERE code_hash = ?1 AND used_at IS NULL",
-                    [
-                        Value::Text(code_hash.to_owned()),
-                        Value::Text(now.to_rfc3339()),
-                    ],
-                )
-                .await?;
-            Ok(marked == 1)
-        })
     }
 }
 

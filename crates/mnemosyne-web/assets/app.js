@@ -2817,44 +2817,10 @@ async function preferencesCard() {
   return form;
 }
 
-/** A one-time code that links a chat account (a Telegram bot) to the owner. */
-function chatLinkCard() {
-  const messageArea = element("div");
-  const codeArea = element("div");
-  const make = element("button", { type: "button", class: "primary" }, "Make a link code");
-  make.addEventListener("click", () => {
-    busy(make, messageArea, async () => {
-      const link = await api("POST", "/v1/notifications/link-codes");
-      codeArea.replaceChildren(
-        element("p", { class: "path" }, link.code),
-        element(
-          "p",
-          { class: "hint" },
-          `Send the bot /link ${link.code} before ${formatTimestamp(link.expires_at)}. The code works once.`,
-        ),
-      );
-    });
-  });
-  return element(
-    "section",
-    { class: "card stack" },
-    element("h3", null, "Chat bot"),
-    element(
-      "p",
-      { class: "hint" },
-      "Link a Telegram chat to capture notes, review the inbox and get reminders there. The chat acts as the owner; /unlink in the chat makes the bot forget the link.",
-    ),
-    element("div", { class: "actions" }, make),
-    codeArea,
-    messageArea,
-  );
-}
-
 async function accountView() {
   const parts = [viewHeader("Settings")];
   if (remindersAvailable()) {
     parts.push(await preferencesCard());
-    parts.push(chatLinkCard());
   } else {
     parts.push(notice("info", "Reminders are not configured on this server."));
   }

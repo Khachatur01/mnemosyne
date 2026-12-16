@@ -20,6 +20,7 @@ pkgs.testers.runNixOSTest {
       web.enable = true;
       telegram = {
         enable = true;
+        # Taken over once; afterwards the bot's page manages them.
         botTokenFile = pkgs.writeText "bot-token" "123:vm-test-token";
         pushSecretFile = pkgs.writeText "push-secret" "vm-push-secret";
         telegramApiUrl = "http://127.0.0.1:18082";
@@ -98,7 +99,7 @@ pkgs.testers.runNixOSTest {
         machine.fail("curl -fsS http://127.0.0.1:8081/api/v1/session")
         machine.fail("curl -fsS -X POST http://127.0.0.1:8081/api/mcp")
 
-    with subtest("the telegram bot runs hardened and enforces its push secret"):
+    with subtest("the telegram bot runs hardened, has its own page and enforces its push secret"):
         health = json.loads(machine.succeed("curl -fsS http://127.0.0.1:8082/healthz"))
         assert health["status"] == "ok", health
         payload = json.dumps({
@@ -113,7 +114,16 @@ pkgs.testers.runNixOSTest {
             f"curl -s -o /dev/null -w '%{{http_code}}' -X POST -H 'Authorization: Bearer vm-push-secret' -H 'Content-Type: application/json' -d {shlex.quote(payload)} http://127.0.0.1:8082/reminders"
         ).strip()
         assert code == "404", code
-        assert "Link code:" in as_operator("mnemosyne-cli link")
+        page = machine.succeed("curl -fsS -D - http://127.0.0.1:8082/")
+        assert "content-security-policy" in page.lower(), page
+        machine.fail("curl -fsS http://127.0.0.1:8082/api/v1/chats")
+        machine.fail("curl -fsS -H 'Authorization: Bearer mem_wrong' http://127.0.0.1:8082/api/v1/chats")
+        pairing = json.loads(machine.succeed(
+            f"curl -fsS -X POST -H 'Authorization: Bearer {owner}' http://127.0.0.1:8082/api/v1/pairing-codes"
+        ))
+        assert len(pairing["code"]) == 14, pairing
+        state = machine.succeed("cat /var/lib/private/mnemosyne-telegram/state.json")
+        assert owner not in state and "vm-test-token" not in state, "secrets are sealed"
 
     with subtest("configuration and data survive a restart"):
         machine.succeed("systemctl restart mnemosyne.service")

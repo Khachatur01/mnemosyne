@@ -459,14 +459,6 @@ pub struct PendingDelivery {
     pub attempts: u32,
 }
 
-/// A one-time code that links a chat account to the owner, as stored: only
-/// the hash of the code is kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewLinkCode {
-    pub code_hash: String,
-    pub expires_at: DateTime<Utc>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

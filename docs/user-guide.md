@@ -121,7 +121,7 @@ Sign in with the owner token. Tick **Keep me signed in on this device** to remem
 | **Remember** | Write an entry. It goes to the inbox |
 | **Ingest** | Paste text or pick a file; a model proposes entries from it |
 | **Reminders** | Set reminders, see what is coming, and what was sent and how |
-| **Settings** | Your reminder settings, and a link code for the Telegram bot |
+| **Settings** | Your reminder settings |
 | **Admin** | Entry types, models, reminder channels, general settings, and the configuration history |
 
 Forms offer choices instead of free text wherever the set is known (entry types, time zones, reminder days), and actions that would be refused are disabled with the reason beside them. The server checks everything again.
@@ -363,20 +363,38 @@ Times without an offset are read in the time zone you give, or else your own (fr
 
 ### Telegram bot
 
-`mnemosyne-telegram` runs as its own process against `mnemosyne-server`'s REST API and listens locally for reminder pushes from an ordinary `webhook` channel:
+`mnemosyne-telegram` is a service of its own: a client of `mnemosyne-server`'s REST API with its own page and API. The main service knows nothing about chats; it only sends reminders to the bot through an ordinary `webhook` channel.
 
 ```bash
 mnemosyne-telegram \
   --url http://127.0.0.1:8080 \
   --listen 127.0.0.1:8082 \
-  --bot-token-file /path/to/bot-token \
-  --push-secret-file /path/to/push-secret \
-  --state-file /var/lib/mnemosyne-telegram/state.json
+  --state-dir /var/lib/mnemosyne-telegram
 ```
 
-To receive reminders in Telegram, add a `webhook` channel pointing at `http://127.0.0.1:8082/reminders` with the push secret as its `bearer_token`, and enable that channel in **Settings → Reminders**. The bot sends each reminder to every linked chat.
+Everything else is set on its page, `http://127.0.0.1:8082/` (with the NixOS module, at `services.mnemosyne.telegram.listenAddress`):
 
-To link a chat, make a one-time link code (valid 15 minutes) in **Settings → Chat bot**, with `mnemosyne-cli link`, or via MCP `link_chat`, then send `/link CODE` to the bot in a private chat. Redeeming the code gives the bot the owner token, which it keeps for that chat. Then plain messages are a conversation with the assistant (see [The assistant](#the-assistant)); `/new` starts a new one, `/capture TEXT` sends a note straight to extraction, `/inbox` lists proposals with **Accept** / **Reject** buttons, `/tasks` lists open commitments with **Done** buttons, `/search WORDS` searches, `/status` (or `/whoami`) says whether the chat is linked and reminders are on, and `/unlink` makes the bot forget the chat. A new owner token (see [Lost or leaked token](#lost-or-leaked-token)) ends every link; link the chats again.
+1. **Sign in with the owner token.** The bot checks it with the service and keeps it to act with. After the owner token is replaced, sign in with the new one and the bot uses that.
+2. **Bot token.** Paste the token from @BotFather; Telegram checks it and the page shows the bot's `@name`. Replace or remove it there; without one the bot does not answer.
+3. **Pair a chat.** **Pair a chat** shows a one-time code (15 minutes); send `/link CODE` to the bot in a private chat. The page lists paired chats with **Unlink**. Five wrong codes make a chat wait 15 minutes.
+4. **Conversation.** How many recent messages the assistant is sent (2–60, default 30) and after how many idle hours a conversation starts over (1–168, default 6).
+5. **Reminders.** **Send reminders here** creates (or updates) the service's `webhook` channel `telegram`, pointing at the bot's `/reminders` with its push secret, and adds it to your reminder channels. Each reminder goes to every paired chat.
+
+The bot keeps its state in its state directory: `state.json`, with its Telegram token, the owner token and the push secret sealed (AES-256-GCM) under `master.key` next to it; both files are readable by the bot's user only. A state file from an earlier version is read as it is: its chats stay paired and the owner token they held becomes the bot's. `--bot-token-file` and `--push-secret-file` are optional and only taken over when the bot has none of its own yet, so a deployment that passed them keeps working.
+
+Its API, under `/api/v1/` with the owner token as bearer token:
+
+| Method | Path | What it does |
+|---|---|---|
+| `GET` | `/status` | Whether the service and Telegram are reachable, the bot's `@name`, how many chats are paired, the reminder URL |
+| `PUT` / `DELETE` | `/telegram/token` | Set (`{"token": …}`, checked with Telegram) or remove the Telegram token |
+| `GET` | `/chats` | Paired chats: `chat_id`, `label`, `linked_at` |
+| `DELETE` | `/chats/{chat_id}` | Unpair a chat |
+| `POST` | `/pairing-codes` | A one-time pairing code and when it expires |
+| `GET` / `PUT` | `/settings` | `conversation_turns`, `idle_hours` |
+| `POST` | `/reminders/connect` | Point the service's `telegram` webhook channel here |
+
+In a paired chat, plain messages are a conversation with the assistant (see [The assistant](#the-assistant)); `/new` starts a new one, `/capture TEXT` sends a note straight to extraction, `/inbox` lists proposals with **Accept** / **Reject** buttons, `/tasks` lists open commitments with **Done** buttons, `/search WORDS` searches, `/status` (or `/whoami`) says whether the bot reaches the service and reminders are on, and `/unlink` makes the bot forget the chat.
 
 ### The assistant
 
@@ -427,7 +445,6 @@ Other MCP clients take the same URL and header, often as JSON:
 | `review_inbox` | List or review the inbox; `draft_merge` has the chat model write a merged text |
 | `whoami` | Check the token; whether reminders are available, and the entry types `remember` takes |
 | `reminder_settings` | Show the reminder settings (no arguments) or change them (any field) |
-| `link_chat` | A one-time code to link a Telegram chat |
 | `list_reminders` | Sent reminders, and their delivery |
 | `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done` | Set reminders, what is coming, snooze and done |
 | `admin_overview`, `administer`, `provider_models`, `admin_history` | Configuration |
@@ -581,7 +598,7 @@ Everything lives in the state directory, `/var/lib/mnemosyne` on the NixOS host:
 | `vault/` | The git repository of entries | Yes |
 | `config.turso` | Configuration revisions and encrypted secrets | Yes |
 | `master.key` | Key for the stored secrets | Yes, keep it private |
-| `notify.turso` | Reminder settings, the reminder log, chat link codes | Yes |
+| `notify.turso` | Reminder settings, the reminder log | Yes |
 | `jobs.turso` | The ingest queue: sources waiting to be read, and finished jobs for 90 days | Yes, to keep queued work |
 | `raw/` | Archived originals of ingested sources | Yes |
 | `admin.token` | The owner token | Optional: a new one can be made |
@@ -627,7 +644,7 @@ Earlier builds kept one git repository per space under `spaces/` and had users, 
 - The configuration converts by itself: the owner names of all former spaces are kept, `private_chat` and `private_embed` routes (when set) take the place of `chat` and `embed`, and space, people and token settings are dropped.
 - The search index is rebuilt. Recorded reminders are re-keyed, so nothing already sent fires again; the reminder settings saved by a user become the owner's. The ingest queue is made anew, which drops earlier jobs and their history.
 - `policy.turso` is no longer used; delete it when you like. Only the token in `admin.token` works (the earlier bootstrap admin token, if the file still holds it); every other earlier token stops working.
-- Telegram chats linked before must be linked once more (`/link` with a new code).
+- Telegram chats stay paired; sign in once on the bot's page with the owner token so the bot acts with it.
 - Archived copies of merged proposals (archived entries with `merged_into`) are removed in one commit: a merge now removes the proposal, and their content already lives in the entries they were merged into. Rejected proposals stay in `archive/`.
 
 ### Lost or leaked token
@@ -657,7 +674,6 @@ Then give the new token to every client: sign in to the web UI again, update `MN
 | A red banner in **Admin**: "could not use part of its configuration at startup" | Something stored no longer works (a provider key environment variable missing). The server started without it; fix it from **Admin** |
 | The server refuses to start: "found N space repositories" | A state directory from a multi-space build with several spaces. Merge them into one (see [Upgrading from a multi-space build](#upgrading-from-a-multi-space-build)) |
 | No reminders | Check, in order: the commitment is `active`, not done, and has a `due` date; your **Settings** have reminders on, a channel chosen, and the right time zone and time of day; that channel exists in **Admin → Reminders**; **Reminders** shows the reminder and its delivery state; `journalctl -u mnemosyne` for errors |
-| The Telegram bot says its token was refused, or that the chat is not linked | The owner token changed (or the chat was linked before the upgrade), so the bot forgot the chat. Make a new link code and send `/link CODE` again |
 | Search misses obvious matches by meaning | No **embed** route: search matches words only. Route `embed` to an embedding model, such as `nomic-embed-text` on a local Ollama |
 | "contains what looks like a … key; remove it" when writing or ingesting | The text contains an API key or private key. Remove it; the service will not commit secrets |
 | Ingest says "already ingested" | That exact text was ingested before. Tick **Extract again** / `--force` to extract anyway |
@@ -669,7 +685,7 @@ Then give the new token to every client: sign in to the web UI again, update `MN
 
 ### REST API
 
-All endpoints except `/healthz` and `POST /v1/link-codes/redeem` need `Authorization: Bearer <owner token>`. Every list (search hits, inbox items, commitments, reminders, ingest jobs, configuration history) comes in pages: send `limit` (1 to 500; each list has its own default) and `offset` (from 0, at most 10 000), and the answer carries `page: {offset, limit, next_offset}`, where `next_offset` is absent on the last page. Errors are `{"code": "...", "error": "..."}` with HTTP 400 (including a body that does not fit the request: an unknown field, a field that does not belong with the others, a value out of range; the message names it), 401, 404, 409, 429 (too many wrong link codes), 503 (not configured) or 502 (model provider failed).
+All endpoints except `/healthz` need `Authorization: Bearer <owner token>`. Every list (search hits, inbox items, commitments, reminders, ingest jobs, configuration history) comes in pages: send `limit` (1 to 500; each list has its own default) and `offset` (from 0, at most 10 000), and the answer carries `page: {offset, limit, next_offset}`, where `next_offset` is absent on the last page. Errors are `{"code": "...", "error": "..."}` with HTTP 400 (including a body that does not fit the request: an unknown field, a field that does not belong with the others, a value out of range; the message names it), 401, 404, 409, 503 (not configured) or 502 (model provider failed).
 
 | Method | Path | Body or query | Purpose |
 |---|---|---|---|
@@ -699,8 +715,6 @@ All endpoints except `/healthz` and `POST /v1/link-codes/redeem` need `Authoriza
 | `DELETE` | `/v1/reminders/upcoming/{reminder_id}` | | Cancel a set reminder |
 | `POST` | `/v1/reminders/{event_id}/snooze` | `in?` (default `10m`) | Bring a sent reminder back later |
 | `POST` | `/v1/reminders/{event_id}/done` | | Mark a sent reminder done |
-| `POST` | `/v1/notifications/link-codes` | | Make a one-time 15-minute chat link code |
-| `POST` | `/v1/link-codes/redeem` | `code`, `label?` | Exchange a link code for the owner token (`{"token": ...}`; no auth; rate-limited) |
 | `GET` | `/v1/admin` | | The configuration, stored secret names (never secrets), problems, and the choices the actions accept |
 | `POST` | `/v1/admin/actions` | one action (below) | Make a change |
 | `GET` | `/v1/admin/providers/{provider}/models` | | The models the provider offers, asked of it with its stored key |
@@ -730,7 +744,7 @@ The answer is `{"summary": "...", "revision": 7}` (the new configuration revisio
 
 ### MCP tools
 
-`converse` (the assistant), `search`, `read`, `update_entry` (the entry is `path`, a rename is `new_path`), `delete_entry`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `link_chat`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`. The endpoint is `POST /mcp` with the owner token; `tools/list` describes each tool's arguments.
+`converse` (the assistant), `search`, `read`, `update_entry` (the entry is `path`, a rename is `new_path`), `delete_entry`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`. The endpoint is `POST /mcp` with the owner token; `tools/list` describes each tool's arguments.
 
 ### CLI commands
 
@@ -762,7 +776,6 @@ List commands (`search`, `inbox list`, `commitments`, `reminders`, `upcoming`, `
 | `mnemosyne-cli upcoming`, `cancel-reminder ID`, `snooze EVENT [--in W]`, `done EVENT` | What is coming; cancel, snooze, done |
 | `mnemosyne-cli notify show` | The reminder settings |
 | `mnemosyne-cli notify set [--enable\|--disable] [--channel C]… [--no-channels] [--lead-days 7,1] [--remind-on-due-date true\|false] [--overdue-every N] [--overdue-horizon N] [--at HH:MM] [--timezone TZ]` | Change them |
-| `mnemosyne-cli link` | Make a one-time link code for a chat bot |
 | `mnemosyne-cli admin show` | Owner names, models, entry types, reminders, git identity |
 | `mnemosyne-cli admin apply '<json>'` (or `-` for stdin) | One action |
 | `mnemosyne-cli admin models PROVIDER` | The models a provider offers |
@@ -776,7 +789,7 @@ Global options: `--url` (`MNEMOSYNE_URL`), `--token` (`MNEMOSYNE_TOKEN`), `--tok
 |---|---|
 | `mnemosyne-server` | `--state-dir` (`MNEMOSYNE_STATE_DIR`), `--listen` (`MNEMOSYNE_LISTEN`, default `127.0.0.1:8080`); subcommand `reset-admin-token` (writes a new owner token) |
 | `mnemosyne-web` | `--listen` (`MNEMOSYNE_WEB_LISTEN`, default `127.0.0.1:8081`), `--upstream` (`MNEMOSYNE_URL`), `--timeout-seconds` (`MNEMOSYNE_WEB_TIMEOUT_SECONDS`, 300), `--max-body-bytes` (`MNEMOSYNE_WEB_MAX_BODY_BYTES`, 8 MiB) |
-| `mnemosyne-telegram` | `--url` (`MNEMOSYNE_URL`, `http://127.0.0.1:8080`), `--listen` (`MNEMOSYNE_TELEGRAM_LISTEN`, `127.0.0.1:8082`), `--bot-token-file` (`MNEMOSYNE_TELEGRAM_BOT_TOKEN_FILE`), `--push-secret-file` (`MNEMOSYNE_TELEGRAM_PUSH_SECRET_FILE`), `--state-file` (`MNEMOSYNE_TELEGRAM_STATE_FILE`, `mnemosyne-telegram.json`), `--telegram-api-url` (`MNEMOSYNE_TELEGRAM_API_URL`, `https://api.telegram.org`) |
+| `mnemosyne-telegram` | `--url` (`MNEMOSYNE_URL`, `http://127.0.0.1:8080`), `--listen` (`MNEMOSYNE_TELEGRAM_LISTEN`, `127.0.0.1:8082`: its page, API and reminder endpoint), `--push-url` (`MNEMOSYNE_TELEGRAM_PUSH_URL`, default `http://<listen>/reminders`), `--state-dir` (`MNEMOSYNE_TELEGRAM_STATE_DIR`, `mnemosyne-telegram`), `--bot-token-file` and `--push-secret-file` (optional, taken over once), `--telegram-api-url` (`MNEMOSYNE_TELEGRAM_API_URL`, `https://api.telegram.org`) |
 
 ### NixOS options
 
@@ -795,6 +808,6 @@ Global options: `--url` (`MNEMOSYNE_URL`), `--token` (`MNEMOSYNE_TOKEN`), `--tok
 | `services.mnemosyne.telegram.enable` | `false` | Run the Telegram bot |
 | `services.mnemosyne.telegram.listenAddress` | `127.0.0.1:8082` | Reminder push address |
 | `services.mnemosyne.telegram.upstream` | `services.mnemosyne.url` | Server URL as seen by the Telegram bot |
-| `services.mnemosyne.telegram.botTokenFile` | `null` | File holding the Telegram bot token (required when enabled) |
-| `services.mnemosyne.telegram.pushSecretFile` | `null` | File holding the reminder-push bearer secret (required when enabled) |
+| `services.mnemosyne.telegram.botTokenFile` | `null` | Optional: a Telegram token taken over when the bot has none yet (normally set on its page) |
+| `services.mnemosyne.telegram.pushSecretFile` | `null` | Optional: a push secret taken over when the bot has none yet, so an existing webhook channel keeps working |
 | `services.mnemosyne.telegram.telegramApiUrl` | `https://api.telegram.org` | Telegram Bot API base URL |

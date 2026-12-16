@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use chrono::{NaiveDate, TimeZone, Utc};
 use mnemosyne_notify::{
-    ChannelConfig, CommitmentDue, DeliveryChannel, DeliverySettings, DeliveryState, NewLinkCode,
+    ChannelConfig, CommitmentDue, DeliveryChannel, DeliverySettings, DeliveryState,
     NotificationPreference, NotifyConfig, NotifyStorage, PreferenceSource, RecordingChannel,
     TursoNotifyStore, WebhookChannel, build_channels, deliver_pending, plan_reminder,
 };
@@ -315,32 +315,6 @@ fn notify_config_parses_channels_and_preferences() {
             .channels;
     assert!(build_channels(&missing_url).is_err());
     assert!(toml::from_str::<NotifyConfig>("tick = 5").is_err());
-}
-
-#[tokio::test]
-async fn a_link_code_works_once_and_only_before_it_expires() {
-    let store = open_store().await;
-    // Creating a code prunes ones long expired by the real clock, so the test
-    // follows it too.
-    let now = Utc::now();
-    let code = |hash: &str, lifetime_minutes: i64| NewLinkCode {
-        code_hash: hash.to_owned(),
-        expires_at: now + chrono::Duration::minutes(lifetime_minutes),
-    };
-    store.create_link_code(&code("fresh", 10)).await.unwrap();
-    store.create_link_code(&code("short", 1)).await.unwrap();
-
-    assert!(!store.redeem_link_code("unknown", now).await.unwrap());
-    assert!(store.redeem_link_code("fresh", now).await.unwrap());
-    assert!(
-        !store.redeem_link_code("fresh", now).await.unwrap(),
-        "a code works once"
-    );
-    let later = now + chrono::Duration::minutes(2);
-    assert!(
-        !store.redeem_link_code("short", later).await.unwrap(),
-        "an expired code does not work"
-    );
 }
 
 #[tokio::test]

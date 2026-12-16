@@ -45,9 +45,6 @@ pub enum ServerError {
     #[error("not configured: {0}")]
     NotConfigured(String),
 
-    #[error("too many attempts: {0}")]
-    TooManyAttempts(String),
-
     #[error("{0}")]
     Llm(LlmError),
 
@@ -121,7 +118,6 @@ impl ServerError {
             | Self::Notify(_)
             | Self::Configuration(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
             Self::NotConfigured(_) => (StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
-            Self::TooManyAttempts(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"),
             Self::Llm(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
         }
     }

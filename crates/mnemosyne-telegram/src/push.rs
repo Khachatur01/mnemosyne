@@ -1,5 +1,5 @@
 //! Where the service's reminders arrive: a webhook channel of the service
-//! points here, with the shared secret as its bearer token.
+//! points here, with the bot's push secret as its bearer token.
 
 use std::sync::Arc;
 
@@ -13,33 +13,34 @@ use subtle::ConstantTimeEq as _;
 
 use crate::bot::{Bot, PushError, PushedReminder};
 
-struct PushState {
-    bot: Arc<Bot>,
-    secret: String,
-}
-
-/// `POST /reminders` (bearer secret) and `GET /healthz`.
-pub fn push_router(bot: Arc<Bot>, secret: String) -> Router {
+/// `POST /reminders` (bearer push secret) and `GET /healthz`.
+pub fn push_router(bot: Arc<Bot>) -> Router {
     Router::new()
         .route(
             "/healthz",
             get(|| async { Json(json!({ "status": "ok" })) }),
         )
         .route("/reminders", post(receive_reminder))
-        .with_state(Arc::new(PushState { bot, secret }))
+        .with_state(bot)
 }
 
 async fn receive_reminder(
-    State(state): State<Arc<PushState>>,
+    State(bot): State<Arc<Bot>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    let Ok(secret) = bot.state().push_secret() else {
+        return failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the push secret is unreadable",
+        );
+    };
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or("");
-    let authorized: bool = presented.as_bytes().ct_eq(state.secret.as_bytes()).into();
+    let authorized: bool = presented.as_bytes().ct_eq(secret.as_bytes()).into();
     if !authorized {
         return failure(StatusCode::UNAUTHORIZED, "bad or missing bearer token");
     }
@@ -49,10 +50,12 @@ async fn receive_reminder(
             return failure(StatusCode::BAD_REQUEST, &format!("not a reminder: {error}"));
         }
     };
-    match state.bot.send_reminder(&reminder).await {
+    match bot.send_reminder(&reminder).await {
         Ok(chats) => Json(json!({ "delivered_to": chats })).into_response(),
         // The service retries failures, so a chat linked later still gets it.
-        Err(error @ PushError::NotLinked) => failure(StatusCode::NOT_FOUND, &error.to_string()),
+        Err(error @ (PushError::NotLinked | PushError::NoTelegram)) => {
+            failure(StatusCode::NOT_FOUND, &error.to_string())
+        }
         Err(error) => failure(StatusCode::BAD_GATEWAY, &error.to_string()),
     }
 }

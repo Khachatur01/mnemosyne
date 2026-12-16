@@ -45,7 +45,7 @@ The state directory holds:
 | `admin.token` | The owner token (mode 0640) |
 | `config.turso` | The configuration, as numbered revisions (what changed, and why), and secrets such as model API keys, encrypted with `master.key` |
 | `master.key` | The key that encrypts stored secrets (mode 0600). Back it up with the rest; without it, stored secrets must be entered again |
-| `notify.turso` | The reminder settings, the reminder and delivery log, chat link codes |
+| `notify.turso` | The reminder settings, the reminder and delivery log |
 | `jobs.turso` | The ingest queue (background extraction jobs) |
 | `index.turso` | The search index; a cache, rebuilt from the vault when missing |
 | `raw/` | Content-addressed archive of ingested sources |
@@ -135,7 +135,7 @@ The flake exports a module that runs `mnemosyne-server` as a hardened system ser
 `mnemosyne-cli` is installed with `MNEMOSYNE_URL` set. The service can write only under `/var/lib/mnemosyne` (and any `extraWritablePaths`); the vault is `/var/lib/mnemosyne/vault`. `nix build .#checks.x86_64-linux.vm` boots the services in a VM and configures them entirely through the admin API.
 ## API
 
-All endpoints except `/healthz` and `POST /v1/link-codes/redeem` need `Authorization: Bearer <owner token>`.
+All endpoints except `/healthz` need `Authorization: Bearer <owner token>`.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -155,8 +155,6 @@ All endpoints except `/healthz` and `POST /v1/link-codes/redeem` need `Authoriza
 | `GET` | `/v1/commitments` | List commitments |
 | `POST` | `/v1/commitments/complete` | Mark a commitment done, or reopen it |
 | `GET` `PUT` | `/v1/notifications/preferences` | Reminder settings |
-| `POST` | `/v1/notifications/link-codes` | A one-time code to link a chat bot |
-| `POST` | `/v1/link-codes/redeem` | A bot exchanges a link code for the owner token (no token; rate-limited) |
 | `GET` `POST` | `/v1/reminders` | Sent reminders and how they were delivered; set a reminder |
 | `GET` | `/v1/reminders/upcoming` | Reminders to come; `DELETE /v1/reminders/upcoming/{id}` cancels one |
 | `POST` | `/v1/reminders/{event_id}/snooze`, `/v1/reminders/{event_id}/done` | Snooze or finish a sent reminder |
@@ -165,7 +163,7 @@ All endpoints except `/healthz` and `POST /v1/link-codes/redeem` need `Authoriza
 | `GET` | `/v1/admin/providers/{provider}/models` | The models a provider offers, to pick one for a task |
 | `GET` | `/v1/admin/history` | Configuration revisions |
 
-The MCP endpoint `/mcp` serves the tools `converse`, `search`, `read`, `update_entry`, `delete_entry`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `link_chat`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `administer`, `provider_models` and `admin_history`, with the same token. Every REST function has an MCP tool and the other way round (only `/healthz` is REST-only); a test in `crates/mnemosyne-server/src/parity.rs` fails when a route is added without its counterpart.
+The MCP endpoint `/mcp` serves the tools `converse`, `search`, `read`, `update_entry`, `delete_entry`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `administer`, `provider_models` and `admin_history`, with the same token. Every REST function has an MCP tool and the other way round (only `/healthz` is REST-only); a test in `crates/mnemosyne-server/src/parity.rs` fails when a route is added without its counterpart.
 
 The admin actions are `put_model_provider`, `remove_model_provider`, `route_task`, `put_channel`, `remove_channel`, `set_reminder_schedule`, `set_ingest_settings`, `set_committer`, `set_owner_names`, `put_entry_type` and `remove_entry_type`; the MCP `administer` tool describes the fields of each. Secrets go in as `"api_key": {"set": "..."}` (or `"clear"`) and never come back out.
 
@@ -180,11 +178,11 @@ The admin actions are `put_model_provider`, `remove_model_provider`, `route_task
 | `crates/mnemosyne-llm` | Routes each model task to a provider (OpenAI-compatible, Anthropic); `HashingEmbedder` and `ScriptedChatModel` are test doubles |
 | `crates/mnemosyne-ingest` | Ingestion pipeline: secret scan, extraction with verified quotes, dedupe, conflict check |
 | `crates/mnemosyne-config` | Versioned configuration revisions and secrets sealed with the master key (`config.turso`) |
-| `crates/mnemosyne-notify` | Reminder planner, reminder and delivery log, delivery channels, the owner's preference, link codes |
+| `crates/mnemosyne-notify` | Reminder planner, reminder and delivery log, delivery channels, the owner's preference |
 | `crates/mnemosyne-server` | `mnemosyne-server`: REST, MCP, owner token, admin API, live reconfiguration, reminder scheduler |
 | `crates/mnemosyne-cli` | `mnemosyne-cli` |
 | `crates/mnemosyne-web` | `mnemosyne-web`: the web UI (static app in `assets/`, no build step) and its API pass-through |
-| `crates/mnemosyne-telegram` | `mnemosyne-telegram`: the Telegram bot, a REST client that also receives reminder pushes |
+| `crates/mnemosyne-telegram` | `mnemosyne-telegram`: the Telegram bot, a REST client with its own page and API (token, pairing, settings) that also receives reminder pushes |
 | `migrations/` | SQL migrations for the Turso databases |
 | `deploy/` | Nix package, NixOS module (`mnemosyne.nix`), VM test, hermetic workspace check |
 | `docs/` | Architecture, implementation plan, user guide |

@@ -460,7 +460,6 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
             "whoami",
             "reminder_settings",
             "list_reminders",
-            "link_chat",
             "admin_overview",
             "administer",
             "provider_models",

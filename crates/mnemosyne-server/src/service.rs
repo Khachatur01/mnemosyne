@@ -38,7 +38,6 @@ use crate::paging::Page;
 use crate::restructure::{LinkTargets, adopt_space_as_vault, remove_merged_copies};
 use crate::settings::{ServiceSettings, StatePaths};
 
-mod chat_link;
 mod conflict_checks;
 mod converse;
 mod entries;
@@ -101,8 +100,6 @@ pub struct MnemosyneService {
     pub(crate) conflict_checks: tokio::sync::Notify,
     /// The revision in force; changes wake whoever waits on it (the scheduler).
     revision_changes: tokio::sync::watch::Sender<i64>,
-    /// When wrong link codes were last tried, to pause guessing.
-    link_failures: std::sync::Mutex<Vec<std::time::Instant>>,
 }
 
 /// Reminder state and delivery for one request or tick.
@@ -350,7 +347,6 @@ impl MnemosyneService {
             jobs,
             job_changes: tokio::sync::Notify::new(),
             conflict_checks: tokio::sync::Notify::new(),
-            link_failures: std::sync::Mutex::new(Vec::new()),
         })
     }
 

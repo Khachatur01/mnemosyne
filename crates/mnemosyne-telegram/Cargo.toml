@@ -9,19 +9,21 @@ name = "mnemosyne-telegram"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm.workspace = true
 axum.workspace = true
+chrono.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 mnemosyne-cli.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 mnemosyne-llm.workspace = true
 mnemosyne-notify.workspace = true
 mnemosyne-okf.workspace = true

@@ -77,10 +77,10 @@ flowchart LR
 - The vault, raw archive, and Turso databases live in the state directory (`/var/lib/mnemosyne`), outside this project.
 
 ## 7. Telegram (M5 design)
-- **Separate binary `mnemosyne-telegram`**, a client of the REST gateway like `mnemosyne-web` and the CLI. It is an optional systemd unit; it never touches state files or the vault, so untrusted Telegram input stays away from `master.key` and the repository.
+- **Separate service `mnemosyne-telegram`**, a client of the REST gateway like `mnemosyne-web` and the CLI, with its own page and API (`/api/v1/*`, the owner token checked against the server) for its Telegram token, pairing chats and conversation settings, and its own state directory (secrets sealed under its own key). It is an optional systemd unit; it never touches the server's state files or the vault, so untrusted Telegram input stays away from the server's `master.key` and the repository.
 - **Bot token** is held only by the bot process. It is not stored in the service configuration.
 - **Reminders (outbound):** an ordinary `webhook` channel POSTs the `ReminderEvent` to a local endpoint on the bot, authenticated with a shared bearer secret (sealed in configuration, as webhook tokens are). The bot formats the message, adds inline buttons, and sends it to every linked chat. The scheduler's retry and abandon rules apply unchanged. The bot is down means the delivery fails and retries on later ticks.
-- **Linking:** the owner creates a one-time, short-lived link code (web UI, CLI, REST or MCP) and sends `/link <code>` to the bot. The bot redeems it (no token needed; rate-limited) and receives the owner token, which it keeps for that chat. Unlinked chats get no access; `/unlink` makes the bot forget the chat.
+- **Pairing:** the bot pairs chats itself, with its own page and API; the service knows nothing about chats.
 - **Inbound (capture and review):** the bot acts with the owner token. Free text and forwarded messages go to `ingest`; `/inbox` lists proposals with accept/reject buttons through the existing review calls.
 - **Planned — conversational agent mode:** today the bot is a thin command/ingest surface over the REST API. Next, it should run an interactive tool-calling chat loop (like Claude Code, Codex, or Antigravity) so the owner can talk to it naturally and the model decides when to search/read for recall, when to propose knowledge notes or commitments (`remember` / `ingest`), and when to just answer.
 - **Polling:** only the bot calls `getUpdates` (or receives the webhook).

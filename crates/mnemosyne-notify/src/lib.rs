@@ -19,9 +19,9 @@ pub use dispatch::{DeliveryReport, DeliverySettings, NotifyConfig, deliver_pendi
 pub use error::NotifyError;
 pub use model::{
     CommitmentDue, DeliveryState, DeliveryStatus, DeliveryTime, LeadDays, MAX_LEAD_DAYS,
-    ManualReminder, ManualReminderState, NewLinkCode, NotificationPreference, NotifyFuture,
-    PendingDelivery, PreferenceSource, ReminderEvent, ReminderKind, ReminderRecord,
-    ReminderSchedule, ScheduledEntry, StoredPreference,
+    ManualReminder, ManualReminderState, NotificationPreference, NotifyFuture, PendingDelivery,
+    PreferenceSource, ReminderEvent, ReminderKind, ReminderRecord, ReminderSchedule,
+    ScheduledEntry, StoredPreference,
 };
 pub use planner::{
     event_id, manual_event, next_delivery_time, next_scheduled, plan_reminder, plan_scheduled,

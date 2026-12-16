@@ -1,6 +1,7 @@
 //! The bot against a real `mnemosyne-server` (and its webhook channel), with
-//! a recording stand-in for Telegram: linking, capture, review, commitments,
-//! reminders pushed by the service to every linked chat, and unlinking.
+//! a recording stand-in for Telegram: its own page's API, pairing, capture,
+//! conversation, review, commitments, reminders pushed by the service to
+//! every paired chat, and unlinking.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -15,8 +16,7 @@ use mnemosyne_store::{Committer, EntryPath, Vault};
 use mnemosyne_telegram::api::{
     Button, CallbackQuery, Chat, Message, TelegramApi, TelegramError, TelegramFuture, Update,
 };
-use mnemosyne_telegram::state::LinkedChat;
-use mnemosyne_telegram::{Bot, BotState, push_router};
+use mnemosyne_telegram::{Bot, BotState, TelegramConnector, manage_router, push_router};
 use serde_json::json;
 use serde_yaml_ng::Value as YamlValue;
 use tokio::net::TcpListener;
@@ -54,6 +54,8 @@ impl FakeTelegram {
                 chat: Chat {
                     id: chat_id,
                     kind: kind.to_owned(),
+                    username: Some("owner".to_owned()),
+                    first_name: None,
                 },
                 text: Some(text.to_owned()),
             }),
@@ -74,6 +76,8 @@ impl FakeTelegram {
                     chat: Chat {
                         id: chat_id,
                         kind: "private".to_owned(),
+                        username: None,
+                        first_name: None,
                     },
                     text: None,
                 }),
@@ -244,13 +248,21 @@ impl Harness {
         tokio::spawn(async move { axum::serve(server_listener, app).await.unwrap() });
 
         let telegram = Arc::new(FakeTelegram::default());
-        let state = Arc::new(BotState::open(&root.join("bot/state.json")).unwrap());
-        let bot = Arc::new(Bot::new(
-            telegram.clone(),
-            state.clone(),
-            server_url.clone(),
-        ));
-        let push_app = push_router(bot.clone(), PUSH_SECRET.to_owned());
+        let state = Arc::new(BotState::open(&root.join("bot")).unwrap());
+        state
+            .set_telegram_token("123:TEST", Some("test_bot".to_owned()))
+            .unwrap();
+        state.import(None, Some(PUSH_SECRET)).unwrap();
+        let fake = telegram.clone();
+        let connect: TelegramConnector = Arc::new(move |token: &str| {
+            if token == "123:REFUSED" {
+                return Err(TelegramError::Api("Unauthorized".to_owned()));
+            }
+            Ok(fake.clone() as Arc<dyn TelegramApi>)
+        });
+        let bot = Arc::new(Bot::new(connect, state.clone(), server_url.clone()).unwrap());
+        let push_app = manage_router(bot.clone(), format!("{push_url}/reminders"))
+            .merge(push_router(bot.clone()));
         tokio::spawn(async move { axum::serve(push_listener, push_app).await.unwrap() });
 
         Self {
@@ -277,12 +289,31 @@ impl Harness {
         self.telegram.take_sent()
     }
 
+    /// A call to the bot's own API, with the owner token.
+    fn manage(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        reqwest::Client::new()
+            .request(method, format!("{}/api/v1/{path}", self.push_url))
+            .bearer_auth(OWNER_TOKEN)
+    }
+
+    /// Pairs a chat with a code from the bot's page (signing in there,
+    /// which gives the bot the owner token).
     async fn link(&self, chat_id: i64) {
-        let code = self.owner().create_link_code().await.unwrap().code;
+        let pairing: serde_json::Value = self
+            .manage(reqwest::Method::POST, "pairing-codes")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = pairing["code"].as_str().unwrap().to_owned();
         let answers = self.say(chat_id, &format!("/link {code}")).await;
         assert!(answers[0].text.starts_with("Linked."), "{answers:?}");
-        // The code was traded for the owner token itself.
-        assert_eq!(self.state.chat(chat_id).unwrap().token, OWNER_TOKEN);
+        assert_eq!(
+            self.state.server_token().unwrap().as_deref(),
+            Some(OWNER_TOKEN)
+        );
     }
 
     async fn press(&self, chat_id: i64, button: &Button) -> String {
@@ -310,15 +341,20 @@ async fn strangers_get_instructions_and_only_private_chats_are_served() {
         answers[0].text.contains("unknown, used or expired"),
         "{answers:?}"
     );
-    let answers = harness.say(200, "/link nonsense").await;
+    for _ in 0..4 {
+        let answers = harness.say(200, "/link nonsense").await;
+        assert!(answers[0].text.contains("unknown"), "{answers:?}");
+    }
+    let (code, _) = harness.state.new_pairing_code().unwrap();
+    let answers = harness.say(200, &format!("/link {code}")).await;
     assert!(
-        answers[0].text.contains("does not look like"),
-        "{answers:?}"
+        answers[0].text.contains("Too many wrong codes"),
+        "even a good code waits after five wrong ones: {answers:?}"
     );
     assert!(harness.state.chat(200).is_none());
 
     // A group would let its members act as the user: ignored, even for /link.
-    let code = harness.owner().create_link_code().await.unwrap().code;
+    let (code, _) = harness.state.new_pairing_code().unwrap();
     harness
         .telegram
         .push_message(300, "group", &format!("/link {code}"));
@@ -577,28 +613,190 @@ async fn the_reminder_endpoint_checks_its_secret_and_reaches_every_linked_chat()
 }
 
 #[tokio::test]
-async fn unlinking_forgets_the_token_and_a_refused_token_is_noticed() {
+async fn unlinking_forgets_the_chat_and_a_refused_token_is_noticed() {
     let harness = Harness::start().await;
     harness.link(OWNER_CHAT).await;
 
-    // Unlinking is local: the token is the owner's, so the service keeps it.
     let answers = harness.say(OWNER_CHAT, "/unlink").await;
     assert!(answers[0].text.contains("Unlinked"), "{answers:?}");
     assert!(harness.state.chat(OWNER_CHAT).is_none());
-    assert!(harness.owner().session().await.is_ok());
     let answers = harness.say(OWNER_CHAT, "/tasks").await;
     assert!(answers[0].text.contains("not linked"), "{answers:?}");
 
-    // A token the service no longer takes (the owner token was replaced)
-    // ends the link, with a word on how to link again.
+    // A token the service no longer takes (the owner token was replaced):
+    // the chat hears how to fix it and stays paired; signing in on the
+    // bot's page with the current token mends it.
+    harness.link(OWNER_CHAT).await;
     harness
         .state
-        .link(
-            OWNER_CHAT,
-            LinkedChat::new("mem_replaced_owner_token_0000002".to_owned()),
-        )
+        .set_server_token("mem_replaced_owner_token_0000002")
         .unwrap();
     let answers = harness.say(OWNER_CHAT, "/tasks").await;
     assert!(answers[0].text.contains("no longer accepts"), "{answers:?}");
-    assert!(harness.state.chat(OWNER_CHAT).is_none());
+    assert!(harness.state.chat(OWNER_CHAT).is_some());
+    let status = harness
+        .manage(reqwest::Method::GET, "status")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status.status(), 200);
+    let answers = harness.say(OWNER_CHAT, "/tasks").await;
+    assert!(
+        answers
+            .iter()
+            .any(|answer| answer.text.contains("File taxes")),
+        "{answers:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_bot_page_manages_its_token_chats_settings_and_reminders() {
+    let harness = Harness::start().await;
+    let http = reqwest::Client::new();
+    let api = |path: &str| format!("{}/api/v1/{path}", harness.push_url);
+
+    // The page itself, with a strict policy.
+    let page = http
+        .get(format!("{}/", harness.push_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    assert!(
+        page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("default-src 'self'")
+    );
+    for asset in ["assets/bot.js", "assets/style.css"] {
+        let response = http
+            .get(format!("{}/{asset}", harness.push_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{asset}");
+    }
+
+    // Only the owner token gets in; the first sign-in connects the bot.
+    assert_eq!(http.get(api("status")).send().await.unwrap().status(), 401);
+    let wrong = http
+        .get(api("status"))
+        .bearer_auth("mem_wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+    assert_eq!(harness.state.server_token().unwrap(), None);
+    let status: serde_json::Value = harness
+        .manage(reqwest::Method::GET, "status")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["server"]["connected"], true, "{status}");
+    assert_eq!(status["telegram"]["token_set"], true);
+    assert_eq!(status["telegram"]["bot_username"], "test_bot");
+    assert_eq!(
+        status["reminders"]["push_url"],
+        format!("{}/reminders", harness.push_url)
+    );
+
+    // The Telegram token: Telegram checks a new one; removing it silences the bot.
+    let refused = harness
+        .manage(reqwest::Method::PUT, "telegram/token")
+        .json(&json!({ "token": "123:REFUSED" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+    assert_eq!(
+        harness.state.telegram_token().unwrap().as_deref(),
+        Some("123:TEST")
+    );
+    let replaced = harness
+        .manage(reqwest::Method::PUT, "telegram/token")
+        .json(&json!({ "token": "123:NEW" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replaced.status(), 200);
+    assert_eq!(
+        harness.state.telegram_token().unwrap().as_deref(),
+        Some("123:NEW")
+    );
+
+    // Pairing and unpairing chats.
+    harness.link(OWNER_CHAT).await;
+    let chats: serde_json::Value = harness
+        .manage(reqwest::Method::GET, "chats")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chats["chats"][0]["chat_id"], OWNER_CHAT);
+    assert_eq!(chats["chats"][0]["label"], "@owner");
+    let path = format!("chats/{OWNER_CHAT}");
+    let removed = harness
+        .manage(reqwest::Method::DELETE, &path)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 204);
+    let again = harness
+        .manage(reqwest::Method::DELETE, &path)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 404);
+
+    // Conversation settings, checked.
+    let bad = harness
+        .manage(reqwest::Method::PUT, "settings")
+        .json(&json!({ "conversation_turns": 1, "idle_hours": 6 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    let saved = harness
+        .manage(reqwest::Method::PUT, "settings")
+        .json(&json!({ "conversation_turns": 10, "idle_hours": 24 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+    assert_eq!(harness.state.settings().conversation_turns, 10);
+
+    // Reminders: the service gets a webhook channel pointing here.
+    let connected = harness
+        .manage(reqwest::Method::POST, "reminders/connect")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(connected.status(), 200, "{:?}", connected.text().await);
+    let preferences = harness.owner().notification_preferences().await.unwrap();
+    assert!(
+        preferences
+            .preference
+            .channels
+            .contains(&"telegram".to_owned())
+    );
+    let overview = harness.owner().admin_overview().await.unwrap();
+    assert!(
+        overview
+            .to_string()
+            .contains(&format!("{}/reminders", harness.push_url))
+    );
+
+    let cleared = harness
+        .manage(reqwest::Method::DELETE, "telegram/token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), 204);
+    assert!(!harness.bot.has_telegram());
+    assert_eq!(harness.bot.poll_once(0).await.unwrap(), 0);
 }

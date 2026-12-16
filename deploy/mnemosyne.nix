@@ -119,12 +119,16 @@ in
     };
 
     telegram = {
-      enable = lib.mkEnableOption "the Mnemosyne Telegram bot (mnemosyne-telegram)";
+      enable = lib.mkEnableOption ''
+        the Mnemosyne Telegram bot (mnemosyne-telegram). It is configured on
+        its own page at `http://<listenAddress>/`: sign in with the owner
+        token, set the bot token from @BotFather, pair chats and send
+        reminders to it'';
 
       listenAddress = lib.mkOption {
         type = lib.types.str;
         default = "127.0.0.1:8082";
-        description = "Address and port mnemosyne-telegram listens on for reminder pushes.";
+        description = "Address and port of the bot's page, its API and its reminder endpoint.";
       };
 
       upstream = lib.mkOption {
@@ -137,13 +141,22 @@ in
       botTokenFile = lib.mkOption {
         type = lib.types.nullOr lib.types.path;
         default = null;
-        description = "File holding the Telegram bot token (from @BotFather).";
+        description = ''
+          Optional. A Telegram bot token the bot takes over when it has none
+          yet; it is otherwise set on the bot's page, and changes made there
+          win.
+        '';
       };
 
       pushSecretFile = lib.mkOption {
         type = lib.types.nullOr lib.types.path;
         default = null;
-        description = "File holding the shared bearer secret for reminder pushes.";
+        description = ''
+          Optional. A reminder push secret the bot takes over when it has
+          none yet, so a webhook channel already set up with it keeps
+          working. Otherwise the bot makes its own, and its page sets up the
+          channel.
+        '';
       };
 
       telegramApiUrl = lib.mkOption {
@@ -155,14 +168,6 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [
-      {
-        assertion =
-          !cfg.telegram.enable
-          || (cfg.telegram.botTokenFile != null && cfg.telegram.pushSecretFile != null);
-        message = "services.mnemosyne.telegram requires both `botTokenFile` and `pushSecretFile`.";
-      }
-    ];
     users.users.mnemosyne = {
       isSystemUser = true;
       group = "mnemosyne";
@@ -228,9 +233,13 @@ in
       environment = {
         MNEMOSYNE_URL = cfg.telegram.upstream;
         MNEMOSYNE_TELEGRAM_LISTEN = cfg.telegram.listenAddress;
-        MNEMOSYNE_TELEGRAM_STATE_FILE = "/var/lib/mnemosyne-telegram/state.json";
+        MNEMOSYNE_TELEGRAM_STATE_DIR = "/var/lib/mnemosyne-telegram";
         MNEMOSYNE_TELEGRAM_API_URL = cfg.telegram.telegramApiUrl;
+      }
+      // lib.optionalAttrs (cfg.telegram.botTokenFile != null) {
         MNEMOSYNE_TELEGRAM_BOT_TOKEN_FILE = "%d/bot-token";
+      }
+      // lib.optionalAttrs (cfg.telegram.pushSecretFile != null) {
         MNEMOSYNE_TELEGRAM_PUSH_SECRET_FILE = "%d/push-secret";
       };
       serviceConfig = hardening // {
@@ -239,10 +248,13 @@ in
         StateDirectory = "mnemosyne-telegram";
         StateDirectoryMode = "0700";
         UMask = "0077";
-        LoadCredential = [
-          "bot-token:${toString cfg.telegram.botTokenFile}"
-          "push-secret:${toString cfg.telegram.pushSecretFile}"
-        ];
+        LoadCredential =
+          lib.optional (
+            cfg.telegram.botTokenFile != null
+          ) "bot-token:${toString cfg.telegram.botTokenFile}"
+          ++ lib.optional (
+            cfg.telegram.pushSecretFile != null
+          ) "push-secret:${toString cfg.telegram.pushSecretFile}";
         ExecStart = "${cfg.package}/bin/mnemosyne-telegram";
         Restart = "on-failure";
         RestartSec = 5;

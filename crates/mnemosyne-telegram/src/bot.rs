@@ -4,7 +4,7 @@
 //! owner token; a chat that is not linked reaches nothing.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use mnemosyne_cli::{
@@ -13,7 +13,9 @@ use mnemosyne_cli::{
     CliSourceFormat, MnemosyneRestClient,
 };
 
-use crate::api::{Button, CallbackQuery, Message, TelegramApi, TelegramError, Update};
+use crate::api::{
+    Button, CallbackQuery, Message, TelegramApi, TelegramConnector, TelegramError, Update,
+};
 use crate::state::{BotState, LinkedChat, PendingAction, PendingIngest, StateError};
 
 /// Telegram refuses messages over 4096 characters.
@@ -21,16 +23,15 @@ const MAX_MESSAGE_CHARS: usize = 3500;
 const EXCERPT_CHARS: usize = 600;
 const ITEMS_PER_LIST: usize = 5;
 const CALLBACK_PREFIX: &str = "a:";
-/// Turns of a conversation the assistant is sent; older ones are dropped.
-const CONVERSATION_TURNS: usize = 30;
-/// A conversation left alone this long starts over.
-const CONVERSATION_IDLE: Duration = Duration::from_secs(6 * 60 * 60);
+/// Wrong pairing codes a chat may send in a window before it must wait.
+const MAX_WRONG_CODES: u32 = 5;
+const WRONG_CODE_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Telegram shows "typing…" for about five seconds.
 const TYPING_REFRESH: Duration = Duration::from_secs(4);
 
 const HELP: &str = "I keep your notes and reminders in Mnemosyne.\n\
 \n\
-Link this chat first: make a code in the web app or with `mnemosyne-cli link`, then send\n\
+Pair this chat first: make a code on the bot's page, then send\n\
 /link CODE\n\
 \n\
 After that, just talk to me: ask about your people, projects and plans, tell me what \
@@ -48,6 +49,9 @@ to remember, ask me to remind you of something or to go through your inbox.\n\
 pub enum PushError {
     #[error("no chat is linked yet")]
     NotLinked,
+
+    #[error("the bot has no Telegram token yet")]
+    NoTelegram,
 
     #[error("{0}")]
     Telegram(#[from] TelegramError),
@@ -90,30 +94,104 @@ struct Conversation {
 }
 
 pub struct Bot {
-    telegram: Arc<dyn TelegramApi>,
+    /// Connected while the bot has a Telegram token.
+    telegram: RwLock<Option<Arc<dyn TelegramApi>>>,
+    connect: TelegramConnector,
     state: Arc<BotState>,
     server_url: String,
     conversations: Mutex<HashMap<i64, Conversation>>,
+    wrong_codes: Mutex<HashMap<i64, (u32, Instant)>>,
+    last_error: Mutex<Option<String>>,
 }
 
 impl Bot {
+    /// A bot with its state; it connects to Telegram when the state holds a token.
     pub fn new(
-        telegram: Arc<dyn TelegramApi>,
+        connect: TelegramConnector,
         state: Arc<BotState>,
         server_url: impl Into<String>,
-    ) -> Self {
-        Self {
-            telegram,
+    ) -> Result<Self, StateError> {
+        let telegram = match state.telegram_token()? {
+            Some(token) => match connect(&token) {
+                Ok(telegram) => Some(telegram),
+                Err(error) => {
+                    eprintln!("mnemosyne-telegram: {error}");
+                    None
+                }
+            },
+            None => None,
+        };
+        Ok(Self {
+            telegram: RwLock::new(telegram),
+            connect,
             state,
             server_url: server_url.into(),
             conversations: Mutex::new(HashMap::new()),
+            wrong_codes: Mutex::new(HashMap::new()),
+            last_error: Mutex::new(None),
+        })
+    }
+
+    pub fn state(&self) -> &Arc<BotState> {
+        &self.state
+    }
+
+    pub fn server_url(&self) -> &str {
+        &self.server_url
+    }
+
+    fn telegram(&self) -> Option<Arc<dyn TelegramApi>> {
+        self.telegram.read().expect("telegram lock").clone()
+    }
+
+    pub fn has_telegram(&self) -> bool {
+        self.telegram().is_some()
+    }
+
+    /// Checks a Telegram token by asking who the bot is, keeps it and
+    /// answers with it from now on; gives the bot's username.
+    pub async fn set_telegram_token(&self, token: &str) -> Result<Option<String>, SetTokenError> {
+        let telegram = (self.connect)(token)?;
+        let username = telegram.get_me().await?;
+        self.state.set_telegram_token(token, username.clone())?;
+        *self.telegram.write().expect("telegram lock") = Some(telegram);
+        self.note_poll_error(None);
+        Ok(username)
+    }
+
+    /// Forgets the Telegram token: the bot stops answering.
+    pub fn clear_telegram_token(&self) -> Result<(), StateError> {
+        self.state.clear_telegram_token()?;
+        *self.telegram.write().expect("telegram lock") = None;
+        self.note_poll_error(None);
+        Ok(())
+    }
+
+    /// Records how the last read from Telegram went, for the bot's page.
+    pub fn note_poll_error(&self, error: Option<String>) {
+        *self.last_error.lock().expect("error lock") = error;
+    }
+
+    pub fn last_poll_error(&self) -> Option<String> {
+        self.last_error.lock().expect("error lock").clone()
+    }
+
+    /// The client the bot reaches the service with: the owner token it was
+    /// given when the owner signed in on its page.
+    pub fn client(&self) -> Result<MnemosyneRestClient, CliError> {
+        match self.state.server_token() {
+            Ok(Some(token)) => MnemosyneRestClient::new(&self.server_url, &token),
+            Ok(None) => Err(CliError::Config(NOT_CONNECTED.to_owned())),
+            Err(error) => Err(CliError::Config(error.to_string())),
         }
     }
 
     /// Reads Telegram's new updates once and handles them; returns how many.
     pub async fn poll_once(&self, timeout_seconds: u64) -> Result<usize, TelegramError> {
-        let updates = self
-            .telegram
+        let Some(telegram) = self.telegram() else {
+            return Ok(0);
+        };
+        let updates = telegram
             .get_updates(self.state.next_update_id(), timeout_seconds)
             .await?;
         for update in &updates {
@@ -195,10 +273,16 @@ impl Bot {
     /// reminder marked done, and every reminder snoozed for ten minutes.
     pub async fn send_reminder(&self, reminder: &PushedReminder) -> Result<usize, PushError> {
         let event = &reminder.event;
-        let chats = self.state.linked_chats();
+        let chats: Vec<i64> = self
+            .state
+            .linked_chats()
+            .into_iter()
+            .map(|(chat_id, _)| chat_id)
+            .collect();
         if chats.is_empty() {
             return Err(PushError::NotLinked);
         }
+        let telegram = self.telegram().ok_or(PushError::NoTelegram)?;
         for chat_id in &chats {
             let mut buttons = Vec::new();
             let finish = match &event.entry_path {
@@ -232,7 +316,7 @@ impl Bot {
                     data: format!("{CALLBACK_PREFIX}{id}"),
                 });
             }
-            self.telegram
+            telegram
                 .send_message(
                     *chat_id,
                     &clip(&reminder.message, MAX_MESSAGE_CHARS),
@@ -248,8 +332,10 @@ impl Bot {
     }
 
     async fn reply_with(&self, chat_id: i64, text: &str, buttons: &[Button]) {
-        if let Err(error) = self
-            .telegram
+        let Some(telegram) = self.telegram() else {
+            return;
+        };
+        if let Err(error) = telegram
             .send_message(chat_id, &clip(text, MAX_MESSAGE_CHARS), buttons)
             .await
         {
@@ -275,7 +361,7 @@ impl Bot {
         let (command, argument) = split_command(text);
         match command {
             Some("start" | "help") => self.reply(chat_id, HELP).await,
-            Some("link") => self.link(chat_id, argument).await,
+            Some("link") => self.link(message, argument).await,
             Some(_) if self.state.chat(chat_id).is_none() => {
                 self.reply_not_linked(chat_id).await;
             }
@@ -312,13 +398,14 @@ impl Bot {
     async fn reply_not_linked(&self, chat_id: i64) {
         self.reply(
             chat_id,
-            "This chat is not linked yet. Make a code in the web app or with \
-             `mnemosyne-cli link`, then send /link CODE.",
+            "This chat is not linked yet. Make a pairing code on the bot's page, \
+             then send /link CODE.",
         )
         .await;
     }
 
-    async fn link(&self, chat_id: i64, argument: &str) {
+    async fn link(&self, message: &Message, argument: &str) {
+        let chat_id = message.chat.id;
         if argument.is_empty() {
             self.reply(
                 chat_id,
@@ -327,26 +414,38 @@ impl Bot {
             .await;
             return;
         }
-        let label = format!("telegram {chat_id}");
-        let linked =
-            match MnemosyneRestClient::redeem_link_code(&self.server_url, argument, Some(&label))
-                .await
-            {
-                Ok(linked) => linked,
-                Err(error) => {
-                    let text = match error.http_status() {
-                        Some(400) => "That does not look like a link code (XXXX-XXXX-XXXX).",
-                        Some(404) => "That code is unknown, used or expired. Make a new one.",
-                        Some(429) => "Too many wrong codes. Wait a few minutes and try again.",
-                        _ => &explain(&error),
-                    };
-                    self.reply(chat_id, text).await;
-                    return;
-                }
-            };
-        // Linking again replaces the earlier link; the token is the owner's
-        // either way, so there is nothing to give back.
-        if let Err(error) = self.state.link(chat_id, LinkedChat::new(linked.token)) {
+        if self.too_many_wrong_codes(chat_id) {
+            self.reply(
+                chat_id,
+                "Too many wrong codes. Wait a few minutes and try again.",
+            )
+            .await;
+            return;
+        }
+        match self.state.redeem_pairing_code(argument) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.note_wrong_code(chat_id);
+                self.reply(
+                    chat_id,
+                    "That code is unknown, used or expired. Make a new one on the bot's page.",
+                )
+                .await;
+                return;
+            }
+            Err(error) => {
+                self.reply(chat_id, &format!("I could not check the code: {error}"))
+                    .await;
+                return;
+            }
+        }
+        let label = match (&message.chat.username, &message.chat.first_name) {
+            (Some(username), _) => Some(format!("@{username}")),
+            (None, Some(name)) => Some(name.clone()),
+            (None, None) => None,
+        };
+        // Linking again replaces the earlier link.
+        if let Err(error) = self.state.link(chat_id, LinkedChat::new(label)) {
             self.reply(chat_id, &format!("I could not save the link: {error}"))
                 .await;
             return;
@@ -355,8 +454,21 @@ impl Bot {
             .await;
     }
 
-    /// Forgets the chat's token. The service has nothing to undo: the token
-    /// is the owner's own, which only the owner can change.
+    fn too_many_wrong_codes(&self, chat_id: i64) -> bool {
+        let wrong = self.wrong_codes.lock().expect("wrong codes lock");
+        matches!(wrong.get(&chat_id), Some((count, since)) if *count >= MAX_WRONG_CODES && since.elapsed() < WRONG_CODE_WINDOW)
+    }
+
+    fn note_wrong_code(&self, chat_id: i64) {
+        let mut wrong = self.wrong_codes.lock().expect("wrong codes lock");
+        let entry = wrong.entry(chat_id).or_insert((0, Instant::now()));
+        if entry.1.elapsed() >= WRONG_CODE_WINDOW {
+            *entry = (0, Instant::now());
+        }
+        entry.0 += 1;
+    }
+
+    /// Forgets the chat: it can no longer reach the owner's notes.
     async fn unlink(&self, chat_id: i64) {
         match self.state.unlink(chat_id) {
             Ok(Some(_)) => {
@@ -374,14 +486,14 @@ impl Bot {
         }
     }
 
-    fn client_of(&self, chat: &LinkedChat) -> Result<MnemosyneRestClient, CliError> {
-        MnemosyneRestClient::new(&self.server_url, &chat.token)
+    /// The client for a linked chat: every chat acts with the bot's token.
+    fn client_of(&self, _chat: &LinkedChat) -> Result<MnemosyneRestClient, CliError> {
+        self.client()
     }
 
-    /// Tells the owner what went wrong; a refused token ends the link.
+    /// Tells the owner what went wrong.
     async fn report_failure(&self, chat_id: i64, error: &CliError) {
         if error.http_status() == Some(401) {
-            let _ = self.state.unlink(chat_id);
             self.reply(chat_id, TOKEN_REFUSED).await;
         } else {
             self.reply(chat_id, &explain(error)).await;
@@ -424,8 +536,11 @@ impl Bot {
         };
         let mut turns = self.conversation(chat_id);
         turns.push(CliConverseTurn::owner(text));
-        let telegram = self.telegram.clone();
+        let telegram = self.telegram();
         let typing = tokio::spawn(async move {
+            let Some(telegram) = telegram else {
+                return;
+            };
             loop {
                 let _ = telegram.send_typing(chat_id).await;
                 tokio::time::sleep(TYPING_REFRESH).await;
@@ -457,17 +572,19 @@ impl Bot {
 
     /// The chat's recent turns; none when it has been idle too long.
     fn conversation(&self, chat_id: i64) -> Vec<CliConverseTurn> {
+        let idle = Duration::from_secs(self.state.settings().idle_hours * 60 * 60);
         let conversations = self.conversations.lock().expect("conversations lock");
         conversations
             .get(&chat_id)
-            .filter(|conversation| conversation.last_used.elapsed() < CONVERSATION_IDLE)
+            .filter(|conversation| conversation.last_used.elapsed() < idle)
             .map(|conversation| conversation.turns.clone())
             .unwrap_or_default()
     }
 
     fn keep_conversation(&self, chat_id: i64, mut turns: Vec<CliConverseTurn>) {
-        if turns.len() > CONVERSATION_TURNS {
-            turns.drain(..turns.len() - CONVERSATION_TURNS);
+        let kept = self.state.settings().conversation_turns;
+        if turns.len() > kept {
+            turns.drain(..turns.len() - kept);
         }
         self.conversations
             .lock()
@@ -674,7 +791,9 @@ impl Bot {
 
     async fn handle_callback(&self, query: &CallbackQuery) {
         let answer = |text: String| async move {
-            if let Err(error) = self.telegram.answer_callback(&query.id, &text).await {
+            if let Some(telegram) = self.telegram()
+                && let Err(error) = telegram.answer_callback(&query.id, &text).await
+            {
                 eprintln!("mnemosyne-telegram: cannot answer a button: {error}");
             }
         };
@@ -733,7 +852,6 @@ impl Bot {
                 answer(text).await;
             }
             Err(error) if error.http_status() == Some(401) => {
-                let _ = self.state.unlink(chat_id);
                 answer(TOKEN_REFUSED.to_owned()).await;
             }
             Err(error) => answer(explain(&error)).await,
@@ -741,10 +859,24 @@ impl Bot {
     }
 }
 
-/// What a chat hears when the service no longer takes its token: the owner
-/// token was replaced, so the chat needs a new code.
-const TOKEN_REFUSED: &str =
-    "The service no longer accepts this chat's link. Make a new code and send /link CODE.";
+/// What a chat hears when the service no longer takes the bot's token: the
+/// owner token was replaced.
+const TOKEN_REFUSED: &str = "Mnemosyne no longer accepts the bot's token (the owner token was \
+probably replaced). Sign in on the bot's page with the new one.";
+
+/// What a chat hears before the owner has signed in on the bot's page.
+const NOT_CONNECTED: &str =
+    "The bot is not connected to Mnemosyne yet: sign in on the bot's page with the owner token.";
+
+/// Why a Telegram token was not taken.
+#[derive(Debug, thiserror::Error)]
+pub enum SetTokenError {
+    #[error("{0}")]
+    Telegram(#[from] TelegramError),
+
+    #[error("{0}")]
+    State(#[from] StateError),
+}
 
 async fn review(
     client: &MnemosyneRestClient,

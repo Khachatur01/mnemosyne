@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,10 @@ pub struct Chat {
     /// `private`, `group`, `supergroup` or `channel`.
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +67,16 @@ pub struct Button {
     pub data: String,
 }
 
+/// Makes the Telegram client for a bot token.
+pub type TelegramConnector =
+    Arc<dyn Fn(&str) -> Result<Arc<dyn TelegramApi>, TelegramError> + Send + Sync>;
+
 pub trait TelegramApi: Send + Sync {
+    /// The bot's username; asking at all checks the token.
+    fn get_me(&self) -> TelegramFuture<'_, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// New updates from `offset` on, waiting up to `timeout_seconds` for one.
     fn get_updates(&self, offset: i64, timeout_seconds: u64) -> TelegramFuture<'_, Vec<Update>>;
 
@@ -186,6 +200,13 @@ impl TelegramApi for HttpTelegram {
             )
             .await
             .map(|_| ())
+        })
+    }
+
+    fn get_me(&self) -> TelegramFuture<'_, Option<String>> {
+        Box::pin(async move {
+            let me: serde_json::Value = self.call("getMe", json!({})).await?;
+            Ok(me["username"].as_str().map(str::to_owned))
         })
     }
 
