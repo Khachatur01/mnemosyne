@@ -57,6 +57,7 @@ flowchart LR
 
 ## 3. Storage & hybrid model
 - **Canonical storage:** OKF in git (one repository, the vault at `<state-dir>/vault`, outside this project), with a Turso (embedded, SQLite-compatible) index alongside.
+- **Vault layout:** `index.md` at the root; entries under `entries/<type folder>/`; proposals in `inbox/`; archived entries in `archive/entries/` and rejected proposals in `archive/inbox/`. Type folders live only under `entries/`, so they never meet the service's own folders.
 - **Commit rate:** batch writes and commit per logical operation rather than per fact.
 - **Hard-forget:** raw material lives outside git in `RawArchive`. Forgetting an entry performs an explicit history and ODB rewrite of the vault plus index/raw purge.
 - **Hybrid model:** typed facts carry `type` and frontmatter fields (Knowledge Base side); free-form concept notes link via `[[wikilinks]]` (Second Brain side) in the same OKF format.
@@ -66,7 +67,7 @@ flowchart LR
 - **Lifecycle states:** `inbox → active → contested → stale → archived`.
 - **Claim attribution:** `stated-by-owner`, `stated-by-other`, `ai-inferred`. Inferred claims are visibly marked.
 - **Progressive disclosure:** `index.md` per folder, which agents read first before drilling down.
-- **Links:** `[[people/sam]]` names an entry by its path without `.md`. A link by a unique file name (`[[sam]]`) is written out as the full path when the entry is saved.
+- **Links:** `[[entries/people/sam]]` names an entry by its path without `.md`. A link by a unique file name (`[[sam]]`) is written out as the full path when the entry is saved.
 
 ## 5. Owner and access
 - **One owner.** The service has one user. On first start it writes a random owner token to `<state-dir>/admin.token` (mode 0640). Every client (web UI, CLI, MCP agents, the Telegram bot) presents that token and may do everything; anything else gets 401. `reset-admin-token` writes a new one.

@@ -1,15 +1,17 @@
 //! Links between entries of the vault. The server stores a link as the
 //! path of the entry it leads to, without `.md` (`[[people/sam]]`): a link
 //! that names an entry only by its file name (`[[sam]]`) is written out when
-//! the name is unique. Also the one-time upgrade from one repository per
-//! space to the single vault.
+//! the name is unique. Also the one-time upgrades: from one repository per
+//! space to the single vault, and entries into `entries/`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use mnemosyne_index::normalize_link_target;
+use mnemosyne_ingest::inbox::{ARCHIVE_FOLDER, ENTRIES_FOLDER, INBOX_FOLDER};
 use mnemosyne_okf::rewrite_links;
 use mnemosyne_store::{BatchOperation, EntryPath, Vault};
+use serde_yaml_ng::Value as YamlValue;
 
 use crate::error::ServerError;
 use crate::service::MnemosyneService;
@@ -174,4 +176,111 @@ pub(crate) fn remove_merged_copies(paths: &StatePaths) -> Result<usize, ServerEr
         )?;
     }
     Ok(operations.len())
+}
+
+/// Where an entry of an earlier layout goes now that entries live under
+/// `entries/`: `projects/x.md` to `entries/projects/x.md`, an archived
+/// `archive/projects/x.md` to `archive/entries/projects/x.md`. The root
+/// index, the inbox, rejected proposals (`archive/inbox/`) and what is
+/// already in place stay.
+fn entries_location(path: &str) -> Option<String> {
+    if path == "index.md" || path.starts_with(INBOX_FOLDER) || path.starts_with(ENTRIES_FOLDER) {
+        return None;
+    }
+    match path.strip_prefix(ARCHIVE_FOLDER) {
+        Some(rest) if rest.starts_with(INBOX_FOLDER) || rest.starts_with(ENTRIES_FOLDER) => None,
+        Some(rest) => Some(format!("{ARCHIVE_FOLDER}{ENTRIES_FOLDER}{rest}")),
+        None => Some(format!("{ENTRIES_FOLDER}{path}")),
+    }
+}
+
+/// Moves the entries of an earlier layout, where type folders sat beside
+/// `inbox/` and `archive/`, under `entries/` (see [`entries_location`]),
+/// rewriting links and path fields (`refines`, `x-target-path`, …) to the
+/// new paths, in one commit. Files that are not entries stay where they
+/// are. Returns the moves, for reminders to follow. Safe to run again.
+pub(crate) fn move_entries_into_folder(
+    paths: &StatePaths,
+) -> Result<Vec<(EntryPath, EntryPath)>, ServerError> {
+    if !paths.vault.join(".git").is_dir() {
+        return Ok(Vec::new());
+    }
+    let vault = Vault::init_or_open(&paths.vault, Default::default())?;
+    let entries = vault.read_all_entries()?;
+    let mut moves = BTreeMap::new();
+    for (path, _) in &entries {
+        if let Some(new_path) = entries_location(path.as_str()) {
+            moves.insert(path.clone(), EntryPath::new(&new_path)?);
+        }
+    }
+    if moves.is_empty() {
+        return Ok(Vec::new());
+    }
+    let targets = LinkTargets::of(entries.iter().map(|(path, _)| path));
+    let stems: BTreeMap<String, String> = moves
+        .iter()
+        .map(|(old, new)| {
+            (
+                normalize_link_target(old.as_str()),
+                normalize_link_target(new.as_str()),
+            )
+        })
+        .collect();
+    let new_reference = |value: &str| -> Option<String> {
+        let stem = normalize_link_target(value);
+        match stems.get(&stem) {
+            Some(new_stem) => Some(format!("{new_stem}.md")),
+            // A proposal's target need not exist yet.
+            None => entries_location(&format!("{stem}.md")),
+        }
+    };
+    let mut operations = Vec::new();
+    for (path, mut document) in entries {
+        let body = rewrite_links(&document.body, |written| {
+            let stem = targets.resolve(written)?;
+            stems.get(&stem).cloned()
+        });
+        let mut changed = body != document.body;
+        document.body = body;
+        let extra = &mut document.frontmatter.extra;
+        for key in &crate::service::PATH_FIELDS {
+            let rewritten = match extra.get(*key) {
+                Some(YamlValue::String(single)) => new_reference(single).map(YamlValue::String),
+                Some(YamlValue::Sequence(items)) => {
+                    let values: Vec<YamlValue> = items
+                        .iter()
+                        .map(|item| match item.as_str().and_then(new_reference) {
+                            Some(new_value) => YamlValue::String(new_value),
+                            None => item.clone(),
+                        })
+                        .collect();
+                    (values != *items).then_some(YamlValue::Sequence(values))
+                }
+                _ => None,
+            };
+            if let Some(value) = rewritten {
+                extra.insert((*key).to_owned(), value);
+                changed = true;
+            }
+        }
+        match moves.get(&path) {
+            Some(new_path) => {
+                operations.push(BatchOperation::Remove { path: path.clone() });
+                operations.push(BatchOperation::Write {
+                    path: new_path.clone(),
+                    document,
+                });
+            }
+            None if changed => operations.push(BatchOperation::Write { path, document }),
+            None => {}
+        }
+    }
+    vault.apply_batch(
+        &operations,
+        &format!(
+            "Move {} entries under `entries/`, apart from the inbox and the archive",
+            moves.len()
+        ),
+    )?;
+    Ok(moves.into_iter().collect())
 }

@@ -74,15 +74,16 @@ async fn start() -> TestServer {
     let vault = Vault::init_or_open(&config.vault(), Committer::default()).unwrap();
     for (path, document) in [
         (
-            "commitments/taxes.md",
+            "entries/commitments/taxes.md",
             commitment("File taxes", "active", "2027-03-10"),
         ),
         (
+            // As an earlier build kept it: outside `entries/`.
             "commitments/visa.md",
             commitment("Renew visa", "active", "2027-03-12"),
         ),
         (
-            "commitments/no-date.md",
+            "entries/commitments/no-date.md",
             commitment("Someday", "active", "not a date"),
         ),
         (
@@ -90,15 +91,15 @@ async fn start() -> TestServer {
             commitment("Proposed only", "inbox", "2027-03-10"),
         ),
         (
-            "commitments/launch.md",
+            "entries/commitments/launch.md",
             commitment("Launch Atlas", "contested", "2027-03-10"),
         ),
         (
-            "archive/commitments/old.md",
+            "archive/entries/commitments/old.md",
             commitment("Old promise", "archived", "2027-03-10"),
         ),
         (
-            "routines/plants.md",
+            "entries/routines/plants.md",
             dated("Water the plants", "active", "remind", "0 9 * * SAT"),
         ),
     ] {
@@ -201,11 +202,11 @@ async fn entries_dates_become_reminders_at_start() {
 
     // Live entries lost their dates and schedules; reminders took them over.
     for path in [
-        "commitments/taxes.md",
-        "commitments/visa.md",
-        "commitments/no-date.md",
-        "commitments/launch.md",
-        "routines/plants.md",
+        "entries/commitments/taxes.md",
+        "entries/commitments/visa.md",
+        "entries/commitments/no-date.md",
+        "entries/commitments/launch.md",
+        "entries/routines/plants.md",
     ] {
         let document = vault.read(&EntryPath::new(path).unwrap()).unwrap();
         for key in ["due", "remind", "remind_until"] {
@@ -218,7 +219,7 @@ async fn entries_dates_become_reminders_at_start() {
     // Proposals keep theirs until accepted; archived entries are history.
     for path in [
         "inbox/commitments/proposed.md",
-        "archive/commitments/old.md",
+        "archive/entries/commitments/old.md",
     ] {
         let document = vault.read(&EntryPath::new(path).unwrap()).unwrap();
         assert!(document.frontmatter.extra.contains_key("due"), "{path}");
@@ -226,26 +227,26 @@ async fn entries_dates_become_reminders_at_start() {
 
     let reminders = upcoming(&server, "").await;
     for (link, due) in [
-        ("commitments/taxes.md", "2027-03-10"),
-        ("commitments/visa.md", "2027-03-12"),
-        ("commitments/launch.md", "2027-03-10"),
+        ("entries/commitments/taxes.md", "2027-03-10"),
+        ("entries/commitments/visa.md", "2027-03-12"),
+        ("entries/commitments/launch.md", "2027-03-10"),
     ] {
         let deadline = deadline_of(&reminders, link).unwrap_or_else(|| panic!("{link}"));
         assert_eq!(deadline["due"], due);
         assert_eq!(deadline["repeat"], "deadline");
     }
-    assert!(deadline_of(&reminders, "commitments/no-date.md").is_none());
+    assert!(deadline_of(&reminders, "entries/commitments/no-date.md").is_none());
     assert!(deadline_of(&reminders, "inbox/commitments/proposed.md").is_none());
     let plants = reminders
         .iter()
-        .find(|reminder| reminder["link"] == "routines/plants.md")
+        .find(|reminder| reminder["link"] == "entries/routines/plants.md")
         .unwrap();
     assert_eq!(plants["source"], "set");
     assert_eq!(plants["repeat"], "0 9 * * SAT");
     assert_eq!(reminders.len(), 4, "{reminders:?}");
 
     // Only one entry's reminders.
-    let visa = upcoming(&server, "?link=commitments/visa.md").await;
+    let visa = upcoming(&server, "?link=entries/commitments/visa.md").await;
     assert_eq!(visa.len(), 1);
     assert_eq!(visa[0]["title"], "Renew visa");
 }
@@ -292,8 +293,14 @@ async fn preferences_ticks_and_deadlines_met() {
     assert_eq!(
         delivered_slots(&server.journal),
         [
-            ("commitments/launch.md".to_owned(), "before-1".to_owned()),
-            ("commitments/taxes.md".to_owned(), "before-1".to_owned()),
+            (
+                "entries/commitments/launch.md".to_owned(),
+                "before-1".to_owned()
+            ),
+            (
+                "entries/commitments/taxes.md".to_owned(),
+                "before-1".to_owned()
+            ),
         ],
         "not the inbox proposal, not the undated one, not the visa yet"
     );
@@ -306,7 +313,7 @@ async fn preferences_ticks_and_deadlines_met() {
     let taxes_notice = feed
         .reminders
         .iter()
-        .find(|record| record.entry_path.as_deref() == Some("commitments/taxes.md"))
+        .find(|record| record.entry_path.as_deref() == Some("entries/commitments/taxes.md"))
         .unwrap()
         .event_id
         .clone();
@@ -318,7 +325,7 @@ async fn preferences_ticks_and_deadlines_met() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert!(deadline_of(&upcoming(&server, "").await, "commitments/taxes.md").is_none());
+    assert!(deadline_of(&upcoming(&server, "").await, "entries/commitments/taxes.md").is_none());
 
     let stranger = MnemosyneRestClient::new(&server.base_url, "mnem_stranger").unwrap();
     assert_eq!(
@@ -354,8 +361,11 @@ async fn preferences_ticks_and_deadlines_met() {
     assert_eq!(
         delivered_slots(&server.phone),
         [
-            ("commitments/launch.md".to_owned(), "due".to_owned()),
-            ("commitments/visa.md".to_owned(), "before-2".to_owned()),
+            ("entries/commitments/launch.md".to_owned(), "due".to_owned()),
+            (
+                "entries/commitments/visa.md".to_owned(),
+                "before-2".to_owned()
+            ),
         ]
     );
 
@@ -377,17 +387,20 @@ async fn preferences_ticks_and_deadlines_met() {
     );
 
     // The launch is overdue the next day, until it is finished.
-    let launch_id =
-        deadline_of(&upcoming(&server, "").await, "commitments/launch.md").unwrap()["reminder_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+    let launch_id = deadline_of(
+        &upcoming(&server, "").await,
+        "entries/commitments/launch.md",
+    )
+    .unwrap()["reminder_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let third_tick = Utc.with_ymd_and_hms(2027, 3, 11, 10, 0, 0).unwrap();
     server.service.run_reminder_tick(third_tick).await.unwrap();
-    assert!(
-        delivered_slots(&server.phone)
-            .contains(&("commitments/launch.md".to_owned(), "overdue-0".to_owned()))
-    );
+    assert!(delivered_slots(&server.phone).contains(&(
+        "entries/commitments/launch.md".to_owned(),
+        "overdue-0".to_owned()
+    )));
     let (status, finished) = rest(
         &server,
         reqwest::Method::POST,
@@ -402,7 +415,7 @@ async fn preferences_ticks_and_deadlines_met() {
     assert!(
         !delivered_slots(&server.phone)
             .iter()
-            .any(|(path, slot)| path == "commitments/launch.md" && slot == "overdue-1")
+            .any(|(path, slot)| path == "entries/commitments/launch.md" && slot == "overdue-1")
     );
 }
 
@@ -416,13 +429,13 @@ async fn deadlines_are_set_directly_or_by_accepting_a_proposal() {
         &mcp_tool(
             &server,
             "set_reminder",
-            json!({ "message": "Send the report", "due": soon, "link": "commitments/visa" }),
+            json!({ "message": "Send the report", "due": soon, "link": "entries/commitments/visa" }),
         )
         .await,
     );
     assert_eq!(set["repeat"], "deadline");
     assert_eq!(set["due"], soon);
-    assert_eq!(set["link"], "commitments/visa.md");
+    assert_eq!(set["link"], "entries/commitments/visa.md");
     assert!(set["next_fire_at"].is_null(), "{set}");
 
     let yesterday = (today - chrono::Duration::days(2)).to_string();
@@ -580,7 +593,7 @@ async fn mcp_offers_whoami_reminder_settings_and_the_reminder_feed() {
         &mcp_tool(
             &server,
             "upcoming_reminders",
-            json!({ "link": "commitments/taxes.md" }),
+            json!({ "link": "entries/commitments/taxes.md" }),
         )
         .await,
     );

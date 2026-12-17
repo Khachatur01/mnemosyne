@@ -41,7 +41,7 @@ The state directory holds:
 
 | Path | Contents |
 |---|---|
-| `vault/` | The git repository of entries |
+| `vault/` | The git repository: `index.md`, entries under `entries/<type folder>/`, proposals in `inbox/`, archived entries and rejected proposals in `archive/` |
 | `admin.token` | The owner token (mode 0640) |
 | `config.turso` | The configuration, as numbered revisions (what changed, and why), and secrets such as model API keys, encrypted with `master.key` |
 | `master.key` | The key that encrypts stored secrets (mode 0600). Back it up with the rest; without it, stored secrets must be entered again |
@@ -67,11 +67,11 @@ Every request is checked when it is read: identifiers, URLs, emails and numbers 
 
 ```bash
 mnemosyne-cli search "dentist appointment"
-mnemosyne-cli read people/bob.md
+mnemosyne-cli read entries/people/bob.md
 mnemosyne-cli chat "What did I promise Bob?"
-mnemosyne-cli edit people/bob.md --title "Bob Lee" --extra team=firmware
-mnemosyne-cli mv people/bob.md people/bob-lee.md
-mnemosyne-cli rm people/bob-lee.md
+mnemosyne-cli edit entries/people/bob.md --title "Bob Lee" --extra team=firmware
+mnemosyne-cli mv entries/people/bob.md entries/people/bob-lee.md
+mnemosyne-cli rm entries/people/bob-lee.md
 
 mnemosyne-cli remember --type commitment \
   --title "Renew passport" --body "Before the March trip." --due 2027-02-01
@@ -79,11 +79,11 @@ mnemosyne-cli ingest --format chat-json export.json --owner Alice
 
 mnemosyne-cli inbox list
 mnemosyne-cli inbox accept inbox/renew-passport.md
-mnemosyne-cli inbox merge inbox/bob-moved.md --into people/bob.md
+mnemosyne-cli inbox merge inbox/bob-moved.md --into entries/people/bob.md
 mnemosyne-cli inbox reject inbox/noise.md
 
 mnemosyne-cli remind "Renew passport" --due 2027-02-01   # a deadline
-mnemosyne-cli upcoming --link commitments/renew-passport.md
+mnemosyne-cli upcoming --link entries/commitments/renew-passport.md
 mnemosyne-cli finish 1f3a9c2e7b6d4a10                    # done: no more notices
 
 mnemosyne-cli notify show

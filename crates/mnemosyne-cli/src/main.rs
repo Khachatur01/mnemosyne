@@ -294,7 +294,7 @@ enum Command {
         /// Time zone for `--at` or `--cron` (default: yours).
         #[arg(long)]
         timezone: Option<String>,
-        /// An entry it is about: its path, such as `people/sam`.
+        /// An entry it is about: its path, such as `entries/people/sam`.
         #[arg(long)]
         link: Option<String>,
         /// Channels to use instead of your reminder channels (repeatable).
@@ -304,7 +304,7 @@ enum Command {
 
     /// Reminders to come and open deadlines (overdue first).
     Upcoming {
-        /// Only those about this entry, such as `projects/garden.md`.
+        /// Only those about this entry, such as `entries/projects/garden.md`.
         #[arg(long)]
         link: Option<String>,
         #[command(flatten)]

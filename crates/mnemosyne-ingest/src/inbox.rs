@@ -8,6 +8,9 @@ use crate::error::IngestError;
 
 pub const INBOX_FOLDER: &str = "inbox/";
 pub const ARCHIVE_FOLDER: &str = "archive/";
+/// Where entries live, in their types' folders, apart from the service's
+/// own areas (the inbox, the archive, the root `index.md`).
+pub const ENTRIES_FOLDER: &str = "entries/";
 
 /// Frontmatter keys the service writes besides the typed OKF fields.
 pub mod keys {
@@ -83,23 +86,20 @@ pub fn slugify(title: &str) -> String {
     }
 }
 
-/// A path an accepted entry may live at: not the root index, not in the inbox
-/// or the archive.
+/// A path an accepted entry may live at: inside `entries/`.
 pub fn validate_promoted_path(raw_path: &str) -> Result<EntryPath, IngestError> {
     let entry_path = EntryPath::new(raw_path)?;
-    if entry_path.as_str() == "index.md"
-        || entry_path.as_str().starts_with(INBOX_FOLDER)
-        || entry_path.as_str().starts_with(ARCHIVE_FOLDER)
-    {
+    if !entry_path.as_str().starts_with(ENTRIES_FOLDER) {
         return Err(IngestError::InvalidProposal(format!(
-            "target path `{entry_path}` cannot be `index.md` or inside `inbox/` or `archive/`"
+            "target path `{entry_path}` must be inside `{ENTRIES_FOLDER}`, such as `{ENTRIES_FOLDER}people/sam.md`"
         )));
     }
     Ok(entry_path)
 }
 
 /// Where an entry goes once accepted: the explicit target, or `folder`
-/// (the entry type's, from the catalog) and a slug of the title.
+/// (the entry type's, from the catalog) under `entries/` and a slug of the
+/// title.
 pub fn resolve_target_path(
     folder: &str,
     title: &str,
@@ -111,7 +111,10 @@ pub fn resolve_target_path(
     {
         return validate_promoted_path(raw_target);
     }
-    Ok(EntryPath::new(&format!("{folder}/{}.md", slugify(title)))?)
+    Ok(EntryPath::new(&format!(
+        "{ENTRIES_FOLDER}{folder}/{}.md",
+        slugify(title)
+    ))?)
 }
 
 /// A free `inbox/<stem>[-n].md` path, skipping files on disk and paths
@@ -160,14 +163,22 @@ mod tests {
 
     #[test]
     fn promoted_paths_stay_out_of_inbox_and_archive() {
-        for forbidden in ["index.md", "inbox/a.md", "archive/a.md", "../a.md"] {
+        for forbidden in [
+            "index.md",
+            "inbox/a.md",
+            "archive/a.md",
+            "archive/entries/a.md",
+            "people/a.md",
+            "../a.md",
+        ] {
             assert!(validate_promoted_path(forbidden).is_err(), "{forbidden}");
         }
         assert_eq!(
             resolve_target_path("commitments", "Call Anna", None)
                 .unwrap()
                 .as_str(),
-            "commitments/call-anna.md"
+            "entries/commitments/call-anna.md"
         );
+        assert!(validate_promoted_path("entries/people/anna.md").is_ok());
     }
 }

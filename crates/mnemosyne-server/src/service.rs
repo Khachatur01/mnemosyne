@@ -9,7 +9,9 @@ use mnemosyne_config::{
 };
 use mnemosyne_core::{ClaimAttribution, EntryTypeCatalog, LifecycleStatus, Text};
 use mnemosyne_index::{IndexStorage, SearchQuery, TextEmbedder, TursoIndex, normalize_link_target};
-use mnemosyne_ingest::inbox::{ARCHIVE_FOLDER, INBOX_FOLDER, keys, validate_promoted_path};
+use mnemosyne_ingest::inbox::{
+    ARCHIVE_FOLDER, ENTRIES_FOLDER, INBOX_FOLDER, keys, validate_promoted_path,
+};
 use mnemosyne_ingest::{ConflictCheck, IndexEmbedder, IngestPipeline, Proposal, TursoJobQueue};
 use mnemosyne_llm::prompts::{self, OfferedEntry};
 use mnemosyne_llm::{LlmTask, ModelRouter, ProviderConfig, TaskRoute};
@@ -33,13 +35,16 @@ use crate::auth::OwnerToken;
 use crate::config::ServerConfig;
 use crate::error::ServerError;
 use crate::paging::Page;
-use crate::restructure::{LinkTargets, adopt_space_as_vault, remove_merged_copies};
+use crate::restructure::{
+    LinkTargets, adopt_space_as_vault, move_entries_into_folder, remove_merged_copies,
+};
 use crate::settings::{ServiceSettings, StatePaths};
 
 mod conflict_checks;
 mod converse;
 mod entries;
 pub use conflict_checks::run_conflict_checker;
+pub(crate) use entries::PATH_FIELDS;
 mod files;
 mod ingest_jobs;
 pub use files::{
@@ -224,6 +229,13 @@ impl MnemosyneService {
         if let Some(upgrade) = adopt_space_as_vault(&paths)? {
             eprintln!("upgrade: {upgrade}");
         }
+        let moved_entries = move_entries_into_folder(&paths)?;
+        if !moved_entries.is_empty() {
+            eprintln!(
+                "upgrade: moved {} entries under `entries/`",
+                moved_entries.len()
+            );
+        }
         let removed = remove_merged_copies(&paths)?;
         if removed > 0 {
             eprintln!("upgrade: removed {removed} archived copies of merged proposals");
@@ -247,6 +259,10 @@ impl MnemosyneService {
             Some(path) => {
                 let store = TursoNotifyStore::open(path).await?;
                 store.migrate().await?;
+                // Reminders follow entries that moved under `entries/`.
+                for (from, to) in &moved_entries {
+                    store.move_reminders(from.as_str(), to.as_str()).await?;
+                }
                 Some(Arc::new(store))
             }
             None => None,
@@ -654,7 +670,7 @@ impl MnemosyneService {
         Ok(match inbox_path.as_str().strip_prefix(INBOX_FOLDER) {
             Some(stripped) => {
                 let folder = self.runtime().catalog.folder_for(entry_type).to_owned();
-                EntryPath::new(&format!("{folder}/{stripped}"))?
+                EntryPath::new(&format!("{ENTRIES_FOLDER}{folder}/{stripped}"))?
             }
             None => inbox_path.clone(),
         })

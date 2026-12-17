@@ -52,7 +52,7 @@ async fn start() -> TestServer {
         let repository = Vault::init_or_open(&config.vault(), Committer::default()).unwrap();
         for (path, document) in [
             (
-                "decisions/standup-day.md",
+                "entries/decisions/standup-day.md",
                 active(
                     "decision",
                     "Team standup day",
@@ -60,7 +60,7 @@ async fn start() -> TestServer {
                 ),
             ),
             (
-                "projects/atlas.md",
+                "entries/projects/atlas.md",
                 active(
                     "project",
                     "Atlas launch",
@@ -271,7 +271,7 @@ async fn duplicates_contradictions_merges_and_edits() {
     assert_eq!(duplicate.outcome, CliProposalOutcome::Duplicate);
     assert_eq!(
         duplicate.duplicate_of.as_deref(),
-        Some("decisions/standup-day.md")
+        Some("entries/decisions/standup-day.md")
     );
     assert_eq!(duplicate.duplicate_reason.as_deref(), Some("exact_match"));
     assert!(duplicate.inbox_path.is_none());
@@ -302,7 +302,7 @@ async fn duplicates_contradictions_merges_and_edits() {
         .iter()
         .find(|item| Some(item.path.as_str()) == contradiction.inbox_path.as_deref())
         .unwrap();
-    assert_eq!(checked.conflicts_with, ["decisions/standup-day.md"]);
+    assert_eq!(checked.conflicts_with, ["entries/decisions/standup-day.md"]);
     assert!(!checked.conflict_check_pending);
 
     // …and accepting it keeps both, contested and pointing at each other.
@@ -314,13 +314,19 @@ async fn duplicates_contradictions_merges_and_edits() {
         .await
         .unwrap();
     assert_eq!(accepted.status, "contested");
-    assert_eq!(accepted.final_path, "decisions/team-standup-moved.md");
-    assert_eq!(accepted.updated_paths, ["decisions/standup-day.md"]);
-    let original = owner.read_entry("decisions/standup-day.md").await.unwrap();
+    assert_eq!(
+        accepted.final_path,
+        "entries/decisions/team-standup-moved.md"
+    );
+    assert_eq!(accepted.updated_paths, ["entries/decisions/standup-day.md"]);
+    let original = owner
+        .read_entry("entries/decisions/standup-day.md")
+        .await
+        .unwrap();
     assert_eq!(original.status, "contested");
     assert_eq!(
         original.extra.get("contested_by"),
-        Some(&json!(["decisions/team-standup-moved.md"]))
+        Some(&json!(["entries/decisions/team-standup-moved.md"]))
     );
 
     // A refinement is flagged and can be merged into the existing entry.
@@ -343,7 +349,7 @@ async fn duplicates_contradictions_merges_and_edits() {
     let checked = owner.read_entry(&refinement_path).await.unwrap();
     assert_eq!(
         checked.extra.get("refines"),
-        Some(&json!("projects/atlas.md"))
+        Some(&json!("entries/projects/atlas.md"))
     );
 
     // Edit keeps it in the inbox.
@@ -363,13 +369,13 @@ async fn duplicates_contradictions_merges_and_edits() {
         Some(400)
     );
     let mut merge = review(&refinement_path, CliReviewDecision::Merge);
-    merge.merge_into = Some("projects/atlas.md".to_owned());
+    merge.merge_into = Some("entries/projects/atlas.md".to_owned());
     let merged = owner.review_inbox(&merge).await.unwrap();
-    assert_eq!(merged.final_path, "projects/atlas.md");
+    assert_eq!(merged.final_path, "entries/projects/atlas.md");
     assert_eq!(merged.status, "active");
     assert!(merged.updated_paths.is_empty(), "no archived copy");
 
-    let atlas = owner.read_entry("projects/atlas.md").await.unwrap();
+    let atlas = owner.read_entry("entries/projects/atlas.md").await.unwrap();
     assert!(atlas.body.contains("with the billing module."));
     assert!(atlas.body.contains("2027-03-15"));
     assert_eq!(atlas.sources, ["seed:fixture", "chat:session-9"]);
@@ -392,7 +398,7 @@ async fn duplicates_contradictions_merges_and_edits() {
     assert!(
         history
             .iter()
-            .any(|message| message.contains("contests decisions/standup-day.md"))
+            .any(|message| message.contains("contests entries/decisions/standup-day.md"))
     );
 }
 
@@ -447,7 +453,7 @@ async fn mcp_ingest_and_merge_tools() {
         json!({
             "action": "merge",
             "inbox_path": "inbox/anything.md",
-            "merge_into": "projects/atlas.md"
+            "merge_into": "entries/projects/atlas.md"
         }),
     )
     .await
@@ -474,7 +480,7 @@ async fn the_chat_model_drafts_a_merge_that_the_reviewer_applies() {
     let inbox_path = proposal.inbox_path.unwrap();
     let draft_request = CliMergeDraftRequest {
         inbox_path: inbox_path.clone(),
-        merge_into: "projects/atlas.md".to_owned(),
+        merge_into: "entries/projects/atlas.md".to_owned(),
     };
 
     server
@@ -495,7 +501,7 @@ async fn the_chat_model_drafts_a_merge_that_the_reviewer_applies() {
     assert!(asked.user.contains("Atlas launches on 2027-03-15."));
 
     // A draft changes nothing.
-    let atlas = owner.read_entry("projects/atlas.md").await.unwrap();
+    let atlas = owner.read_entry("entries/projects/atlas.md").await.unwrap();
     assert_eq!(
         atlas.body,
         "Atlas launches in March with the billing module.\n"
@@ -505,7 +511,7 @@ async fn the_chat_model_drafts_a_merge_that_the_reviewer_applies() {
 
     // There is nothing to draft into an entry that does not exist.
     let missing = CliMergeDraftRequest {
-        merge_into: "projects/missing.md".to_owned(),
+        merge_into: "entries/projects/missing.md".to_owned(),
         ..draft_request.clone()
     };
     assert_eq!(
@@ -515,10 +521,10 @@ async fn the_chat_model_drafts_a_merge_that_the_reviewer_applies() {
 
     // The reviewer merges with the draft as the body.
     let mut merge = review(&inbox_path, CliReviewDecision::Merge);
-    merge.merge_into = Some("projects/atlas.md".to_owned());
+    merge.merge_into = Some("entries/projects/atlas.md".to_owned());
     merge.body = Some(draft.body.clone());
     owner.review_inbox(&merge).await.unwrap();
-    let atlas = owner.read_entry("projects/atlas.md").await.unwrap();
+    let atlas = owner.read_entry("entries/projects/atlas.md").await.unwrap();
     assert_eq!(atlas.body, draft.body);
 }
 

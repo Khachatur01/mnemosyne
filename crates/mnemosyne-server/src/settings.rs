@@ -9,7 +9,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use mnemosyne_core::{
-    CheckedValueError, EmailAddress, EntryType, Line, RESERVED_FOLDERS, StoredEntryType, seed_types,
+    CheckedValueError, EmailAddress, EntryType, Line, RESERVED_TYPE_NAMES, StoredEntryType,
+    seed_types,
 };
 use mnemosyne_ingest::IngestSettings;
 use mnemosyne_llm::{LlmConfig, LlmTask, check_provider, check_route};
@@ -379,10 +380,12 @@ impl ServiceSettings {
             if !type_names.insert(entry_type.name.as_str()) {
                 return invalid(format!("entry type `{}` is defined twice", entry_type.name));
             }
-            if RESERVED_FOLDERS.contains(&entry_type.folder.as_str()) {
+            // Stored settings are read leniently; a reserved name is
+            // refused here, before it is used.
+            if RESERVED_TYPE_NAMES.contains(&entry_type.name.as_str()) {
                 return invalid(format!(
-                    "entry type `{}` cannot use the `{}` folder",
-                    entry_type.name, entry_type.folder
+                    "`{}` is the service's own type name; rename that type",
+                    entry_type.name
                 ));
             }
         }

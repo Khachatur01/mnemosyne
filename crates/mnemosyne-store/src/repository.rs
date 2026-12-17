@@ -124,13 +124,30 @@ impl Vault {
                 (BatchOperation::Remove { path }, None) => {
                     let full_path = self.root.join(path.to_path_buf());
                     if full_path.exists() {
-                        fs::remove_file(full_path)?;
+                        fs::remove_file(&full_path)?;
                     }
+                    self.remove_empty_folders(&full_path);
                 }
                 _ => unreachable!("zipped with matching operations"),
             }
         }
         self.commit_all_locked(&guard, message)
+    }
+
+    /// Removes the folders a removed file leaves empty, up to the vault root:
+    /// git keeps no empty folders, and tools that show the files (Obsidian)
+    /// would show them. A folder that cannot go stays.
+    fn remove_empty_folders(&self, removed_file: &Path) {
+        let mut folder = removed_file.parent();
+        while let Some(current) = folder {
+            if current == self.root || !current.starts_with(&self.root) {
+                break;
+            }
+            if fs::remove_dir(current).is_err() {
+                break;
+            }
+            folder = current.parent();
+        }
     }
 
     /// Moves an entry under `archive/`, marking it `archived`, in one commit.

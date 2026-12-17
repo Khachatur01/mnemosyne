@@ -421,14 +421,16 @@ async fn the_one_space_of_an_earlier_build_becomes_the_vault() {
     let owner = "mnem_earlier_owner_token";
     assert!(state.join("vault/.git").is_dir());
     assert!(!state.join("spaces").exists());
-    let (status, plan) = server.get(owner, "/v1/entries/notes/plan.md").await;
+    let (status, plan) = server.get(owner, "/v1/entries/entries/notes/plan.md").await;
     assert_eq!(status, StatusCode::OK, "{plan}");
     assert_eq!(
         plan["body"].as_str().unwrap().trim(),
-        "Ask [[people/sam]] and [[people/sam|Sam]]; see [[ideas/later]]."
+        "Ask [[entries/people/sam]] and [[entries/people/sam|Sam]]; see [[ideas/later]]."
     );
-    let (_, sam) = server.get(owner, "/v1/entries/people/sam.md").await;
-    assert_eq!(sam["backlinks"], json!(["notes/plan.md"]));
+    let (_, sam) = server.get(owner, "/v1/entries/entries/people/sam.md").await;
+    assert_eq!(sam["backlinks"], json!(["entries/notes/plan.md"]));
+    // Entries moved under `entries/`; the root keeps only the service's own.
+    assert!(!state.join("vault/people").exists());
     // Copies of merged proposals go; rejected proposals stay archived.
     assert!(!state.join("vault/archive/inbox/sam-again.md").exists());
     assert!(state.join("vault/archive/inbox/rejected.md").exists());
@@ -544,7 +546,7 @@ async fn the_vault_keeps_working_after_the_state_directory_moves() {
         "{overview}"
     );
     let (status, entry) = server
-        .get(&owner, "/v1/entries/decisions/use-the-train.md")
+        .get(&owner, "/v1/entries/entries/decisions/use-the-train.md")
         .await;
     assert_eq!(status, StatusCode::OK, "{entry}");
 }
@@ -617,7 +619,7 @@ async fn entry_types_are_data_and_behaviour_follows_their_options() {
         upcoming["reminders"][0]["link"]
             .as_str()
             .unwrap()
-            .starts_with("chores/")
+            .starts_with("entries/chores/")
     );
 
     // Every type can go except the last one.
@@ -750,7 +752,7 @@ async fn the_knowledge_graph_links_entries() {
     for (title, body) in [
         (
             "Use the train",
-            "Faster than [[decisions/skip-the-car]] and see [[timetable]].",
+            "Faster than [[entries/decisions/skip-the-car]] and see [[timetable]].",
         ),
         ("Skip the car", "Parking is expensive."),
     ] {
@@ -773,8 +775,8 @@ async fn the_knowledge_graph_links_entries() {
     assert_eq!(
         ids,
         [
-            "decisions/skip-the-car.md",
-            "decisions/use-the-train.md",
+            "entries/decisions/skip-the-car.md",
+            "entries/decisions/use-the-train.md",
             "timetable"
         ]
     );
@@ -782,8 +784,8 @@ async fn the_knowledge_graph_links_entries() {
     assert_eq!(
         graph["edges"],
         json!([
-            { "source": "decisions/use-the-train.md", "target": "decisions/skip-the-car.md" },
-            { "source": "decisions/use-the-train.md", "target": "timetable" }
+            { "source": "entries/decisions/use-the-train.md", "target": "entries/decisions/skip-the-car.md" },
+            { "source": "entries/decisions/use-the-train.md", "target": "timetable" }
         ])
     );
     assert_eq!(
@@ -804,7 +806,7 @@ async fn links_by_file_name_are_written_out_and_lead_to_their_entry() {
         (
             "decision",
             "Weekend plan",
-            "Ask [[sam]] and [[people/sam|Sam]] about [[use-turso]]; see [[ideas/later]]. `[[sam]]` stays code.",
+            "Ask [[sam]] and [[entries/people/sam|Sam]] about [[use-turso]]; see [[entries/ideas/later]]. `[[sam]]` stays code.",
         ),
     ] {
         accept(
@@ -816,22 +818,27 @@ async fn links_by_file_name_are_written_out_and_lead_to_their_entry() {
     }
 
     let (_, plan) = server
-        .get(&owner, "/v1/entries/decisions/weekend-plan.md")
+        .get(&owner, "/v1/entries/entries/decisions/weekend-plan.md")
         .await;
     assert_eq!(
         plan["body"].as_str().unwrap().trim(),
-        "Ask [[people/sam]] and [[people/sam|Sam]] about [[decisions/use-turso]]; see [[ideas/later]]. `[[sam]]` stays code."
+        "Ask [[entries/people/sam]] and [[entries/people/sam|Sam]] about [[entries/decisions/use-turso]]; see [[entries/ideas/later]]. `[[sam]]` stays code."
     );
     assert_eq!(
         plan["links"],
         json!({
-            "decisions/use-turso": "decisions/use-turso.md",
-            "ideas/later": "ideas/later.md",
-            "people/sam": "people/sam.md"
+            "entries/decisions/use-turso": "entries/decisions/use-turso.md",
+            "entries/ideas/later": "entries/ideas/later.md",
+            "entries/people/sam": "entries/people/sam.md"
         })
     );
-    let (_, sam) = server.get(&owner, "/v1/entries/people/sam.md").await;
-    assert_eq!(sam["backlinks"], json!(["decisions/weekend-plan.md"]));
+    let (_, sam) = server
+        .get(&owner, "/v1/entries/entries/people/sam.md")
+        .await;
+    assert_eq!(
+        sam["backlinks"],
+        json!(["entries/decisions/weekend-plan.md"])
+    );
 }
 
 #[tokio::test]
@@ -1042,7 +1049,7 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
         .post(
             &owner,
             "/v1/reminders",
-            json!({ "message": "Call about the plants", "in": "1h", "link": "routines/water-the-plants" }),
+            json!({ "message": "Call about the plants", "in": "1h", "link": "entries/routines/water-the-plants" }),
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "not written yet: {linked}");
@@ -1075,14 +1082,14 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
         .post(
             &owner,
             "/v1/reminders",
-            json!({ "message": "Water the plants", "cron": "0 9 * * *", "link": "routines/water-the-plants.md" }),
+            json!({ "message": "Water the plants", "cron": "0 9 * * *", "link": "entries/routines/water-the-plants.md" }),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{schedule}");
     let (_, upcoming) = server
         .get(
             &owner,
-            "/v1/reminders/upcoming?link=routines/water-the-plants.md",
+            "/v1/reminders/upcoming?link=entries/routines/water-the-plants.md",
         )
         .await;
     let plants = upcoming["reminders"]
@@ -1093,7 +1100,7 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
         .unwrap()
         .clone();
     assert_eq!(plants["title"], "Water the plants");
-    assert_eq!(plants["link"], "routines/water-the-plants.md");
+    assert_eq!(plants["link"], "entries/routines/water-the-plants.md");
     let (status, linked) = server
         .post(
             &owner,
@@ -1102,7 +1109,7 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{linked}");
-    assert_eq!(linked["link"], "routines/water-the-plants.md");
+    assert_eq!(linked["link"], "entries/routines/water-the-plants.md");
     let nine = time(&plants["next_fire_at"]);
     let report = server
         .service
@@ -1259,7 +1266,10 @@ async fn the_inbox_says_when_a_destination_is_taken() {
     };
     let first = propose("Mnemosyne", None).await;
     let (_, inbox) = server.get(&owner, "/v1/inbox").await;
-    assert_eq!(inbox["items"][0]["destination"], "projects/mnemosyne.md");
+    assert_eq!(
+        inbox["items"][0]["destination"],
+        "entries/projects/mnemosyne.md"
+    );
     assert_eq!(inbox["items"][0]["destination_exists"], false);
     server
         .post(
@@ -1270,7 +1280,7 @@ async fn the_inbox_says_when_a_destination_is_taken() {
         .await;
 
     // A second proposal for the same path: flagged, Accept refused, merge works.
-    let second = propose("Mnemosyne fix", Some("projects/mnemosyne.md")).await;
+    let second = propose("Mnemosyne fix", Some("entries/projects/mnemosyne.md")).await;
     let (_, inbox) = server.get(&owner, "/v1/inbox").await;
     assert_eq!(inbox["items"][0]["destination_exists"], true, "{inbox}");
     let (status, _) = server
@@ -1285,7 +1295,7 @@ async fn the_inbox_says_when_a_destination_is_taken() {
         .post(
             &owner,
             "/v1/inbox/review",
-            json!({ "inbox_path": second, "decision": "merge", "merge_into": "projects/mnemosyne.md" }),
+            json!({ "inbox_path": second, "decision": "merge", "merge_into": "entries/projects/mnemosyne.md" }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{merged}");
@@ -1297,7 +1307,7 @@ async fn the_inbox_says_when_a_destination_is_taken() {
 
     // Reject is never blocked by a taken destination.
     for title in ["Mnemosyne again", "Mnemosyne once more"] {
-        let rejected_path = propose(title, Some("projects/mnemosyne.md")).await;
+        let rejected_path = propose(title, Some("entries/projects/mnemosyne.md")).await;
         let (status, rejected) = server
             .post(
                 &owner,
@@ -1366,7 +1376,7 @@ async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
     for entry in [
         json!({ "entry_type": "person", "title": "Sam", "body": "A friend.", "extra": { "nickname": "sammy" } }),
         json!({ "entry_type": "commitment", "title": "Call Sam", "body": "About [[sam]].", "due": today }),
-        json!({ "entry_type": "decision", "title": "Plan", "body": "Ask [[sam]] and [[people/sam|Sam]]. `[[people/sam]]` stays code." }),
+        json!({ "entry_type": "decision", "title": "Plan", "body": "Ask [[sam]] and [[entries/people/sam|Sam]]. `[[entries/people/sam]]` stays code." }),
     ] {
         accept(&server, &owner, entry).await;
     }
@@ -1375,23 +1385,31 @@ async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
     let (status, edited) = server
         .patch(
             &owner,
-            "people/sam.md",
+            "entries/people/sam.md",
             json!({ "title": "Sam Smith", "stale_after": "2030-01-01", "author": "me", "sources": ["met at work"], "extra": { "nickname": null, "team": "firmware" } }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{edited}");
-    assert_eq!(edited["path"], "people/sam.md");
-    let (_, sam) = server.get(&owner, "/v1/entries/people/sam.md").await;
+    assert_eq!(edited["path"], "entries/people/sam.md");
+    let (_, sam) = server
+        .get(&owner, "/v1/entries/entries/people/sam.md")
+        .await;
     assert_eq!(sam["title"], "Sam Smith");
     assert_eq!(sam["stale_after"], "2030-01-01");
     assert_eq!(sam["sources"], json!(["met at work"]));
     assert_eq!(sam["extra"]["team"], "firmware");
     assert!(sam["extra"].get("nickname").is_none(), "{sam}");
     let (status, _) = server
-        .patch(&owner, "people/sam.md", json!({ "stale_after": null }))
+        .patch(
+            &owner,
+            "entries/people/sam.md",
+            json!({ "stale_after": null }),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
-    let (_, sam) = server.get(&owner, "/v1/entries/people/sam.md").await;
+    let (_, sam) = server
+        .get(&owner, "/v1/entries/entries/people/sam.md")
+        .await;
     assert!(sam["stale_after"].is_null());
 
     // What cannot work is refused before anything changes.
@@ -1407,13 +1425,18 @@ async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
         (json!({ "status": "inbox" }), StatusCode::BAD_REQUEST),
         (json!({ "path": "inbox/sam.md" }), StatusCode::BAD_REQUEST),
         (json!({ "path": "archive/sam.md" }), StatusCode::BAD_REQUEST),
-        (json!({ "path": "decisions/plan.md" }), StatusCode::CONFLICT),
+        (
+            json!({ "path": "entries/decisions/plan.md" }),
+            StatusCode::CONFLICT,
+        ),
     ] {
-        let (status, reply) = server.patch(&owner, "people/sam.md", refused.clone()).await;
+        let (status, reply) = server
+            .patch(&owner, "entries/people/sam.md", refused.clone())
+            .await;
         assert_eq!(status, expected, "{refused} -> {reply}");
     }
     let (status, _) = server
-        .patch(&owner, "people/nobody.md", json!({ "title": "x" }))
+        .patch(&owner, "entries/people/nobody.md", json!({ "title": "x" }))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (_, proposal) = server
@@ -1441,36 +1464,49 @@ async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
     let (status, moved) = server
         .patch(
             &owner,
-            "people/sam.md",
-            json!({ "path": "people/sam-smith.md" }),
+            "entries/people/sam.md",
+            json!({ "path": "entries/people/sam-smith.md" }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{moved}");
     assert_eq!(
         moved["relinked"],
-        json!(["commitments/call-sam.md", "decisions/plan.md"])
+        json!([
+            "entries/commitments/call-sam.md",
+            "entries/decisions/plan.md"
+        ])
     );
-    let (_, plan) = server.get(&owner, "/v1/entries/decisions/plan.md").await;
+    let (_, plan) = server
+        .get(&owner, "/v1/entries/entries/decisions/plan.md")
+        .await;
     assert_eq!(
         plan["body"].as_str().unwrap().trim(),
-        "Ask [[people/sam-smith]] and [[people/sam-smith|Sam]]. `[[people/sam]]` stays code."
+        "Ask [[entries/people/sam-smith]] and [[entries/people/sam-smith|Sam]]. `[[entries/people/sam]]` stays code."
     );
     assert_eq!(
-        server.get(&owner, "/v1/entries/people/sam.md").await.0,
+        server
+            .get(&owner, "/v1/entries/entries/people/sam.md")
+            .await
+            .0,
         StatusCode::NOT_FOUND
     );
-    let (_, sam) = server.get(&owner, "/v1/entries/people/sam-smith.md").await;
+    let (_, sam) = server
+        .get(&owner, "/v1/entries/entries/people/sam-smith.md")
+        .await;
     assert_eq!(
         sam["backlinks"],
-        json!(["commitments/call-sam.md", "decisions/plan.md"])
+        json!([
+            "entries/commitments/call-sam.md",
+            "entries/decisions/plan.md"
+        ])
     );
 
     // A moved commitment keeps its reminders: nothing fires twice.
     let (_, moved) = server
         .patch(
             &owner,
-            "commitments/call-sam.md",
-            json!({ "path": "commitments/call-sam-smith.md", "title": "Call Sam Smith" }),
+            "entries/commitments/call-sam.md",
+            json!({ "path": "entries/commitments/call-sam-smith.md", "title": "Call Sam Smith" }),
         )
         .await;
     assert_eq!(moved["reminders_moved"], 1, "{moved}");
@@ -1483,14 +1519,18 @@ async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
 
     // Archiving moves the entry under archive/; making it active brings it back.
     let (status, archived) = server
-        .patch(&owner, "decisions/plan.md", json!({ "status": "archived" }))
+        .patch(
+            &owner,
+            "entries/decisions/plan.md",
+            json!({ "status": "archived" }),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{archived}");
-    assert_eq!(archived["path"], "archive/decisions/plan.md");
+    assert_eq!(archived["path"], "archive/entries/decisions/plan.md");
     let (status, _) = server
         .patch(
             &owner,
-            "archive/decisions/plan.md",
+            "archive/entries/decisions/plan.md",
             json!({ "status": "stale" }),
         )
         .await;
@@ -1502,23 +1542,26 @@ async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
     let (_, restored) = server
         .patch(
             &owner,
-            "archive/decisions/plan.md",
+            "archive/entries/decisions/plan.md",
             json!({ "status": "active" }),
         )
         .await;
-    assert_eq!(restored["path"], "decisions/plan.md");
+    assert_eq!(restored["path"], "entries/decisions/plan.md");
     assert_eq!(restored["status"], "active");
 
     // Deleting says which links now lead nowhere; index.md stays.
-    let (status, deleted) = server.delete(&owner, "people/sam-smith.md").await;
+    let (status, deleted) = server.delete(&owner, "entries/people/sam-smith.md").await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
     assert_eq!(
         deleted["dangling_links_from"],
-        json!(["commitments/call-sam-smith.md", "decisions/plan.md"])
+        json!([
+            "entries/commitments/call-sam-smith.md",
+            "entries/decisions/plan.md"
+        ])
     );
     assert_eq!(
         server
-            .get(&owner, "/v1/entries/people/sam-smith.md")
+            .get(&owner, "/v1/entries/entries/people/sam-smith.md")
             .await
             .0,
         StatusCode::NOT_FOUND
@@ -1529,7 +1572,7 @@ async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|node| node["id"] == "people/sam-smith" && node["missing"] == true),
+            .any(|node| node["id"] == "entries/people/sam-smith" && node["missing"] == true),
         "{graph}"
     );
     assert_eq!(
@@ -1537,7 +1580,7 @@ async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        server.delete(&owner, "people/sam-smith.md").await.0,
+        server.delete(&owner, "entries/people/sam-smith.md").await.0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(

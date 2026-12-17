@@ -90,11 +90,11 @@ async fn start_test_server() -> RunningTestServer {
     let vault = Vault::init_or_open(&config.vault(), Committer::default()).unwrap();
     vault
         .write(
-            &EntryPath::new("people/sam.md").unwrap(),
+            &EntryPath::new("entries/people/sam.md").unwrap(),
             &seed_entry(
                 "person",
                 "Sam Karapetyan",
-                "Collaborates on [[projects/atlas]] architecture.\n",
+                "Collaborates on [[entries/projects/atlas]] architecture.\n",
                 None,
             ),
             "Seed Sam",
@@ -102,11 +102,11 @@ async fn start_test_server() -> RunningTestServer {
         .unwrap();
     vault
         .write(
-            &EntryPath::new("commitments/existing.md").unwrap(),
+            &EntryPath::new("entries/commitments/existing.md").unwrap(),
             &seed_entry(
                 "commitment",
                 "Review design notes",
-                "Send feedback to [[people/sam]].\n",
+                "Send feedback to [[entries/people/sam]].\n",
                 Some("2027-01-10"),
             ),
             "Seed a commitment",
@@ -141,7 +141,7 @@ async fn only_the_owner_token_gets_in() {
         "the owner token is where clients read it"
     );
 
-    let entry_url = format!("{}/v1/entries/people/sam.md", server.base_url);
+    let entry_url = format!("{}/v1/entries/entries/people/sam.md", server.base_url);
     let without_token = http.get(&entry_url).send().await.unwrap();
     assert_eq!(without_token.status().as_u16(), 401);
     let wrong_scheme = http
@@ -155,7 +155,7 @@ async fn only_the_owner_token_gets_in() {
     let wrong_client = MnemosyneRestClient::new(&server.base_url, "mnem_not_the_owner").unwrap();
     for status in [
         wrong_client
-            .read_entry("people/sam.md")
+            .read_entry("entries/people/sam.md")
             .await
             .unwrap_err()
             .http_status(),
@@ -184,7 +184,7 @@ async fn only_the_owner_token_gets_in() {
     }
 
     let owner = MnemosyneRestClient::new(&server.base_url, OWNER_TOKEN).unwrap();
-    let sam = owner.read_entry("people/sam.md").await.unwrap();
+    let sam = owner.read_entry("entries/people/sam.md").await.unwrap();
     assert_eq!(sam.title.as_deref(), Some("Sam Karapetyan"));
     let session = owner.session().await.unwrap();
     assert!(!session.entry_types.is_empty());
@@ -223,14 +223,14 @@ async fn rest_inbox_review_promotion_and_disposable_index_end_to_end() {
     let proposed_commitment = owner
         .write_inbox(&CliWriteInboxRequest {
             sources: vec!["chat:session-77#msg-4".to_owned()],
-            target_path: Some("commitments/m2-benchmark.md".to_owned()),
+            target_path: Some("entries/commitments/m2-benchmark.md".to_owned()),
             stale_after: NaiveDate::from_ymd_opt(2027, 2, 1),
             due: NaiveDate::from_ymd_opt(2027, 1, 5),
             extra: BTreeMap::from([("x-priority".to_owned(), json!("high"))]),
             ..note(
                 "commitment",
                 "Deliver M2 benchmark summary",
-                "Share latency numbers with [[people/sam|Sam]].\n",
+                "Share latency numbers with [[entries/people/sam|Sam]].\n",
             )
         })
         .await
@@ -278,7 +278,7 @@ async fn rest_inbox_review_promotion_and_disposable_index_end_to_end() {
         })
         .await
         .unwrap();
-    assert_eq!(accepted.final_path, "commitments/m2-benchmark.md");
+    assert_eq!(accepted.final_path, "entries/commitments/m2-benchmark.md");
     assert_eq!(accepted.status, "active");
     assert_eq!(accepted.reviewed_by, "owner");
 
@@ -302,7 +302,7 @@ async fn rest_inbox_review_promotion_and_disposable_index_end_to_end() {
 
     // The promoted commitment keeps custom keys and links to Sam.
     let active_entry = owner
-        .read_entry("commitments/m2-benchmark.md")
+        .read_entry("entries/commitments/m2-benchmark.md")
         .await
         .unwrap();
     assert_eq!(
@@ -311,11 +311,11 @@ async fn rest_inbox_review_promotion_and_disposable_index_end_to_end() {
     );
     assert_eq!(active_entry.extra.get("x-priority"), Some(&json!("high")));
 
-    let sam_entry = owner.read_entry("people/sam.md").await.unwrap();
+    let sam_entry = owner.read_entry("entries/people/sam.md").await.unwrap();
     assert!(
         sam_entry
             .backlinks
-            .contains(&"commitments/m2-benchmark.md".to_owned()),
+            .contains(&"entries/commitments/m2-benchmark.md".to_owned()),
         "backlinks: {:?}",
         sam_entry.backlinks
     );
@@ -347,7 +347,7 @@ async fn rest_inbox_review_promotion_and_disposable_index_end_to_end() {
         .await
         .unwrap();
     assert_eq!(rebuilt.hits.len(), 1);
-    assert_eq!(rebuilt.hits[0].path, "commitments/m2-benchmark.md");
+    assert_eq!(rebuilt.hits[0].path, "entries/commitments/m2-benchmark.md");
 }
 
 async fn mcp_rpc(http: &Client, base_url: &str, id: i64, method: &str, params: Value) -> Value {
@@ -470,7 +470,7 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
         json!({
             "entry_type": "commitment",
             "title": "Prepare NixOS module draft",
-            "body": "Follow up with [[people/sam]] on Caddy loopback port.\n",
+            "body": "Follow up with [[entries/people/sam]] on Caddy loopback port.\n",
             "sources": ["mcp:claude-code/turn-12"],
             "due": "2027-01-08"
         }),
@@ -513,8 +513,8 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
     assert_eq!(hits[0]["path"], promoted_path);
 
     let read = call_tool(&http, base_url, 7, "read", json!({ "path": promoted_path })).await;
-    assert_eq!(read["outgoing_links"], json!(["people/sam"]));
-    assert_eq!(read["links"]["people/sam"], "people/sam.md");
+    assert_eq!(read["outgoing_links"], json!(["entries/people/sam"]));
+    assert_eq!(read["links"]["entries/people/sam"], "entries/people/sam.md");
 
     let graph = call_tool(&http, base_url, 9, "graph", json!({})).await;
     let node_ids: Vec<&str> = graph["nodes"]
@@ -523,7 +523,10 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
         .iter()
         .map(|node| node["id"].as_str().unwrap())
         .collect();
-    assert!(node_ids.contains(&"people/sam.md"), "nodes: {node_ids:?}");
+    assert!(
+        node_ids.contains(&"entries/people/sam.md"),
+        "nodes: {node_ids:?}"
+    );
 
     // Arguments of the old shape are refused, not ignored.
     let with_space = mcp_rpc(
@@ -531,7 +534,7 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
         base_url,
         10,
         "tools/call",
-        json!({ "name": "read", "arguments": { "space": "home", "path": "people/sam.md" } }),
+        json!({ "name": "read", "arguments": { "space": "home", "path": "entries/people/sam.md" } }),
     )
     .await;
     assert_eq!(with_space["error"]["code"], -32602, "{with_space}");
@@ -542,10 +545,10 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
         base_url,
         11,
         "update_entry",
-        json!({ "path": "people/sam.md", "new_path": "people/sam-lee.md", "title": "Sam Lee" }),
+        json!({ "path": "entries/people/sam.md", "new_path": "entries/people/sam-lee.md", "title": "Sam Lee" }),
     )
     .await;
-    assert_eq!(moved["path"], "people/sam-lee.md", "{moved}");
+    assert_eq!(moved["path"], "entries/people/sam-lee.md", "{moved}");
     let read = call_tool(
         &http,
         base_url,
@@ -554,17 +557,17 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
         json!({ "path": promoted_path }),
     )
     .await;
-    assert_eq!(read["outgoing_links"], json!(["people/sam-lee"]));
+    assert_eq!(read["outgoing_links"], json!(["entries/people/sam-lee"]));
     let deleted = call_tool(
         &http,
         base_url,
         13,
         "delete_entry",
-        json!({ "path": "people/sam-lee.md" }),
+        json!({ "path": "entries/people/sam-lee.md" }),
     )
     .await;
     assert_eq!(
         deleted["dangling_links_from"],
-        json!(["commitments/existing.md", promoted_path])
+        json!(["entries/commitments/existing.md", promoted_path])
     );
 }

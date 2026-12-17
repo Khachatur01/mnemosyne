@@ -157,9 +157,10 @@ function entryTypeForm(definition) {
     placeholder: "Step-by-step instructions for recurring tasks",
   });
   const extractable = checkbox("Extractable: extraction from sources may propose this type", definition ? definition.extractable : true);
-  // Folders the service reserves are never accepted.
-  folder.addEventListener("input", () => {
-    folder.setCustomValidity(["inbox", "archive"].includes(folder.value.trim()) ? "inbox and archive are reserved" : "");
+  // `index` is the type of the vault's own index.md. Folders cannot
+  // collide with the service's: type folders live under entries/.
+  name.addEventListener("input", () => {
+    name.setCustomValidity(name.value.trim() === "index" ? "index is the vault's own type" : "");
   });
   return actionForm(
     { class: "stack" },

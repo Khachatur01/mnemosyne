@@ -1,8 +1,9 @@
 //! The entry types a service offers. Every type is data an admin may change
 //! or remove; a new service starts with [`seed_types`]. What the code does
 //! differently for some entries hangs on a type's options, never on its name:
-//! entries of a type with `due_dates` can be assigned, completed and get
-//! reminders, and extraction proposes only `extractable` types.
+//! extraction proposes only `extractable` types. Types live apart from the
+//! service's own names: their folders sit under the vault's `entries/`, and
+//! no type takes a [`RESERVED_TYPE_NAMES`] name.
 
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +11,7 @@ use crate::checked::{EntryTypeName, FolderName, Line};
 
 /// One entry type, as stored in the service configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "EntryTypeFields")]
 pub struct EntryType {
     pub name: EntryTypeName,
     /// Where accepted entries of this type go by default.
@@ -20,6 +21,40 @@ pub struct EntryType {
     /// Extraction from sources may propose it.
     #[serde(default = "extractable_by_default")]
     pub extractable: bool,
+}
+
+/// Type names the service gives its own files: the vault's root
+/// `index.md` has type `index`.
+pub const RESERVED_TYPE_NAMES: [&str; 1] = ["index"];
+
+/// The wire form of [`EntryType`], before its name is checked.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntryTypeFields {
+    name: EntryTypeName,
+    folder: FolderName,
+    description: Line,
+    #[serde(default = "extractable_by_default")]
+    extractable: bool,
+}
+
+impl TryFrom<EntryTypeFields> for EntryType {
+    type Error = String;
+
+    fn try_from(fields: EntryTypeFields) -> Result<Self, Self::Error> {
+        if RESERVED_TYPE_NAMES.contains(&fields.name.as_str()) {
+            return Err(format!(
+                "`{}` is the service's own type name; choose another",
+                fields.name
+            ));
+        }
+        Ok(Self {
+            name: fields.name,
+            folder: fields.folder,
+            description: fields.description,
+            extractable: fields.extractable,
+        })
+    }
 }
 
 /// An entry type as stored settings hold it, including the options of
@@ -126,9 +161,6 @@ pub fn seed_types() -> Vec<EntryType> {
         .collect()
 }
 
-/// Folders a type may not use: they hold the review inbox and the archive.
-pub const RESERVED_FOLDERS: [&str; 2] = ["inbox", "archive"];
-
 /// The types on offer, in the order the admin keeps them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryTypeCatalog {
@@ -211,6 +243,20 @@ mod tests {
             }))
             .is_err(),
             "a new type has no such option"
+        );
+        assert!(
+            serde_json::from_value::<EntryType>(serde_json::json!({
+                "name": "index", "folder": "indexes", "description": "Lists"
+            }))
+            .is_err(),
+            "the root index's type is the service's own"
+        );
+        // Any folder will do: type folders live under `entries/`.
+        assert!(
+            serde_json::from_value::<EntryType>(serde_json::json!({
+                "name": "box", "folder": "inbox", "description": "Things in a box"
+            }))
+            .is_ok()
         );
         assert_eq!(
             serde_json::to_value(&earlier).unwrap(),

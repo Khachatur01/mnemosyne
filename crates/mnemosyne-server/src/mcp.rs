@@ -727,7 +727,7 @@ pub(crate) fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Markdown entry path in the vault (e.g. `people/sam.md` or `index.md`)." }
+                    "path": { "type": "string", "description": "Markdown entry path in the vault (e.g. `entries/people/sam.md` or `index.md`)." }
                 },
                 "required": ["path"]
             }
@@ -738,8 +738,8 @@ pub(crate) fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "The entry to change, e.g. `people/sam.md`." },
-                    "new_path": { "type": "string", "description": "Rename or move the entry to this path (e.g. `people/sam-smith.md`)." },
+                    "path": { "type": "string", "description": "The entry to change, e.g. `entries/people/sam.md`." },
+                    "new_path": { "type": "string", "description": "Rename or move the entry to this path (e.g. `entries/people/sam-smith.md`)." },
                     "title": { "type": ["string", "null"] },
                     "entry_type": { "type": "string", "description": "An entry type the server offers (`whoami`)." },
                     "body": { "type": "string", "description": "The whole new Markdown body (supports `[[wikilinks]]`)." },
@@ -759,7 +759,7 @@ pub(crate) fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "The entry to delete, e.g. `people/sam.md`." }
+                    "path": { "type": "string", "description": "The entry to delete, e.g. `entries/people/sam.md`." }
                 },
                 "required": ["path"]
             }
@@ -779,7 +779,7 @@ pub(crate) fn tool_definitions() -> Value {
                         "description": "How the claim originated."
                     },
                     "sources": { "type": "array", "items": { "type": "string" }, "description": "Source identifiers or quotes." },
-                    "target_path": { "type": "string", "description": "Optional destination path once promoted out of `inbox/`." },
+                    "target_path": { "type": "string", "description": "Optional destination once accepted, inside `entries/` (such as `entries/people/sam.md`); default: the type's folder there and the title." },
                     "stale_after": { "type": "string", "format": "date", "description": "Optional `YYYY-MM-DD` review date." },
                     "due": { "type": "string", "format": "date", "description": "Optional `YYYY-MM-DD` deadline: accepting the proposal sets a deadline reminder linked to the entry." },
                     "extra": { "type": "object", "description": "Fields of your own (lowercase names); fields the service sets, such as status or due, cannot be set here." }
@@ -962,7 +962,7 @@ pub(crate) fn tool_definitions() -> Value {
                     "cron": { "type": "string", "description": "A repeating schedule: minute hour day-of-month month day-of-week." },
                     "due": { "type": "string", "format": "date", "description": "A deadline, `YYYY-MM-DD`, today or later." },
                     "timezone": { "type": "string", "description": "IANA time zone for `at` or `cron`, such as `Asia/Yerevan`." },
-                    "link": { "type": "string", "description": "An entry it is about, by path (`people/sam` or `people/sam.md`)." },
+                    "link": { "type": "string", "description": "An entry it is about, by path (`entries/people/sam` or `entries/people/sam.md`)." },
                     "channels": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["message"]
@@ -974,7 +974,7 @@ pub(crate) fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "link": { "type": "string", "description": "An entry's path, such as `projects/garden.md`." },
+                    "link": { "type": "string", "description": "An entry's path, such as `entries/projects/garden.md`." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
                     "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
                 }

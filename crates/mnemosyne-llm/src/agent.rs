@@ -192,7 +192,7 @@ pub fn builtin_assistant_prompt(context: &AssistantContext) -> String {
         .iter()
         .map(|entry_type| {
             format!(
-                "- `{}` in `{}/`: {}\n",
+                "- `{}` in `entries/{}/`: {}\n",
                 entry_type.name, entry_type.folder, entry_type.description
             )
         })
@@ -202,7 +202,7 @@ pub fn builtin_assistant_prompt(context: &AssistantContext) -> String {
 You talk with them in a chat app. Now: {now} ({timezone}).\n\
 \n\
 The owner's knowledge lives in a vault of Markdown entries, addressed by path \
-(`people/sam.md`) and linked with [[wikilinks]] (`[[people/sam]]`). Entry types:\n\
+(`entries/people/sam.md`) and linked with [[wikilinks]] (`[[entries/people/sam]]`). Entry types:\n\
 {types}\
 \n\
 How to work:\n\

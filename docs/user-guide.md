@@ -41,12 +41,24 @@ sources:
 attribution: stated-by-owner
 reviewed_by: owner
 ---
-Decided on 2026-11-30 to go skiing. Ask [[people/sam]] about the cabin.
+Decided on 2026-11-30 to go skiing. Ask [[entries/people/sam]] about the cabin.
 ```
 
-Every entry has a **type** from the list you keep. A new server starts with `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, `sensitive` and `routine`; you may change or remove any of them and add others (see [Entry types](#entry-types)). Types carry no behaviour of their own: dates and schedules are [reminders](#9-reminders), linked to entries. The type chooses the folder an entry goes to (`commitments/`, `decisions/`, `people/`, …).
+Every entry has a **type** from the list you keep. A new server starts with `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, `sensitive` and `routine`; you may change or remove any of them and add others (see [Entry types](#entry-types)). Types carry no behaviour of their own: dates and schedules are [reminders](#9-reminders), linked to entries. The type chooses the folder an entry goes to, under `entries/` (`entries/commitments/`, `entries/decisions/`, `entries/people/`, …).
 
-**Links.** `[[wikilinks]]` link entries to each other by path, without `.md`: `[[people/sam]]`. You may also write just the file name, `[[sam]]`: when exactly one entry has that name, the server writes the link out in full (`[[people/sam]]`) when it saves the entry (when you propose it, and again when it is accepted, edited or merged). `[[path|label]]` shows a label instead of the path.
+**Vault layout.** Entries live apart from the service's own files, so a type's folder can never meet them:
+
+| Path | Holds |
+|------|-------|
+| `index.md` | The vault's own page (type `index`) |
+| `entries/<folder>/…` | Every entry, in its type's folder |
+| `inbox/` | Proposals waiting for review |
+| `archive/entries/…` | Archived entries, under their path |
+| `archive/inbox/…` | Rejected proposals |
+
+Paths and links always name the whole vault path: `entries/people/sam.md`, `[[entries/people/sam]]`.
+
+**Links.** `[[wikilinks]]` link entries to each other by path, without `.md`: `[[entries/people/sam]]`. You may also write just the file name, `[[sam]]`: when exactly one entry has that name, the server writes the link out in full (`[[entries/people/sam]]`) when it saves the entry (when you propose it, and again when it is accepted, edited or merged). `[[path|label]]` shows a label instead of the path.
 
 **Review first.** Nothing becomes trusted knowledge on its own. New entries, whether typed by you, proposed by an AI agent or extracted from an imported chat, land in the **inbox**. You then accept, edit, merge or reject them.
 
@@ -125,7 +137,7 @@ Sign in with the owner token. Tick **Keep me signed in on this device** to remem
 
 Forms offer choices instead of free text wherever the set is known (entry types, time zones, reminder days), and actions that would be refused are disabled with the reason beside them. The server checks everything again.
 
-**Changing an entry.** Below an entry, **Edit** changes its title, type, text, status, stale-after date, attribution, author and sources; only what you changed is saved, and an emptied field is removed. Status offers only the allowed next steps: archiving moves the entry under `archive/`, making an archived entry active moves it back. **Move or rename** gives it a new path; links to it in other entries are rewritten and its reminders follow it. **Delete** removes it after you confirm (git history keeps it) and lists the entries whose links now lead nowhere. Inbox proposals are changed through review instead, and the vault's `index.md` offers none of these.
+**Changing an entry.** Below an entry, **Edit** changes its title, type, text, status, stale-after date, attribution, author and sources; only what you changed is saved, and an emptied field is removed. Status offers only the allowed next steps: archiving moves the entry under `archive/` (`entries/decisions/plan.md` becomes `archive/entries/decisions/plan.md`), making an archived entry active moves it back. **Move or rename** gives it a new path inside `entries/`; links to it in other entries are rewritten and its reminders follow it. **Delete** removes it after you confirm (git history keeps it) and lists the entries whose links now lead nowhere. Inbox proposals are changed through review instead, and the vault's `index.md` offers none of these.
 
 **The Assistant.** Ask questions and tell it things in plain language; it searches and reads your vault to answer, and what you ask it to keep goes to the inbox for review (see [The assistant](#the-assistant)). Enter sends, Shift+Enter starts a new line. A reply can take a while, since the model may look several things up first; under each reply a muted line lists the tools it used, marking any that failed. The conversation lives only in the open page: it is gone after a reload or sign-out, and **New conversation** starts over. If the reply fails, the error shows under the box and your message stays there to send again. It needs a model on the `agent` route, or on `chat` when `agent` is empty.
 
@@ -145,7 +157,7 @@ Prefer `MNEMOSYNE_TOKEN_FILE` or `MNEMOSYNE_TOKEN` to `--token`, which would sho
 
 ```bash
 mnemosyne-cli search "passport"
-mnemosyne-cli read commitments/renew-passport.md
+mnemosyne-cli read entries/commitments/renew-passport.md
 mnemosyne-cli remember --type commitment --title "Renew passport" \
   --body "Before the March trip." --due 2027-02-01
 mnemosyne-cli ingest notes.md --format markdown
@@ -175,7 +187,7 @@ Write an entry from **Remember** in the web UI, with `mnemosyne-cli remember`, t
 | Stale after | A date after which the entry should be checked again; it then ranks lower in search |
 | Attribution | `stated-by-owner`, `stated-by-other` or `ai-inferred`. Defaults to `stated-by-owner`, and to `ai-inferred` for the MCP `remember` tool |
 | Sources | Where it came from: URLs, "meeting 2026-12-01", a message id |
-| Path | Where the accepted entry should live, such as `people/sam.md`. Default: the type's folder and the title, for example `commitments/renew-passport.md` |
+| Path | Where the accepted entry should live, such as `entries/people/sam.md`. Default: the type's folder under `entries/` and the title, for example `entries/commitments/renew-passport.md`. A path you give must be inside `entries/` |
 
 Other header fields of your own can be added with `--extra KEY=VALUE` or `extra`.
 
@@ -200,18 +212,18 @@ The decisions:
 | **Accept** | The entry moves to its destination path with status `active` and `reviewed_by` set |
 | **Edit…** | Change title, type, destination, stale date or text. **Save, keep in inbox** keeps it for later; **Accept with changes** saves and accepts in one step |
 | **Merge…** | Folds the proposal into an existing entry: its text is appended (or replaced by the text you give), sources and quotes are combined, and the proposal is removed, so the vault keeps no second copy for tools like Obsidian to show (git history still has it). **Draft merged text** asks the **chat** model to combine both texts into one, saying each fact once; nothing changes until you check the draft and press **Merge** |
-| **Reject** | Moves the proposal to `archive/` with status `archived`. A rejected item is remembered, so the same text is not proposed again |
+| **Reject** | Moves the proposal to `archive/inbox/` with status `archived`. A rejected item is remembered, so the same text is not proposed again |
 
 CLI equivalents:
 
 ```bash
 mnemosyne-cli inbox list
-mnemosyne-cli inbox accept inbox/sam-moved.md --destination people/sam.md --title "Sam"
+mnemosyne-cli inbox accept inbox/sam-moved.md --destination entries/people/sam.md --title "Sam"
 mnemosyne-cli inbox edit inbox/sam-moved.md --body "Moved to Gyumri in 2026."
-mnemosyne-cli inbox merge inbox/sam-moved.md --into people/sam.md
+mnemosyne-cli inbox merge inbox/sam-moved.md --into entries/people/sam.md
 # Let the chat model draft the merged text, check it, then merge with it:
-mnemosyne-cli inbox draft-merge inbox/sam-moved.md --into people/sam.md > merged.md
-mnemosyne-cli inbox merge inbox/sam-moved.md --into people/sam.md --body "$(cat merged.md)"
+mnemosyne-cli inbox draft-merge inbox/sam-moved.md --into entries/people/sam.md > merged.md
+mnemosyne-cli inbox merge inbox/sam-moved.md --into entries/people/sam.md --body "$(cat merged.md)"
 mnemosyne-cli inbox reject inbox/noise.md
 ```
 
@@ -288,7 +300,7 @@ mnemosyne-cli search tax --as-of 2027-06-01       # rank staleness as of a date
 Reading an entry shows its full text and header, the entries it links to, and the entries that link to it:
 
 ```bash
-mnemosyne-cli read people/sam.md
+mnemosyne-cli read entries/people/sam.md
 mnemosyne-cli read index.md
 ```
 
@@ -310,8 +322,8 @@ A deadline comes from:
 Mark it done with **Done** on the Reminders page, on the entry's page, in Telegram, or on any of its sent notices; or `mnemosyne-cli finish ID` (`POST /v1/reminders/upcoming/{id}/done`, MCP `finish_reminder`). It then sends no more. **Cancel** removes it without marking it done.
 
 ```bash
-mnemosyne-cli remind "Renew passport" --due 2027-02-01 --link commitments/renew-passport
-mnemosyne-cli upcoming --link commitments/renew-passport.md
+mnemosyne-cli remind "Renew passport" --due 2027-02-01 --link entries/commitments/renew-passport
+mnemosyne-cli upcoming --link entries/commitments/renew-passport.md
 mnemosyne-cli finish 1f3a9c2e7b6d4a10
 ```
 
@@ -345,14 +357,14 @@ mnemosyne-cli notify set --disable
 | Kind | Example |
 |---|---|
 | Once | "Check the oven" in 10 minutes; "Call Anna" at 18:30 |
-| Repeating | "Stand-up" every weekday at 9:45; "Water the plants" on Saturdays at 9:00, linked to `routines/water-the-plants.md` |
+| Repeating | "Stand-up" every weekday at 9:45; "Water the plants" on Saturdays at 9:00, linked to `entries/routines/water-the-plants.md` |
 | Deadline | "Renew passport" by 2027-02-01 |
 
 The scheduler wakes at the next moment something is due, and at least every few minutes (you set the interval), so a reminder set for 14:30 arrives at 14:30. For each open deadline it works out the notice due now: one of the days before, the day itself, or an overdue repeat, each opening at your delivery time in your time zone. A repeating reminder fires at its times in its time zone. Each reminder is recorded once and sent to each of your channels. If the server was down, you get one catch-up reminder for the latest slot or firing, not a backlog; a reminder more than the give-up age late is listed but not pushed.
 
 A failed delivery is retried on later ticks up to the attempt limit; a reminder older than the give-up age is abandoned. Sent reminders are kept for 90 days.
 
-**Message text** looks like `Due in 3 days (2027-02-01): Renew passport [commitments/renew-passport.md]`, or `Reminder: Check the oven` (with the linked entry in brackets when there is one). `Scheduled: …` appears only in notices from earlier builds.
+**Message text** looks like `Due in 3 days (2027-02-01): Renew passport [entries/commitments/renew-passport.md]`, or `Reminder: Check the oven` (with the linked entry in brackets when there is one). `Scheduled: …` appears only in notices from earlier builds.
 
 ### Setting reminders
 
@@ -369,10 +381,10 @@ Optionally it is about an entry (**About an entry**), which then appears as a li
 mnemosyne-cli remind "Check the oven" --in 10m
 mnemosyne-cli remind "Call Anna" --at 2026-12-16T18:30
 mnemosyne-cli remind "Stand-up" --cron "45 9 * * MON-FRI" --timezone Asia/Yerevan
-mnemosyne-cli remind "Read this again" --in 3d --link decisions/use-turso
+mnemosyne-cli remind "Read this again" --in 3d --link entries/decisions/use-turso
 mnemosyne-cli remind "Renew passport" --due 2027-02-01
 mnemosyne-cli upcoming
-mnemosyne-cli upcoming --link decisions/use-turso.md
+mnemosyne-cli upcoming --link entries/decisions/use-turso.md
 mnemosyne-cli finish 1f3a9c2e7b6d4a10
 mnemosyne-cli cancel-reminder 1f3a9c2e7b6d4a10
 mnemosyne-cli reminders                      # sent, with their ids
@@ -496,13 +508,13 @@ Each change is one **action**, such as `{"action": "set_owner_names", "names": [
 
 ### Obsidian
 
-Entries are plain Markdown with front matter, so Obsidian can open them. Open the vault (`/var/lib/mnemosyne/vault/`, readable by the `mnemosyne` group) as an Obsidian vault: links such as `[[people/sam]]` resolve there too. Read only: the server is the only writer, and edits made beside it would conflict with its commits.
+Entries are plain Markdown with front matter, so Obsidian can open them. Open the vault (`/var/lib/mnemosyne/vault/`, readable by the `mnemosyne` group) as an Obsidian vault: links such as `[[entries/people/sam]]` resolve there too. Read only: the server is the only writer, and edits made beside it would conflict with its commits.
 
 ### Entry types
 
 Entry types are data. A new server starts with ten (below); change, remove or add types in **Admin → Entry types**. A type has:
 
-- **Name** (fixed once created) and **folder** (where accepted entries go; not `inbox` or `archive`).
+- **Name** (fixed once created) and **folder** (where accepted entries go, under `entries/`; any name will do). The name `index` is taken: it is the type of the vault's own `index.md`.
 - **Description:** shown to you, and given to the model when it extracts entries, so it decides what the model files under the type.
 - **Extractable** (default on): extraction from sources may propose it.
 
@@ -685,6 +697,14 @@ Earlier builds kept one git repository per space under `spaces/` and had users, 
 - Telegram chats stay paired; sign in once on the bot's page with the owner token so the bot acts with it.
 - Archived copies of merged proposals (archived entries with `merged_into`) are removed in one commit: a merge now removes the proposal, and their content already lives in the entries they were merged into. Rejected proposals stay in `archive/`.
 
+### Upgrading to the `entries/` layout
+
+Earlier builds kept type folders at the vault's root, beside `inbox/` and `archive/`. On its first start, this build moves them, in one commit ("Move N entries under `entries/`…"):
+
+- Every entry outside `inbox/`, `archive/inbox/` and `entries/` moves under `entries/` (`people/sam.md` becomes `entries/people/sam.md`); archived ones move to `archive/entries/…`.
+- Links (`[[people/sam]]` becomes `[[entries/people/sam]]`) and path fields (`refines`, `conflicts_with`, `contested_by`, a proposal's target path) are rewritten to the new paths; reminders linked to a moved entry follow it.
+- Files that are not entries stay where they are, and emptied folders are removed. Starting again changes nothing.
+
 ### Lost or leaked token
 
 To make a new owner token (the old one stops working at once):
@@ -732,7 +752,7 @@ All endpoints except `/healthz` need `Authorization: Bearer <owner token>`. Ever
 | `POST` | `/v1/converse` | `messages`: `[{role: user\|assistant, text}]`, oldest first, the last the owner's, at most 60 | The assistant's answer: `reply`, and the `actions` (tools) it used. The server keeps no conversation between calls |
 | `POST` | `/v1/search` | `query`, `entry_types`, `include_inbox`, `include_archived`, `as_of_date`, `limit`, `offset` | Search |
 | `GET` | `/v1/entries/{path}` | | Read an entry and its links (`links` maps each link as written to the entry path it leads to) |
-| `PATCH` | `/v1/entries/{path}` | `path`, `title`, `entry_type`, `body`, `status`, `stale_after`, `attribution`, `author`, `sources`, `extra` | Change an entry (not an inbox proposal, not `index.md`): fields left out stay, `null` removes an optional one, `extra` values set your own fields and `null` removes them. A new `path` renames or moves it: every link and path reference to it is rewritten and its reminders follow, in one commit. `status: archived` moves it under `archive/`, `active` brings it back. Answers `previous_path`, `path`, `status`, `relinked`, `reminders_moved` |
+| `PATCH` | `/v1/entries/{path}` | `path`, `title`, `entry_type`, `body`, `status`, `stale_after`, `attribution`, `author`, `sources`, `extra` | Change an entry (not an inbox proposal, not `index.md`): fields left out stay, `null` removes an optional one, `extra` values set your own fields and `null` removes them. A new `path` renames or moves it: every link and path reference to it is rewritten and its reminders follow, in one commit. A new `path` must be inside `entries/` (`archive/entries/` when archived). `status: archived` moves it under `archive/`, `active` brings it back. Answers `previous_path`, `path`, `status`, `relinked`, `reminders_moved` |
 | `DELETE` | `/v1/entries/{path}` | | Delete an entry (git history keeps it); `dangling_links_from` lists entries whose links now lead nowhere |
 | `GET` | `/v1/inbox` | `limit`, `offset` | List the inbox |
 | `POST` | `/v1/inbox` | `entry_type`, `title`, `body`, `attribution`, `sources`, `target_path`, `stale_after`, `due` (a deadline set on accept), `extra` | Propose an entry (201, or 200 with `outcome: duplicate`) |

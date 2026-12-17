@@ -197,7 +197,7 @@ async fn ingests_a_transcript_into_one_verified_inbox_commit() {
     assert_eq!(commitment.inbox_path, "inbox/aram-sends-the-pitch-deck.md");
     assert_eq!(
         commitment.target_path,
-        "commitments/aram-sends-the-pitch-deck.md"
+        "entries/commitments/aram-sends-the-pitch-deck.md"
     );
     // The model claimed the owner said it; the speaker says otherwise.
     assert_eq!(commitment.attribution, ClaimAttribution::StatedByOther);
@@ -283,7 +283,7 @@ async fn ingests_a_transcript_into_one_verified_inbox_commit() {
 async fn contradictions_and_refinements_are_marked_for_review() {
     let fixture = fixture(&[
         (
-            "decisions/standup-day.md",
+            "entries/decisions/standup-day.md",
             active_entry(
                 "decision",
                 "Team standup day",
@@ -291,7 +291,7 @@ async fn contradictions_and_refinements_are_marked_for_review() {
             ),
         ),
         (
-            "preferences/coffee.md",
+            "entries/preferences/coffee.md",
             active_entry(
                 "preference",
                 "Coffee order",
@@ -337,7 +337,7 @@ async fn contradictions_and_refinements_are_marked_for_review() {
     assert_eq!(report.proposed.len(), 2, "{report:#?}");
     assert_eq!(
         report.proposed[0].conflicts_with,
-        ["decisions/standup-day.md"]
+        ["entries/decisions/standup-day.md"]
     );
     assert_eq!(report.proposed[1].conflicts_with, Vec::<String>::new());
     assert_eq!(report.warnings.len(), 1);
@@ -355,14 +355,14 @@ async fn contradictions_and_refinements_are_marked_for_review() {
         marked
             .render()
             .unwrap()
-            .contains("conflicts_with:\n- decisions/standup-day.md")
+            .contains("conflicts_with:\n- entries/decisions/standup-day.md")
     );
 }
 
 #[tokio::test]
 async fn near_identical_entries_are_semantic_duplicates() {
     let fixture = fixture(&[(
-        "references/vps.md",
+        "entries/references/vps.md",
         active_entry(
             "reference",
             "Ephen VPS address",
@@ -410,7 +410,10 @@ async fn near_identical_entries_are_semantic_duplicates() {
         .unwrap();
     assert!(report.proposed.is_empty(), "{report:#?}");
     assert_eq!(report.duplicates[0].reason, DuplicateReason::SimilarEntry);
-    assert_eq!(report.duplicates[0].existing_path, "references/vps.md");
+    assert_eq!(
+        report.duplicates[0].existing_path,
+        "entries/references/vps.md"
+    );
     assert!(fixture.judge.requests().is_empty());
 }
 
@@ -644,7 +647,7 @@ async fn each_part_is_committed_before_the_next_is_read() {
 #[tokio::test]
 async fn a_later_conflict_check_marks_the_written_proposal() {
     let fixture = fixture(&[(
-        "decisions/standup-day.md",
+        "entries/decisions/standup-day.md",
         active_entry(
             "decision",
             "Team standup day",
@@ -688,7 +691,7 @@ async fn a_later_conflict_check_marks_the_written_proposal() {
     assert_eq!(
         relation,
         Some(CheckedRelation::Contradicts(
-            "decisions/standup-day.md".to_owned()
+            "entries/decisions/standup-day.md".to_owned()
         ))
     );
     let checked = fixture.vault.read(&path).unwrap();
@@ -731,7 +734,7 @@ impl ChatModel for GatedJudge {
 #[tokio::test]
 async fn the_vault_stays_writable_while_the_judge_thinks() {
     let fixture = fixture(&[(
-        "decisions/standup-day.md",
+        "entries/decisions/standup-day.md",
         active_entry(
             "decision",
             "Team standup day",
@@ -808,7 +811,7 @@ async fn the_vault_stays_writable_while_the_judge_thinks() {
     assert_eq!(
         relation.unwrap(),
         Some(CheckedRelation::Contradicts(
-            "decisions/standup-day.md".to_owned()
+            "entries/decisions/standup-day.md".to_owned()
         ))
     );
     let checked = fixture.vault.read(&path).unwrap();

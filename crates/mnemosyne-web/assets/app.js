@@ -1252,6 +1252,10 @@ function entryMover(entry) {
     if (target.startsWith("inbox/")) {
       return "inbox/ holds proposals only.";
     }
+    const liveForm = target.startsWith("archive/") ? target.slice("archive/".length) : target;
+    if (!liveForm.startsWith("entries/")) {
+      return "Entries live under entries/ (archive/entries/ when archived).";
+    }
     if (archived && !target.startsWith("archive/")) {
       return "An archived entry stays under archive/; make it active (Edit → Status) to bring it back.";
     }
@@ -1742,7 +1746,7 @@ function rememberView() {
     ),
     labelled("Title", titleInput),
     deadlineFields,
-    labelled("Text", bodyInput, "Markdown. Link other entries with [[path/to/entry]], such as [[people/sam]]."),
+    labelled("Text", bodyInput, "Markdown. Link other entries with [[path/to/entry]], such as [[entries/people/sam]]."),
     element(
       "details",
       null,

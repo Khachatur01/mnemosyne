@@ -38,7 +38,7 @@ async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
         frontmatter.status = Some("active".to_owned());
         vault
             .write(
-                &EntryPath::new("people/ruzanna.md").unwrap(),
+                &EntryPath::new("entries/people/ruzanna.md").unwrap(),
                 &Document::new(
                     frontmatter,
                     "Junior firmware engineer on the radar project.\n",
@@ -104,7 +104,7 @@ async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
         panic!("the search results follow the call");
     };
     assert!(!results[0].is_error);
-    assert!(results[0].content.contains("people/ruzanna.md"));
+    assert!(results[0].content.contains("entries/people/ruzanna.md"));
 
     // News: the model proposes it; a tool outside its set and bad
     // arguments come back as errors it can read.
@@ -117,11 +117,15 @@ async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
                 json!({
                     "entry_type": "person",
                     "title": "Ruzanna moved to the PoC team",
-                    "body": "[[people/ruzanna]] now works in the PoC team.",
+                    "body": "[[entries/people/ruzanna]] now works in the PoC team.",
                     "attribution": "stated-by-owner"
                 }),
             ),
-            call("c3", "delete_entry", json!({ "path": "people/ruzanna.md" })),
+            call(
+                "c3",
+                "delete_entry",
+                json!({ "path": "entries/people/ruzanna.md" }),
+            ),
             call("c4", "read", json!("not an object")),
         ],
     );
@@ -166,7 +170,7 @@ async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
     assert!(
         Vault::init_or_open(&config.vault(), Committer::default())
             .unwrap()
-            .read(&EntryPath::new("people/ruzanna.md").unwrap())
+            .read(&EntryPath::new("entries/people/ruzanna.md").unwrap())
             .is_ok(),
         "the entry is still there"
     );

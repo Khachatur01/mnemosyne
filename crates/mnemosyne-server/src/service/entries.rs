@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use mnemosyne_core::LifecycleStatus;
 use mnemosyne_index::normalize_link_target;
-use mnemosyne_ingest::inbox::{ARCHIVE_FOLDER, INBOX_FOLDER, keys};
+use mnemosyne_ingest::inbox::{ARCHIVE_FOLDER, ENTRIES_FOLDER, INBOX_FOLDER, keys};
 use mnemosyne_okf::{Document, extract_links, rewrite_links};
 use mnemosyne_store::{BatchOperation, EntryPath};
 use serde_yaml_ng::Value as YamlValue;
@@ -19,7 +19,7 @@ use crate::error::ServerError;
 use crate::restructure::LinkTargets;
 
 /// Frontmatter fields that name other entries by path; they follow a move.
-const PATH_FIELDS: [&str; 4] = [
+pub(crate) const PATH_FIELDS: [&str; 4] = [
     keys::REFINES,
     keys::CONFLICTS_WITH,
     keys::CONTESTED_BY,
@@ -213,6 +213,14 @@ impl MnemosyneService {
             return Err(ServerError::BadRequest(
                 "`inbox/` holds proposals only; choose another path".to_owned(),
             ));
+        }
+        let live_form = destination
+            .unarchived()
+            .unwrap_or_else(|| destination.clone());
+        if !live_form.as_str().starts_with(ENTRIES_FOLDER) {
+            return Err(ServerError::BadRequest(format!(
+                "entries live under `{ENTRIES_FOLDER}` (or `{ARCHIVE_FOLDER}{ENTRIES_FOLDER}` when archived); `{destination}` is outside it"
+            )));
         }
         if destination.as_str().starts_with(ARCHIVE_FOLDER) != archived {
             return Err(ServerError::BadRequest(if archived {
