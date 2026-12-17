@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::anthropic::AnthropicAdapter;
 use crate::config::{ProviderConfig, TaskRoute};
 use crate::error::LlmError;
-use crate::model::{ChatModel, EmbeddingModel, LlmFuture, LlmTask};
+use crate::model::{ChatModel, EmbeddingModel, LlmFuture, LlmTask, TranscriptionModel};
 use crate::openai_compatible::OpenAiCompatibleAdapter;
 
 /// Whether an adapter takes a setting.
@@ -42,6 +42,8 @@ pub struct AdapterDescriptor {
     pub description: &'static str,
     pub serves_chat: bool,
     pub serves_embeddings: bool,
+    /// Speech to text.
+    pub serves_transcription: bool,
     pub base_url: Requirement,
     pub default_base_url: Option<&'static str>,
     pub api_key: Requirement,
@@ -78,6 +80,18 @@ pub trait Adapter: Send + Sync {
     ) -> Result<Arc<dyn EmbeddingModel>, LlmError> {
         Err(LlmError::Config(format!(
             "provider `{provider_name}` ({}) cannot serve embeddings",
+            self.descriptor().label
+        )))
+    }
+
+    fn transcription_model(
+        &self,
+        provider_name: &str,
+        _provider: &ProviderConfig,
+        _route: &TaskRoute,
+    ) -> Result<Arc<dyn TranscriptionModel>, LlmError> {
+        Err(LlmError::Config(format!(
+            "provider `{provider_name}` ({}) cannot transcribe speech",
             self.descriptor().label
         )))
     }
@@ -145,15 +159,14 @@ pub fn check_route(
 ) -> Result<(), String> {
     let descriptor = provider.adapter.descriptor();
     let is_embed = task.is_embed();
-    if is_embed && !descriptor.serves_embeddings {
+    let (served, what) = match task {
+        LlmTask::Embed => (descriptor.serves_embeddings, "serve embeddings"),
+        LlmTask::Transcribe => (descriptor.serves_transcription, "transcribe speech"),
+        LlmTask::Chat | LlmTask::Agent => (descriptor.serves_chat, "serve chat tasks"),
+    };
+    if !served {
         return Err(format!(
-            "task `{task}`: provider `{}` ({}) cannot serve embeddings",
-            route.provider, descriptor.label
-        ));
-    }
-    if !is_embed && !descriptor.serves_chat {
-        return Err(format!(
-            "task `{task}`: provider `{}` ({}) cannot serve chat tasks",
+            "task `{task}`: provider `{}` ({}) cannot {what}",
             route.provider, descriptor.label
         ));
     }
@@ -163,10 +176,10 @@ pub fn check_route(
             route.provider, descriptor.label
         ))
     };
-    if route.max_output_tokens.is_some() && (is_embed || !descriptor.max_output_tokens) {
+    if route.max_output_tokens.is_some() && (!task.is_chat() || !descriptor.max_output_tokens) {
         return unsupported("max_output_tokens");
     }
-    if route.reasoning_effort.is_some() && (is_embed || !descriptor.reasoning_effort) {
+    if route.reasoning_effort.is_some() && (!task.is_chat() || !descriptor.reasoning_effort) {
         return unsupported("reasoning_effort");
     }
     if route.dimensions.is_some() && (!is_embed || !descriptor.dimensions) {

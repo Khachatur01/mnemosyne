@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use mnemosyne_cli::{
-    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliConverseTurn, CliError, CliIngestJob,
-    CliIngestRequest, CliMergeDraftRequest, CliNotificationPreferenceUpdate,
+    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliConverseTurn, CliError, CliFile,
+    CliIngestJob, CliIngestRequest, CliMergeDraftRequest, CliNotificationPreferenceUpdate,
     CliNotificationPreferenceView, CliPage, CliProposalOutcome, CliReviewDecision,
     CliReviewInboxRequest, CliSearchRequest, CliSourceFormat, CliUpdateEntryResponse,
     CliWriteInboxRequest, MnemosyneRestClient,
@@ -67,6 +67,21 @@ impl From<PageArgs> for CliPage {
 }
 
 /// A job's state, and its report once done.
+/// A file to send: its name and bytes; the server works out the rest.
+fn file_at(path: &std::path::Path) -> Result<CliFile, CliError> {
+    let bytes = fs::read(path).map_err(|error| {
+        CliError::Config(format!("unable to read `{}`: {error}", path.display()))
+    })?;
+    Ok(CliFile {
+        file_name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_owned()),
+        media_type: None,
+        bytes,
+    })
+}
+
 fn print_ingest_job(job: &CliIngestJob) {
     println!(
         "Job {}: {} ({}/{} parts)",
@@ -214,6 +229,24 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+
+    /// Send any file for the server to read and queue for extraction: text,
+    /// Markdown, chat JSON, PDF, DOCX, or audio (transcribed first).
+    IngestFile {
+        path: PathBuf,
+        /// Kind of source recorded as provenance.
+        #[arg(long, default_value = "cli")]
+        source_kind: String,
+        /// Locator recorded as provenance (default: the file name).
+        #[arg(long)]
+        source_reference: Option<String>,
+        /// Extract again even if this exact content was ingested before.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Print what is said in an audio file (nothing is stored).
+    Transcribe { path: PathBuf },
 
     /// List or review pending inbox proposals.
     Inbox {
@@ -724,6 +757,40 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     "Queued as job {} ({} part(s)); follow it with `mnemosyne-cli ingest-job {}`.",
                     job.job_id, job.parts_total, job.job_id
                 );
+            }
+        }
+        Command::IngestFile {
+            path,
+            source_kind,
+            source_reference,
+            force,
+        } => {
+            let response = client
+                .ingest_file(
+                    file_at(&path)?,
+                    Some(&source_kind),
+                    source_reference.as_deref(),
+                    force,
+                )
+                .await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&response)?);
+            } else {
+                if let Some(transcript) = &response.transcript {
+                    println!("Transcript:\n{transcript}\n");
+                }
+                println!(
+                    "Read `{}` as {}; queued as job {}; follow it with `mnemosyne-cli ingest-job {}`.",
+                    response.file_name, response.read_as, response.job.job_id, response.job.job_id
+                );
+            }
+        }
+        Command::Transcribe { path } => {
+            let transcript = client.transcribe(file_at(&path)?).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&transcript)?);
+            } else {
+                println!("{}", transcript.text);
             }
         }
         Command::IngestJobs { page } => {

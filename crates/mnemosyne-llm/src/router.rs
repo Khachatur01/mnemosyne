@@ -7,6 +7,45 @@ use crate::model::{
     LlmFuture, LlmTask,
 };
 
+use crate::model::{AudioInput, Transcript, TranscriptionModel};
+
+/// Speech-to-text models in order, like [`FallbackChain`].
+struct TranscriberChain {
+    models: Vec<Arc<dyn TranscriptionModel>>,
+}
+
+impl TranscriptionModel for TranscriberChain {
+    fn describe(&self) -> String {
+        self.models
+            .iter()
+            .map(|model| model.describe())
+            .collect::<Vec<_>>()
+            .join(", then ")
+    }
+
+    fn transcribe<'a>(&'a self, audio: &'a AudioInput) -> LlmFuture<'a, Transcript> {
+        Box::pin(async move {
+            let mut failure = None;
+            for (index, model) in self.models.iter().enumerate() {
+                match model.transcribe(audio).await {
+                    Ok(transcript) => return Ok(transcript),
+                    Err(error) => {
+                        if let Some(next) = self.models.get(index + 1) {
+                            eprintln!(
+                                "task `transcribe`: {} failed ({error}); trying {}",
+                                model.describe(),
+                                next.describe()
+                            );
+                        }
+                        failure = Some(error);
+                    }
+                }
+            }
+            Err(failure.unwrap_or(LlmError::Unrouted(LlmTask::Transcribe)))
+        })
+    }
+}
+
 /// A task's models in order: each failure (an outage, an error status, a
 /// refusal, an answer cut short or malformed) passes the request to the next
 /// model, and the last failure is returned when none answers.
@@ -68,6 +107,7 @@ pub struct ModelRouter {
     chat_model: Option<Arc<dyn ChatModel>>,
     agent_model: Option<Arc<dyn ChatModel>>,
     embedder: Option<Arc<dyn EmbeddingModel>>,
+    transcriber: Option<Arc<dyn TranscriptionModel>>,
 }
 
 impl ModelRouter {
@@ -105,7 +145,35 @@ impl ModelRouter {
                 route,
             )?);
         }
+        let mut transcribers = Vec::new();
+        for route in config.tasks.routes(LlmTask::Transcribe) {
+            let provider = provider_for(LlmTask::Transcribe, &route.provider)?;
+            transcribers.push(provider.adapter.adapter().transcription_model(
+                &route.provider,
+                provider,
+                route,
+            )?);
+        }
+        router.transcriber = match transcribers.len() {
+            0 => None,
+            1 => Some(transcribers.remove(0)),
+            _ => Some(Arc::new(TranscriberChain {
+                models: transcribers,
+            })),
+        };
         Ok(router)
+    }
+
+    pub fn with_transcriber(mut self, transcriber: Arc<dyn TranscriptionModel>) -> Self {
+        self.transcriber = Some(transcriber);
+        self
+    }
+
+    /// The speech-to-text models, in fallback order.
+    pub fn transcriber(&self) -> Result<Arc<dyn TranscriptionModel>, LlmError> {
+        self.transcriber
+            .clone()
+            .ok_or(LlmError::Unrouted(LlmTask::Transcribe))
     }
 
     pub fn with_chat_model(mut self, model: Arc<dyn ChatModel>) -> Self {

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use mnemosyne_cli::{
-    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliConverseTurn, CliError,
+    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliConverseTurn, CliError, CliFile,
     CliIngestRequest, CliPage, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest,
     CliSourceFormat, MnemosyneRestClient,
 };
@@ -19,7 +19,8 @@ use mnemosyne_llm::agent::{
 use mnemosyne_llm::{ChatModel, ConversationMessage, LlmError};
 
 use crate::api::{
-    Button, CallbackQuery, Message, TelegramApi, TelegramConnector, TelegramError, Update,
+    Button, CallbackQuery, MAX_DOWNLOAD_BYTES, Message, TelegramApi, TelegramConnector,
+    TelegramError, TelegramFile, Update,
 };
 use crate::model::ModelError;
 use crate::state::{BotState, LinkedChat, PendingAction, PendingIngest, StateError};
@@ -42,6 +43,9 @@ Pair this chat first: make a code on the bot's page, then send\n\
 \n\
 After that, just talk to me: ask about your people, projects and plans, tell me what \
 to remember, ask me to remind you of something or to go through your inbox.\n\
+\n\
+Send me voice messages and files (PDF, DOCX, text, audio): Mnemosyne transcribes or \
+reads them and proposes what is worth keeping.\n\
 \n\
 • /new — start a new conversation\n\
 • /capture TEXT — extract entries from a note, without conversation\n\
@@ -374,13 +378,27 @@ impl Bot {
             return;
         }
         let chat_id = message.chat.id;
+        if let Some((file, file_name)) = attached_file(message) {
+            match self.state.chat(chat_id) {
+                Some(chat) => {
+                    self.receive_file(chat_id, &chat, message, file, file_name)
+                        .await
+                }
+                None => self.reply_not_linked(chat_id).await,
+            }
+            return;
+        }
         let Some(text) = message
             .text
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty())
         else {
-            self.reply(chat_id, "I can only read text messages.").await;
+            self.reply(
+                chat_id,
+                "I read text, voice messages, audio and files; this I cannot use.",
+            )
+            .await;
             return;
         };
         let (command, argument) = split_command(text);
@@ -552,6 +570,20 @@ impl Bot {
         }
     }
 
+    /// Shows "typing…" until the task is aborted.
+    fn keep_typing(&self, chat_id: i64) -> tokio::task::JoinHandle<()> {
+        let telegram = self.telegram();
+        tokio::spawn(async move {
+            let Some(telegram) = telegram else {
+                return;
+            };
+            loop {
+                let _ = telegram.send_typing(chat_id).await;
+                tokio::time::sleep(TYPING_REFRESH).await;
+            }
+        })
+    }
+
     /// Sends the conversation so far and this message to the assistant and
     /// passes on its answer. A failed answer leaves the conversation as it was.
     async fn converse(&self, chat_id: i64, chat: &LinkedChat, text: &str) {
@@ -561,16 +593,7 @@ impl Bot {
         };
         let mut turns = self.conversation(chat_id);
         turns.push(CliConverseTurn::owner(text));
-        let telegram = self.telegram();
-        let typing = tokio::spawn(async move {
-            let Some(telegram) = telegram else {
-                return;
-            };
-            loop {
-                let _ = telegram.send_typing(chat_id).await;
-                tokio::time::sleep(TYPING_REFRESH).await;
-            }
-        });
+        let typing = self.keep_typing(chat_id);
         let answer = match self.own_model() {
             Some(model) => {
                 answer_with(&client, model.as_ref(), self.state.instructions(), &turns).await
@@ -674,6 +697,96 @@ impl Bot {
         }
         self.reply(chat_id, "Reading it; I will tell you here what I find.")
             .await;
+    }
+
+    /// Sends a voice message, audio or file to Mnemosyne, which reads (or
+    /// transcribes) it and queues it for extraction; the chat hears the
+    /// transcript now and what was found when the job is done.
+    async fn receive_file(
+        &self,
+        chat_id: i64,
+        chat: &LinkedChat,
+        message: &Message,
+        file: &TelegramFile,
+        file_name: String,
+    ) {
+        if file.file_size.is_some_and(|size| size > MAX_DOWNLOAD_BYTES) {
+            return self
+                .reply(
+                    chat_id,
+                    "Telegram lets bots download files of at most 20 MB; this one is larger.",
+                )
+                .await;
+        }
+        let client = match self.client_of(chat) {
+            Ok(client) => client,
+            Err(error) => return self.report_failure(chat_id, &error).await,
+        };
+        let Some(telegram) = self.telegram() else {
+            return;
+        };
+        let typing = self.keep_typing(chat_id);
+        let bytes = match telegram.download_file(&file.file_id).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                typing.abort();
+                return self
+                    .reply(
+                        chat_id,
+                        &format!("I could not fetch the file from Telegram: {error}"),
+                    )
+                    .await;
+            }
+        };
+        let upload = CliFile {
+            file_name: file_name.clone(),
+            media_type: file.mime_type.clone(),
+            bytes,
+        };
+        let reference = format!("chat-{chat_id}/message-{}", message.message_id);
+        let outcome = client
+            .ingest_file(upload, Some("telegram"), Some(&reference), false)
+            .await;
+        typing.abort();
+        let response = match outcome {
+            Ok(response) => response,
+            Err(error) => {
+                let reply = match error.http_status() {
+                    Some(415) | Some(413) => {
+                        format!("Mnemosyne cannot use `{file_name}`. {}", explain(&error))
+                    }
+                    Some(503) => format!(
+                        "{}\nFor voice messages Mnemosyne needs a speech-to-text model: route `transcribe` in Administration → Models.",
+                        explain(&error)
+                    ),
+                    Some(401) => TOKEN_REFUSED.to_owned(),
+                    _ => explain(&error),
+                };
+                return self.reply(chat_id, &reply).await;
+            }
+        };
+        if let Some(transcript) = &response.transcript {
+            for part in split_message(&format!("Heard:\n{transcript}"), MAX_MESSAGE_CHARS) {
+                self.reply(chat_id, &part).await;
+            }
+        }
+        if let Err(error) = self.state.add_pending_ingest(PendingIngest {
+            chat_id,
+            job_id: response.job.job_id.clone(),
+        }) {
+            eprintln!("mnemosyne-telegram: {error}");
+        }
+        let read_as = match response.read_as.as_str() {
+            "audio" => "Reading what you said",
+            "pdf" => "Reading the PDF",
+            "docx" => "Reading the document",
+            _ => "Reading it",
+        };
+        self.reply(
+            chat_id,
+            &format!("{read_as}; I will tell you here what I find."),
+        )
+        .await;
     }
 
     async fn inbox(&self, chat_id: i64) {
@@ -1140,6 +1253,21 @@ fn clip(text: &str, limit: usize) -> String {
     }
     let kept: String = text.chars().take(limit).collect();
     format!("{kept}…")
+}
+
+/// The file in a message, and the name to send it under: voice notes have
+/// none, so they are named after the message.
+fn attached_file(message: &Message) -> Option<(&TelegramFile, String)> {
+    if let Some(voice) = &message.voice {
+        return Some((voice, format!("voice-{}.oga", message.message_id)));
+    }
+    let file = message.audio.as_ref().or(message.document.as_ref())?;
+    let name = file
+        .file_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| format!("file-{}", message.message_id));
+    Some((file, name))
 }
 
 #[cfg(test)]

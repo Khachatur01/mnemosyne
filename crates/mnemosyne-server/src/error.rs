@@ -36,6 +36,13 @@ pub enum ServerError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    /// A file the server cannot read.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+
+    #[error("too large: {0}")]
+    TooLarge(String),
+
     #[error("conflict: {0}")]
     Conflict(String),
 
@@ -119,6 +126,8 @@ impl ServerError {
             | Self::Configuration(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
             Self::NotConfigured(_) => (StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
             Self::Llm(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
+            Self::Unsupported(_) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported"),
+            Self::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
         }
     }
 
@@ -129,7 +138,11 @@ impl ServerError {
             Self::Store(StoreError::AlreadyExists(_)) | Self::Lifecycle(_) | Self::Conflict(_) => {
                 -32009
             }
-            Self::Store(StoreError::InvalidPath(..)) | Self::BadRequest(_) | Self::Okf(_) => -32602,
+            Self::Store(StoreError::InvalidPath(..))
+            | Self::BadRequest(_)
+            | Self::Okf(_)
+            | Self::Unsupported(_)
+            | Self::TooLarge(_) => -32602,
             _ => -32603,
         }
     }

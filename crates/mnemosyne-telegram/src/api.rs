@@ -36,7 +36,34 @@ pub struct Message {
     pub chat: Chat,
     #[serde(default)]
     pub text: Option<String>,
+    /// A voice note (Opus in an Ogg file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<TelegramFile>,
+    /// A music or audio file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<TelegramFile>,
+    /// Any other file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<TelegramFile>,
+    /// Text sent with a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
 }
+
+/// A file in a message, fetched with [`TelegramApi::download_file`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramFile {
+    pub file_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+}
+
+/// The largest file the Bot API lets a bot download.
+pub const MAX_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chat {
@@ -92,6 +119,11 @@ pub trait TelegramApi: Send + Sync {
     fn answer_callback<'a>(&'a self, callback_id: &'a str, text: &'a str)
     -> TelegramFuture<'a, ()>;
 
+    /// A file's bytes.
+    fn download_file<'a>(&'a self, _file_id: &'a str) -> TelegramFuture<'a, Vec<u8>> {
+        Box::pin(async { Err(TelegramError::Api("files cannot be downloaded".to_owned())) })
+    }
+
     /// Shows "typing…" in the chat for a few seconds.
     fn send_typing(&self, _chat_id: i64) -> TelegramFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -110,6 +142,8 @@ pub struct HttpTelegram {
     client: reqwest::Client,
     /// `<api url>/bot<token>`; never logged, it holds the token.
     method_base: String,
+    /// `<api url>/file/bot<token>`; never logged either.
+    file_base: String,
 }
 
 impl HttpTelegram {
@@ -121,6 +155,11 @@ impl HttpTelegram {
         Ok(Self {
             client,
             method_base: format!("{}/bot{}", api_url.trim_end_matches('/'), bot_token.trim()),
+            file_base: format!(
+                "{}/file/bot{}",
+                api_url.trim_end_matches('/'),
+                bot_token.trim()
+            ),
         })
     }
 
@@ -207,6 +246,33 @@ impl TelegramApi for HttpTelegram {
         Box::pin(async move {
             let me: serde_json::Value = self.call("getMe", json!({})).await?;
             Ok(me["username"].as_str().map(str::to_owned))
+        })
+    }
+
+    fn download_file<'a>(&'a self, file_id: &'a str) -> TelegramFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let file: serde_json::Value =
+                self.call("getFile", json!({ "file_id": file_id })).await?;
+            let path = file["file_path"].as_str().ok_or_else(|| {
+                TelegramError::Api("Telegram gave no path for the file".to_owned())
+            })?;
+            let response = self
+                .client
+                .get(format!("{}/{path}", self.file_base))
+                .send()
+                .await
+                .map_err(|error| TelegramError::Transport(error.without_url().to_string()))?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(TelegramError::Api(format!(
+                    "downloading the file: HTTP {status}"
+                )));
+            }
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|error| TelegramError::Transport(error.without_url().to_string()))?;
+            Ok(bytes.to_vec())
         })
     }
 

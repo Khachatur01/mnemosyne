@@ -49,7 +49,7 @@ impl Default for WebConfig {
         Self {
             upstream: "http://127.0.0.1:8080".to_owned(),
             request_timeout: Duration::from_secs(300),
-            max_body_bytes: 8 * 1024 * 1024,
+            max_body_bytes: 26 * 1024 * 1024,
         }
     }
 }

@@ -444,6 +444,8 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
             "delete_entry",
             "remember",
             "ingest",
+            "ingest_file",
+            "transcribe",
             "list_commitments",
             "complete_commitment",
             "converse",

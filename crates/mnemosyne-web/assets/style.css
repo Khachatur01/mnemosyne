@@ -918,3 +918,12 @@ input:invalid:not(:placeholder-shown) {
   color: var(--text-muted);
   margin-bottom: 0.25rem;
 }
+
+/* Ingest: what was heard in an uploaded audio file. */
+p.transcript {
+  margin: 0;
+  max-height: 24rem;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}

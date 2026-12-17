@@ -226,7 +226,7 @@ Ingesting turns raw material (notes, an email, a document, a chat export) into p
 
 Ingest runs in the background. Submitting checks the source at once (size, format, secrets, number of parts, a model routed) and queues it; a worker reads queued sources one at a time, oldest first, and the request returns straight away with a **job**. A job is `queued`, `running` (with progress in parts), then `done` (with its report), `failed` (with the reason) or `cancelled`. A queued job can be cancelled; a running one stops after the part it is on and keeps what the parts read so far proposed (to read the rest, ingest the source again with **Extract again**; what was found already is recognised as a duplicate). Jobs survive a restart: one that was running starts again. Finished jobs are kept for 90 days.
 
-In the web UI, open **Ingest**, choose one or more files (each becomes its own job, with its format guessed from the name and changeable) or paste text, and press **Extract**. **Ingest jobs** below follows them while the page is open; you can leave and come back. From the CLI:
+In the web UI, open **Ingest**, choose one or more files (each is sent as it is and becomes its own job; see **Any file** below) or paste text, and press **Extract**. **Ingest jobs** below follows them while the page is open; you can leave and come back. From the CLI:
 
 ```bash
 mnemosyne-cli ingest meeting-notes.txt
@@ -237,6 +237,26 @@ cat email.txt | mnemosyne-cli ingest --source-kind email --source-reference "inb
 mnemosyne-cli ingest-jobs                     # newest first
 mnemosyne-cli ingest-job 3f988cc7a87a601e     # one job, with its report when done
 mnemosyne-cli cancel-ingest 3f988cc7a87a601e
+```
+
+**Any file.** `mnemosyne-cli ingest-file`, the web UI's file picker, the Telegram bot and `POST /v1/ingest/file` (MCP `ingest_file`) send a file as it is, and the server decides what to do with it:
+
+| File | Read as |
+|---|---|
+| `.txt`, `.log`, `.csv`, `.html`, other UTF-8 text | text |
+| `.md`, `.markdown` | Markdown |
+| `.json` shaped like a chat transcript (below) | chat JSON; other JSON as text |
+| `.pdf` | the text of its pages (scans without a text layer are refused) |
+| `.docx` | the text of its paragraphs |
+| audio: `.ogg`/`.oga`/`.opus` (Telegram voice notes), `.mp3`, `.m4a`, `.wav`, `.webm`, `.flac`, `.aac`, `.mp4` | transcribed with the **transcribe** model route, then read as text |
+| anything else (images, archives, …) | refused, with the reason |
+
+Files are at most 25 MiB. The answer says what the file was read as and, for audio, gives the transcript; the job then runs as any other. `mnemosyne-cli transcribe` (`POST /v1/transcribe`, MCP `transcribe`) only transcribes and stores nothing.
+
+```bash
+mnemosyne-cli ingest-file minutes.pdf
+mnemosyne-cli ingest-file voice-note.ogg --source-kind phone
+mnemosyne-cli transcribe interview.m4a
 ```
 
 **When it was written.** Give the time the material was written (web UI **Written at**, `--captured-at`, `captured_at`) when it is not today, so that words like "tomorrow" in it become the right dates.
@@ -401,6 +421,8 @@ Its API, under `/api/v1/` with the owner token as bearer token:
 | `PUT` | `/model/routes` | `{"routes": [{"provider", "model", "max_output_tokens"?, "reasoning_effort"?}]}` in fallback order; empty uses the service's assistant |
 | `POST` | `/model/test` | A one-word answer from the bot's model |
 
+Voice messages, audio and files sent to a paired chat go to Mnemosyne as they are (see [Any file](#7-ingesting-sources)): the bot answers with the transcript of a voice message, and later with what extraction proposed. Telegram lets bots download files of at most 20 MB. Voice messages need a model routed to `transcribe`.
+
 In a paired chat, plain messages are a conversation with the assistant (see [The assistant](#the-assistant)); `/new` starts a new one, `/capture TEXT` sends a note straight to extraction, `/inbox` lists proposals with **Accept** / **Reject** buttons, `/tasks` lists open commitments with **Done** buttons, `/search WORDS` searches, `/status` (or `/whoami`) says whether the bot reaches the service and reminders are on, and `/unlink` makes the bot forget the chat.
 
 ### The assistant
@@ -499,13 +521,14 @@ mnemosyne-cli admin apply '{"action": "remove_entry_type", "name": "concept"}'
 
 ### Models
 
-The service uses models through three **routes**: reading text with a chat model, holding conversations with tools (the assistant), and turning text into vectors with an embedding model. Each route is set to the **provider** and **model** that serve it; a route with no model is unavailable.
+The service uses models through four **routes**: reading text with a chat model, holding conversations with tools (the assistant), turning text into vectors with an embedding model, and turning speech into text. Each route is set to the **provider** and **model** that serve it; a route with no model is unavailable.
 
 | Route | Used for | Without it |
 |---|---|---|
 | `chat` | Extracting entries from ingested sources, judging whether a new entry (written or ingested) refines or contradicts existing ones, and drafting merged text on request | Ingest is unavailable; new entries are not checked for contradictions (exact duplicates are still caught) |
 | `agent` | The assistant: conversations in the web UI, the Telegram bot, `mnemosyne-cli chat` and `POST /v1/converse`. The model must support tool calling (Claude does; for llama.cpp start `llama-server` with `--jinja`) | The assistant uses the `chat` models |
 | `embed` | Vectors: search by meaning, near-duplicate detection | Search matches words only; only exact duplicates are caught |
+| `transcribe` | Speech to text: voice messages and audio files, from the Telegram bot, the Ingest page and `ingest_file`. Any OpenAI-compatible `/audio/transcriptions` server: OpenAI or Groq (`whisper-1`, `whisper-large-v3`), or locally whisper.cpp's `whisper-server` or speaches. Takes a fallback list like `chat` | Audio files are refused |
 
 All of the vault's text goes to these models. For notes you would not send to a hosted service, route them all to local models.
 
@@ -744,7 +767,7 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 |---|---|
 | `put_model_provider` | `name`, `adapter`, and what that adapter takes: `base_url?`, `api_key?`, `timeout_seconds?` or `no_timeout?: true`, `max_retries?`, `options?` (`{key: true/false}`) |
 | `remove_model_provider` | `name` |
-| `route_task` | `task` (`chat`, `agent`, `embed`), `routes`: a list of `{provider, model, max_output_tokens?, reasoning_effort?, dimensions?}` in the order to try them (at most one for `embed`; none to unroute) |
+| `route_task` | `task` (`chat`, `agent`, `embed`, `transcribe`), `routes`: a list of `{provider, model, max_output_tokens?, reasoning_effort?, dimensions?}` in the order to try them (at most one for `embed`; none to unroute) |
 | `put_channel` | `name`, `kind`: `log` (nothing else) or `webhook` with `url`, `timeout_seconds?`, `bearer_token?` |
 | `remove_channel` | `name` |
 | `set_reminder_schedule` | at least one of `tick_seconds`, `max_attempts`, `max_delivery_age_hours` (each 1 or more) |
@@ -805,7 +828,7 @@ Global options: `--url` (`MNEMOSYNE_URL`), `--token` (`MNEMOSYNE_TOKEN`), `--tok
 | Program | Options (environment) |
 |---|---|
 | `mnemosyne-server` | `--state-dir` (`MNEMOSYNE_STATE_DIR`), `--listen` (`MNEMOSYNE_LISTEN`, default `127.0.0.1:8080`); subcommand `reset-admin-token` (writes a new owner token) |
-| `mnemosyne-web` | `--listen` (`MNEMOSYNE_WEB_LISTEN`, default `127.0.0.1:8081`), `--upstream` (`MNEMOSYNE_URL`), `--timeout-seconds` (`MNEMOSYNE_WEB_TIMEOUT_SECONDS`, 300), `--max-body-bytes` (`MNEMOSYNE_WEB_MAX_BODY_BYTES`, 8 MiB) |
+| `mnemosyne-web` | `--listen` (`MNEMOSYNE_WEB_LISTEN`, default `127.0.0.1:8081`), `--upstream` (`MNEMOSYNE_URL`), `--timeout-seconds` (`MNEMOSYNE_WEB_TIMEOUT_SECONDS`, 300), `--max-body-bytes` (`MNEMOSYNE_WEB_MAX_BODY_BYTES`, 26 MiB: room for a 25 MiB file) |
 | `mnemosyne-telegram` | `--url` (`MNEMOSYNE_URL`, `http://127.0.0.1:8080`), `--listen` (`MNEMOSYNE_TELEGRAM_LISTEN`, `127.0.0.1:8082`: its page, API and reminder endpoint), `--push-url` (`MNEMOSYNE_TELEGRAM_PUSH_URL`, default `http://<listen>/reminders`), `--state-dir` (`MNEMOSYNE_TELEGRAM_STATE_DIR`, `mnemosyne-telegram`), `--bot-token-file` and `--push-secret-file` (optional, taken over once), `--telegram-api-url` (`MNEMOSYNE_TELEGRAM_API_URL`, `https://api.telegram.org`) |
 
 ### NixOS options

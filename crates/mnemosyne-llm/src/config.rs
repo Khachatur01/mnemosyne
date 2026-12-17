@@ -195,6 +195,9 @@ pub struct TaskRoutes {
     pub agent: Vec<TaskRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embed: Option<TaskRoute>,
+    /// Speech to text, in fallback order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub transcribe: Vec<TaskRoute>,
 }
 
 /// Routes as stored, including earlier task names: `extract` became `chat`
@@ -214,6 +217,8 @@ struct StoredTaskRoutes {
     embed: Option<TaskRoute>,
     #[serde(default)]
     private_embed: Option<TaskRoute>,
+    #[serde(default)]
+    transcribe: Vec<TaskRoute>,
     #[serde(default, deserialize_with = "one_or_many")]
     extract: Vec<TaskRoute>,
     #[serde(default, deserialize_with = "one_or_many")]
@@ -237,6 +242,7 @@ impl From<StoredTaskRoutes> for TaskRoutes {
             chat: first_set([stored.private_chat, stored.sensitive, ordinary_chat]),
             agent: stored.agent,
             embed: stored.private_embed.or(stored.embed),
+            transcribe: stored.transcribe,
         }
     }
 }
@@ -266,6 +272,7 @@ impl TaskRoutes {
             LlmTask::Chat => &self.chat,
             LlmTask::Agent => &self.agent,
             LlmTask::Embed => self.embed.as_slice(),
+            LlmTask::Transcribe => &self.transcribe,
         }
     }
 
@@ -283,6 +290,7 @@ impl TaskRoutes {
             }
             LlmTask::Chat => self.chat = routes,
             LlmTask::Agent => self.agent = routes,
+            LlmTask::Transcribe => self.transcribe = routes,
         }
         Ok(())
     }

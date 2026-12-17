@@ -22,13 +22,20 @@ pub enum LlmTask {
     Agent,
     /// Vectors: search by meaning, near duplicates.
     Embed,
+    /// Speech to text: voice messages and audio files.
+    Transcribe,
 }
 
 impl LlmTask {
-    pub const ALL: [Self; 3] = [Self::Chat, Self::Agent, Self::Embed];
+    pub const ALL: [Self; 4] = [Self::Chat, Self::Agent, Self::Embed, Self::Transcribe];
 
     pub fn is_embed(self) -> bool {
         self == Self::Embed
+    }
+
+    /// Whether chat models (with answer length and reasoning) serve it.
+    pub fn is_chat(self) -> bool {
+        matches!(self, Self::Chat | Self::Agent)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -36,6 +43,7 @@ impl LlmTask {
             Self::Chat => "chat",
             Self::Agent => "agent",
             Self::Embed => "embed",
+            Self::Transcribe => "transcribe",
         }
     }
 }
@@ -139,6 +147,29 @@ pub trait ChatModel: Send + Sync {
             )))
         })
     }
+}
+
+/// Recorded speech to transcribe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioInput {
+    pub bytes: Vec<u8>,
+    /// The file's name, whose extension tells most servers the format.
+    pub file_name: String,
+    pub media_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transcript {
+    pub text: String,
+    pub provider: String,
+    pub model: String,
+}
+
+pub trait TranscriptionModel: Send + Sync {
+    /// `provider/model`.
+    fn describe(&self) -> String;
+
+    fn transcribe<'a>(&'a self, audio: &'a AudioInput) -> LlmFuture<'a, Transcript>;
 }
 
 pub trait EmbeddingModel: Send + Sync {

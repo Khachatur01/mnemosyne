@@ -66,6 +66,39 @@ impl JsonTransport {
         }
     }
 
+    /// Posts a multipart form, built afresh for each attempt.
+    pub(crate) async fn post_multipart(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        form: impl Fn() -> Result<reqwest::multipart::Form, LlmError>,
+    ) -> Result<Value, LlmError> {
+        let mut attempt = 0u32;
+        loop {
+            let (outcome, retry_after) = match self
+                .client
+                .post(url)
+                .headers(headers.clone())
+                .multipart(form()?)
+                .send()
+                .await
+            {
+                Ok(response) => self.read_response(response).await,
+                Err(error) => (Err(self.transport_error(error)), None),
+            };
+            match outcome {
+                Err(error) if error.is_transient() && attempt < self.max_retries => {
+                    let backoff = retry_after
+                        .unwrap_or(INITIAL_BACKOFF * 2u32.pow(attempt))
+                        .min(MAX_BACKOFF);
+                    tokio::time::sleep(backoff).await;
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// One GET without retries: listings are asked for by a person waiting.
     pub(crate) async fn get_json(&self, url: &str, headers: &HeaderMap) -> Result<Value, LlmError> {
         match self.client.get(url).headers(headers.clone()).send().await {

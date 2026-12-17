@@ -26,7 +26,7 @@ struct WebArgs {
     timeout_seconds: u64,
 
     /// Largest request body passed through, in bytes.
-    #[arg(long, env = "MNEMOSYNE_WEB_MAX_BODY_BYTES", default_value_t = 8 * 1024 * 1024)]
+    #[arg(long, env = "MNEMOSYNE_WEB_MAX_BODY_BYTES", default_value_t = 26 * 1024 * 1024)]
     max_body_bytes: usize,
 }
 

@@ -511,3 +511,81 @@ async fn an_unrouted_agent_uses_the_chat_route() {
         Err(LlmError::Unrouted(mnemosyne_llm::LlmTask::Agent))
     ));
 }
+
+#[tokio::test]
+async fn openai_compatible_transcribes_audio_and_falls_back() {
+    /// Content type, authorization and body of each request.
+    type Seen = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
+    let seen: Seen = Arc::default();
+    let recorder = seen.clone();
+    let router = Router::new()
+        .route(
+            "/down/v1/audio/transcriptions",
+            post(|| async { StatusCode::BAD_REQUEST }),
+        )
+        .route(
+            "/up/v1/audio/transcriptions",
+            post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let recorder = recorder.clone();
+                async move {
+                    let content_type = headers["content-type"].to_str().unwrap().to_owned();
+                    let authorization = headers
+                        .get("authorization")
+                        .map(|value| value.to_str().unwrap().to_owned())
+                        .unwrap_or_default();
+                    recorder
+                        .lock()
+                        .unwrap()
+                        .push((content_type, authorization, body.to_vec()));
+                    axum::Json(json!({ "text": " Call Aram on Friday. " }))
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut config: LlmConfig = serde_json::from_value(json!({
+        "providers": {
+            "down": { "adapter": "openai-compatible", "base_url": format!("http://{address}/down/v1"), "max_retries": 0 },
+            "up": { "adapter": "openai-compatible", "base_url": format!("http://{address}/up/v1") },
+            "claude": { "adapter": "anthropic" }
+        },
+        "tasks": { "transcribe": [
+            { "provider": "down", "model": "whisper-1" },
+            { "provider": "up", "model": "whisper-large-v3" }
+        ] }
+    }))
+    .unwrap();
+    config.providers.get_mut("up").unwrap().api_key = Some("sk-audio".to_owned());
+    let transcriber = ModelRouter::from_config(&config)
+        .unwrap()
+        .transcriber()
+        .unwrap();
+    let transcript = transcriber
+        .transcribe(&mnemosyne_llm::AudioInput {
+            bytes: b"OggS fake opus".to_vec(),
+            file_name: "voice.ogg".to_owned(),
+            media_type: "audio/ogg".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(transcript.text, "Call Aram on Friday.");
+    assert_eq!(transcript.model, "whisper-large-v3");
+    let seen = seen.lock().unwrap();
+    let (content_type, authorization, body) = &seen[0];
+    assert!(content_type.starts_with("multipart/form-data; boundary="));
+    assert_eq!(authorization, "Bearer sk-audio");
+    let body = String::from_utf8_lossy(body);
+    assert!(body.contains("filename=\"voice.ogg\""), "{body}");
+    assert!(body.contains("OggS fake opus"));
+    assert!(body.contains("name=\"model\"\r\n\r\nwhisper-large-v3"));
+
+    // Claude does not transcribe; the route says so.
+    let refused = mnemosyne_llm::check_route(
+        mnemosyne_llm::LlmTask::Transcribe,
+        &mnemosyne_llm::TaskRoute::new("claude", "claude-opus-5-5"),
+        &config.providers["claude"],
+    );
+    assert!(refused.unwrap_err().contains("cannot transcribe"));
+    assert!(ModelRouter::default().transcriber().is_err());
+}

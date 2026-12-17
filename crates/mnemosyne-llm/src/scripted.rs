@@ -141,3 +141,54 @@ impl ChatModel for ScriptedReaderAndJudge {
         }
     }
 }
+
+/// A transcriber that returns pre-written transcripts in order and records
+/// what it was given, for tests.
+#[derive(Default)]
+pub struct ScriptedTranscriber {
+    transcripts: Mutex<VecDeque<String>>,
+    heard: Mutex<Vec<crate::model::AudioInput>>,
+}
+
+impl ScriptedTranscriber {
+    pub fn push_transcript(&self, text: impl Into<String>) {
+        self.transcripts
+            .lock()
+            .expect("transcripts lock")
+            .push_back(text.into());
+    }
+
+    /// The audio given so far.
+    pub fn heard(&self) -> Vec<crate::model::AudioInput> {
+        self.heard.lock().expect("heard lock").clone()
+    }
+}
+
+impl crate::model::TranscriptionModel for ScriptedTranscriber {
+    fn describe(&self) -> String {
+        "scripted/transcriber".to_owned()
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        audio: &'a crate::model::AudioInput,
+    ) -> crate::model::LlmFuture<'a, crate::model::Transcript> {
+        Box::pin(async move {
+            self.heard.lock().expect("heard lock").push(audio.clone());
+            let text = self
+                .transcripts
+                .lock()
+                .expect("transcripts lock")
+                .pop_front()
+                .ok_or_else(|| LlmError::InvalidResponse {
+                    provider: "scripted".to_owned(),
+                    message: "no transcript left".to_owned(),
+                })?;
+            Ok(crate::model::Transcript {
+                text,
+                provider: "scripted".to_owned(),
+                model: "transcriber".to_owned(),
+            })
+        })
+    }
+}

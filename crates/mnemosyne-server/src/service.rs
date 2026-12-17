@@ -42,7 +42,12 @@ mod conflict_checks;
 mod converse;
 mod entries;
 pub use conflict_checks::run_conflict_checker;
+mod files;
 mod ingest_jobs;
+pub use files::{
+    FileUpload, IngestFileParams, IngestFileResponse, MAX_FILE_BYTES, TranscribeParams,
+    TranscribeResponse,
+};
 pub use ingest_jobs::run_ingest_worker;
 mod reminders;
 

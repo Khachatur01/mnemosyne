@@ -8,13 +8,16 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{TimeZone, Utc};
 use mnemosyne_cli::{CliNotificationPreferenceUpdate, MnemosyneRestClient};
-use mnemosyne_llm::{HashingEmbedder, ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge};
+use mnemosyne_llm::{
+    HashingEmbedder, ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge, ScriptedTranscriber,
+};
 use mnemosyne_notify::{ChannelConfig, ChannelKind, DeliveryChannel, NotifyConfig, WebhookChannel};
 use mnemosyne_okf::{Document, Frontmatter};
 use mnemosyne_server::{MnemosyneService, ServerConfig, build_router};
 use mnemosyne_store::{Committer, EntryPath, Vault};
 use mnemosyne_telegram::api::{
-    Button, CallbackQuery, Chat, Message, TelegramApi, TelegramError, TelegramFuture, Update,
+    Button, CallbackQuery, Chat, Message, TelegramApi, TelegramError, TelegramFile, TelegramFuture,
+    Update,
 };
 use mnemosyne_telegram::{Bot, BotState, TelegramConnector, manage_router, push_router};
 use serde_json::json;
@@ -42,6 +45,20 @@ struct FakeTelegram {
     sent: Mutex<Vec<Sent>>,
     answers: Mutex<Vec<String>>,
     next_update_id: Mutex<i64>,
+    files: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+}
+
+/// A message with only text.
+fn text_message(message_id: i64, chat: Chat, text: Option<&str>) -> Message {
+    Message {
+        message_id,
+        chat,
+        text: text.map(str::to_owned),
+        voice: None,
+        audio: None,
+        document: None,
+        caption: None,
+    }
 }
 
 impl FakeTelegram {
@@ -49,16 +66,16 @@ impl FakeTelegram {
         let update_id = self.next_id();
         self.updates.lock().unwrap().push_back(Update {
             update_id,
-            message: Some(Message {
-                message_id: update_id,
-                chat: Chat {
+            message: Some(text_message(
+                update_id,
+                Chat {
                     id: chat_id,
                     kind: kind.to_owned(),
                     username: Some("owner".to_owned()),
                     first_name: None,
                 },
-                text: Some(text.to_owned()),
-            }),
+                Some(text),
+            )),
             callback_query: None,
         });
     }
@@ -71,17 +88,45 @@ impl FakeTelegram {
             callback_query: Some(CallbackQuery {
                 id: format!("cb-{update_id}"),
                 data: Some(data.to_owned()),
-                message: Some(Message {
-                    message_id: 1,
-                    chat: Chat {
+                message: Some(text_message(
+                    1,
+                    Chat {
                         id: chat_id,
                         kind: "private".to_owned(),
                         username: None,
                         first_name: None,
                     },
-                    text: None,
-                }),
+                    None,
+                )),
             }),
+        });
+    }
+
+    /// A voice message (`voice`) or a file (`document`) in a private chat.
+    fn push_file(&self, chat_id: i64, kind: &str, file: TelegramFile, bytes: &[u8]) {
+        let update_id = self.next_id();
+        self.files
+            .lock()
+            .unwrap()
+            .insert(file.file_id.clone(), bytes.to_vec());
+        let mut message = text_message(
+            update_id,
+            Chat {
+                id: chat_id,
+                kind: "private".to_owned(),
+                username: Some("owner".to_owned()),
+                first_name: None,
+            },
+            None,
+        );
+        match kind {
+            "voice" => message.voice = Some(file),
+            _ => message.document = Some(file),
+        }
+        self.updates.lock().unwrap().push_back(Update {
+            update_id,
+            message: Some(message),
+            callback_query: None,
         });
     }
 
@@ -129,6 +174,17 @@ impl TelegramApi for FakeTelegram {
         })
     }
 
+    fn download_file<'a>(&'a self, file_id: &'a str) -> TelegramFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            self.files
+                .lock()
+                .unwrap()
+                .get(file_id)
+                .cloned()
+                .ok_or_else(|| TelegramError::Api("no such file".to_owned()))
+        })
+    }
+
     fn answer_callback<'a>(
         &'a self,
         _callback_id: &'a str,
@@ -150,6 +206,7 @@ struct Harness {
     state: Arc<BotState>,
     extractor: Arc<ScriptedChatModel>,
     agent: Arc<ScriptedChatModel>,
+    transcriber: Arc<ScriptedTranscriber>,
     _directory: tempfile::TempDir,
 }
 
@@ -224,6 +281,8 @@ impl Harness {
                 Arc::new(ScriptedChatModel::new("judge", [])),
             )))
             .with_embedder(Arc::new(HashingEmbedder::new(512)));
+        let transcriber = Arc::new(ScriptedTranscriber::default());
+        let router = router.with_transcriber(transcriber.clone());
         // Secrets reach a real server through the admin API (sealed); the test
         // builds the same webhook channel directly.
         let webhook: Arc<dyn DeliveryChannel> = Arc::new(
@@ -274,6 +333,7 @@ impl Harness {
             state,
             extractor,
             agent,
+            transcriber,
             _directory: directory,
         }
     }
@@ -1063,4 +1123,104 @@ async fn the_bot_answers_with_its_own_model_set_on_its_page() {
         .await
         .unwrap();
     assert_eq!(removed.status(), 204);
+}
+
+#[tokio::test]
+async fn voice_messages_and_files_go_to_mnemosyne() {
+    let harness = Harness::start().await;
+    let file = |id: &str, name: Option<&str>, mime: &str, size: u64| TelegramFile {
+        file_id: id.to_owned(),
+        file_name: name.map(str::to_owned),
+        mime_type: Some(mime.to_owned()),
+        file_size: Some(size),
+    };
+
+    // Not paired: nothing is fetched.
+    harness.telegram.push_file(
+        OWNER_CHAT,
+        "voice",
+        file("v0", None, "audio/ogg", 10),
+        b"OggS",
+    );
+    harness.bot.poll_once(0).await.unwrap();
+    assert!(harness.telegram.take_sent()[0].text.contains("not linked"));
+    harness.link(OWNER_CHAT).await;
+
+    // A voice message: the chat hears the transcript, then what was found.
+    harness
+        .transcriber
+        .push_transcript("Note that Aram sends the deck by Friday.");
+    harness.extractor.push_answer(
+        json!({ "items": [{
+            "entry_type": "commitment",
+            "title": "Aram sends the deck",
+            "body": "Aram sends the deck by Friday.",
+            "attribution": "stated-by-other",
+            "speaker": null,
+            "quotes": ["Aram sends the deck by Friday."],
+            "due": null,
+            "stale_after": null,
+            "confidence": 0.9
+        }]})
+        .to_string(),
+    );
+    harness.telegram.push_file(
+        OWNER_CHAT,
+        "voice",
+        file("v1", None, "audio/ogg", 10),
+        b"OggS voice",
+    );
+    harness.bot.poll_once(0).await.unwrap();
+    let answers = harness.telegram.take_sent();
+    assert_eq!(
+        answers[0].text, "Heard:\nNote that Aram sends the deck by Friday.",
+        "{answers:?}"
+    );
+    assert!(answers[1].text.starts_with("Reading what you said"));
+    let heard = harness.transcriber.heard();
+    assert_eq!(heard[0].bytes, b"OggS voice");
+    assert!(heard[0].file_name.ends_with(".ogg"), "{heard:?}");
+    harness.service.process_ingest_queue().await.unwrap();
+    harness.bot.poll_once(0).await.unwrap();
+    let answers = harness.telegram.take_sent();
+    assert!(
+        answers[0].text.contains("Aram sends the deck"),
+        "{answers:?}"
+    );
+
+    // A document is read by the server; what it cannot read is refused.
+    harness.extractor.push_answer(r#"{"items": []}"#.to_owned());
+    harness.telegram.push_file(
+        OWNER_CHAT,
+        "document",
+        file("d1", Some("plan.md"), "text/markdown", 20),
+        b"# Plan\nShip Atlas.",
+    );
+    harness.bot.poll_once(0).await.unwrap();
+    let answers = harness.telegram.take_sent();
+    assert!(answers[0].text.starts_with("Reading it"), "{answers:?}");
+    harness.telegram.push_file(
+        OWNER_CHAT,
+        "document",
+        file("d2", Some("photo.jpg"), "image/jpeg", 4),
+        b"\xFF\xD8\xFF\x00",
+    );
+    harness.bot.poll_once(0).await.unwrap();
+    let answers = harness.telegram.take_sent();
+    assert!(
+        answers[0]
+            .text
+            .starts_with("Mnemosyne cannot use `photo.jpg`"),
+        "{answers:?}"
+    );
+
+    // Larger than Telegram lets bots download.
+    harness.telegram.push_file(
+        OWNER_CHAT,
+        "document",
+        file("d3", Some("film.mkv"), "video/x-matroska", 30 * 1024 * 1024),
+        b"",
+    );
+    harness.bot.poll_once(0).await.unwrap();
+    assert!(harness.telegram.take_sent()[0].text.contains("20 MB"));
 }

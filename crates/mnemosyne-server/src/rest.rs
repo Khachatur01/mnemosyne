@@ -96,6 +96,18 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
         .route("/v1/inbox/review", post(handle_review_inbox))
         .route("/v1/inbox/merge-draft", post(handle_draft_merge))
         .route("/v1/ingest", post(handle_ingest))
+        .route(
+            "/v1/ingest/file",
+            post(handle_ingest_file).layer(axum::extract::DefaultBodyLimit::max(
+                crate::service::MAX_FILE_BYTES + 1,
+            )),
+        )
+        .route(
+            "/v1/transcribe",
+            post(handle_transcribe).layer(axum::extract::DefaultBodyLimit::max(
+                crate::service::MAX_FILE_BYTES + 1,
+            )),
+        )
         .route("/v1/ingest/jobs", get(handle_ingest_jobs))
         .route(
             "/v1/ingest/jobs/{job_id}",
@@ -216,6 +228,47 @@ async fn handle_ingest(
     let token = extract_bearer_token(&headers);
     let job = service.ingest(token, request).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// The body's media type, unless it says nothing.
+fn media_type_of(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .filter(|media_type| media_type != "application/octet-stream")
+}
+
+/// Any file as the body; the query says its name and where it came from.
+async fn handle_ingest_file(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiQuery(params): ApiQuery<crate::service::IngestFileParams>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<crate::service::IngestFileResponse>), ServerError> {
+    let token = extract_bearer_token(&headers);
+    let upload = crate::service::FileUpload {
+        file_name: params.file_name.clone(),
+        media_type: media_type_of(&headers),
+        bytes: body.to_vec(),
+    };
+    let response = service.ingest_file(token, params, upload).await?;
+    Ok((StatusCode::ACCEPTED, Json(response)))
+}
+
+async fn handle_transcribe(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiQuery(params): ApiQuery<crate::service::TranscribeParams>,
+    body: Bytes,
+) -> Result<Json<crate::service::TranscribeResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let upload = crate::service::FileUpload {
+        file_name: params.file_name,
+        media_type: media_type_of(&headers),
+        bytes: body.to_vec(),
+    };
+    Ok(Json(service.transcribe(token, upload).await?))
 }
 
 async fn handle_ingest_jobs(

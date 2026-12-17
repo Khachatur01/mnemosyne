@@ -7,6 +7,7 @@ use crate::adapter::{Adapter, AdapterDescriptor, Requirement};
 use crate::config::{ProviderConfig, ReasoningEffort, TaskRoute};
 use crate::error::LlmError;
 use crate::http::{JsonTransport, join_url};
+use crate::model::{AudioInput, Transcript, TranscriptionModel};
 use crate::model::{
     ChatModel, ChatRequest, ChatResponse, ConversationMessage, ConversationReply,
     ConversationRequest, EmbeddingModel, LlmFuture, ToolCall,
@@ -18,9 +19,10 @@ const EMBEDDING_BATCH_SIZE: usize = 32;
 static DESCRIPTOR: AdapterDescriptor = AdapterDescriptor {
     id: "openai-compatible",
     label: "OpenAI-compatible server",
-    description: "Any server with `/chat/completions` and `/embeddings`: hosted APIs or local ones such as Ollama, vLLM and llama.cpp. The base URL includes the API prefix, such as `http://127.0.0.1:11434/v1`.",
+    description: "Any server with `/chat/completions`, `/embeddings` or `/audio/transcriptions`: hosted APIs or local ones such as Ollama, vLLM, llama.cpp and whisper.cpp. The base URL includes the API prefix, such as `http://127.0.0.1:11434/v1`.",
     serves_chat: true,
     serves_embeddings: true,
+    serves_transcription: true,
     base_url: Requirement::Required,
     default_base_url: None,
     api_key: Requirement::Optional,
@@ -50,6 +52,18 @@ impl Adapter for OpenAiCompatibleAdapter {
             provider,
             route,
         )?))
+    }
+
+    fn transcription_model(
+        &self,
+        provider_name: &str,
+        provider: &ProviderConfig,
+        route: &TaskRoute,
+    ) -> Result<Arc<dyn TranscriptionModel>, LlmError> {
+        Ok(Arc::new(OpenAiCompatibleTranscriber {
+            endpoint: OpenAiEndpoint::new(provider_name, provider)?,
+            model: route.model.clone(),
+        }))
     }
 
     fn embedding_model(
@@ -409,6 +423,56 @@ impl EmbeddingModel for OpenAiCompatibleEmbedder {
                 vectors.extend(indexed.into_iter().map(|(_, vector)| vector));
             }
             Ok(vectors)
+        })
+    }
+}
+
+/// Speech to text through `/audio/transcriptions` (OpenAI, Groq,
+/// whisper.cpp's server, speaches).
+pub struct OpenAiCompatibleTranscriber {
+    endpoint: OpenAiEndpoint,
+    model: String,
+}
+
+impl TranscriptionModel for OpenAiCompatibleTranscriber {
+    fn describe(&self) -> String {
+        format!("{}/{}", self.endpoint.transport.provider_name, self.model)
+    }
+
+    fn transcribe<'a>(&'a self, audio: &'a AudioInput) -> LlmFuture<'a, Transcript> {
+        Box::pin(async move {
+            let transport = &self.endpoint.transport;
+            // The form sets its own content type.
+            let mut headers = self.endpoint.headers.clone();
+            headers.remove(CONTENT_TYPE);
+            let form = || {
+                let file = reqwest::multipart::Part::bytes(audio.bytes.clone())
+                    .file_name(audio.file_name.clone())
+                    .mime_str(&audio.media_type)
+                    .map_err(|error| {
+                        LlmError::Config(format!("media type `{}`: {error}", audio.media_type))
+                    })?;
+                Ok(reqwest::multipart::Form::new()
+                    .part("file", file)
+                    .text("model", self.model.clone())
+                    .text("response_format", "json"))
+            };
+            let response = transport
+                .post_multipart(
+                    &join_url(&self.endpoint.base_url, "audio/transcriptions"),
+                    &headers,
+                    form,
+                )
+                .await?;
+            let text = response
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| transport.invalid_response("missing `text`"))?;
+            Ok(Transcript {
+                text: text.trim().to_owned(),
+                provider: transport.provider_name.clone(),
+                model: self.model.clone(),
+            })
         })
     }
 }

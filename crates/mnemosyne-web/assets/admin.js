@@ -21,7 +21,27 @@ const TASK_HINTS = {
   chat: "Reads text: extracts entries from ingested sources, checks proposals for duplicates and contradictions, and drafts merged text.",
   agent: "Conversations with tools: the assistant in the web app and the Telegram bot. Leave empty to use the chat models.",
   embed: "Vectors for search by meaning and near-duplicate detection. Changing it re-indexes the vault.",
+  transcribe:
+    "Speech to text: voice messages and audio files sent to the Telegram bot, the Ingest page or `ingest_file`. Any OpenAI-compatible `/audio/transcriptions` server: OpenAI or Groq (`whisper-1`, `whisper-large-v3`), or locally whisper.cpp's `whisper-server` or speaches.",
 };
+
+/** What a provider's adapter must offer to serve a task, and how to say so. */
+const TASK_CAPABILITIES = {
+  chat: ["serves_chat", "serves chat"],
+  agent: ["serves_chat", "serves chat"],
+  embed: ["serves_embeddings", "makes embeddings"],
+  transcribe: ["serves_transcription", "transcribes speech"],
+};
+
+/** The adapter capability a task needs; unknown tasks are taken as chat. */
+function taskCapability(task) {
+  return TASK_CAPABILITIES[task] || TASK_CAPABILITIES.chat;
+}
+
+/** Whether a task's routes take the chat options (longest answer, reasoning effort). */
+function takesChatOptions(task) {
+  return taskCapability(task)[0] === "serves_chat";
+}
 
 // ---------------------------------------------------------------------------
 // Plumbing
@@ -319,7 +339,7 @@ function providerModels(name) {
   return providerModelLists.get(name);
 }
 
-/** A task's routes in order, whether stored as a list (chat tasks) or one route (`embed`). */
+/** A task's routes in order, whether stored as a list (chat, agent, transcribe) or one route (`embed`). */
 function taskRoutes(overview, task) {
   const stored = overview.settings.llm.tasks[task];
   if (!stored) {
@@ -380,8 +400,10 @@ function routeEditor(overview, task, capable, route) {
     modelHint.textContent = "";
     try {
       const listed = await providerModels(name);
-      // Embedding models first for the embed task; providers list both kinds.
-      const models = isEmbed ? [...listed].sort((a, b) => Number(/embed/i.test(b)) - Number(/embed/i.test(a))) : listed;
+      // Embedding models first for the embed task and speech models first
+      // for transcribe; providers list every kind together.
+      const preferred = isEmbed ? /embed/i : task === "transcribe" ? /whisper/i : null;
+      const models = preferred ? [...listed].sort((a, b) => Number(preferred.test(b)) - Number(preferred.test(a))) : listed;
       offer(models, models.length ? `${name} offers ${models.length} model${models.length === 1 ? "" : "s"}.` : `${name} listed no models; type one under Other.`);
     } catch (error) {
       offer([], `Could not ask ${name} for its models (${error.message}); type one under Other.`);
@@ -390,8 +412,8 @@ function routeEditor(overview, task, capable, route) {
   const sync = () => {
     const descriptor = adapterById(overview, overview.settings.llm.providers[provider.value].adapter);
     fillModels(provider.value);
-    maxTokensLabel.hidden = isEmbed || !descriptor.max_output_tokens;
-    effortLabel.hidden = isEmbed || !descriptor.reasoning_effort;
+    maxTokensLabel.hidden = !takesChatOptions(task) || !descriptor.max_output_tokens;
+    effortLabel.hidden = !takesChatOptions(task) || !descriptor.reasoning_effort;
     dimensionsLabel.hidden = !isEmbed || !descriptor.dimensions;
     advanced.hidden = maxTokensLabel.hidden && effortLabel.hidden && dimensionsLabel.hidden;
   };
@@ -427,14 +449,15 @@ function routeEditor(overview, task, capable, route) {
   };
 }
 
-/** A task's models in order, only from providers that can serve it. Chat
- *  routes take fallbacks; embedding routes take one model. */
+/** A task's models in order, only from providers that can serve it. Chat and
+ *  transcription routes take fallbacks; embedding routes take one model. */
 function routeRow(overview, task) {
   const routes = taskRoutes(overview, task);
   const isEmbed = task === "embed";
+  const [capability, capabilityText] = taskCapability(task);
   const capable = Object.entries(overview.settings.llm.providers).filter(([, provider]) => {
     const descriptor = adapterById(overview, provider.adapter);
-    return descriptor && (isEmbed ? descriptor.serves_embeddings : descriptor.serves_chat);
+    return descriptor && Boolean(descriptor[capability]);
   });
   const routed = routes.map((route) => `${route.provider} · ${route.model}`);
   const heading = element(
@@ -446,8 +469,12 @@ function routeRow(overview, task) {
     routed.length > 1 ? badge(`+${routed.length - 1} fallback${routed.length > 2 ? "s" : ""}`) : null,
   );
   const hint = element("p", { class: "hint" }, TASK_HINTS[task] || "");
+  const unroutedNote =
+    !routed.length && task === "transcribe"
+      ? element("p", { class: "hint" }, "Not routed: audio files and voice notes are refused until a model is listed here.")
+      : null;
   if (!capable.length) {
-    return element("article", { class: "card" }, heading, hint, element("p", { class: "hint" }, `No provider can serve this task yet; add one that ${isEmbed ? "makes embeddings" : "serves chat"}.`));
+    return element("article", { class: "card" }, heading, hint, unroutedNote, element("p", { class: "hint" }, `No provider can serve this task yet; add one that ${capabilityText}.`));
   }
 
   const list = element("ol", { class: "route-list" });
@@ -501,12 +528,13 @@ function routeRow(overview, task) {
     { class: "card" },
     heading,
     hint,
+    unroutedNote,
     element(
       "p",
       { class: "hint" },
       isEmbed
         ? "One model: vectors from different models cannot be compared, so there is no fallback."
-        : `Models are tried in order: when one fails (down, an error, a refusal, an answer cut short), the next one answers. ${task === "agent" ? "No models: the chat models answer." : "No models leaves the task unavailable."}`,
+        : `Models are tried in order: when one fails (down, an error, a refusal, an answer cut short), the next one answers. ${task === "agent" ? "No models: the chat models answer." : task === "transcribe" ? "No models: audio files are refused." : "No models leaves the task unavailable."}`,
     ),
     actionForm(
       { class: "stack" },

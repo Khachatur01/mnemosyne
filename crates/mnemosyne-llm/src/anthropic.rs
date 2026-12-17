@@ -24,6 +24,7 @@ static DESCRIPTOR: AdapterDescriptor = AdapterDescriptor {
     description: "Claude models through the Messages API. Needs an API key.",
     serves_chat: true,
     serves_embeddings: false,
+    serves_transcription: false,
     base_url: Requirement::Optional,
     default_base_url: Some(DEFAULT_ANTHROPIC_BASE_URL),
     api_key: Requirement::Required,

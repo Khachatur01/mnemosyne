@@ -51,8 +51,9 @@ flowchart LR
 | Ingestion pipeline | normalize → extract (LLM) → dedupe → conflict-check → inbox |
 | Index | Full-text, embeddings, backlink graph, rebuilt from the repos at any time |
 | Scheduler | Pollers, commitment reminders, `stale_after` sweeps, digests |
-| LLM router | Config maps three routes (`chat`, `agent` and `embed`) to local or cloud models; chat models also hold conversations with tool calls |
+| LLM router | Config maps four routes (`chat`, `agent`, `embed` and `transcribe`) to local or cloud models; chat models also hold conversations with tool calls |
 | Assistant | `POST /v1/converse`: a stateless tool loop on the `agent` model over a read-and-propose subset of the MCP tools (no direct edits or administration); clients send the conversation |
+| Files and speech | `POST /v1/ingest/file` takes any file and decides: text, Markdown and chat JSON as they are, PDF and DOCX for their text (`mnemosyne_ingest::files`), audio through the `transcribe` route (an OpenAI-compatible `/audio/transcriptions` adapter), anything else refused; the text then goes through ingest as usual |
 
 ## 3. Storage & hybrid model
 - **Canonical storage:** OKF in git (one repository, the vault at `<state-dir>/vault`, outside this project), with a Turso (embedded, SQLite-compatible) index alongside.

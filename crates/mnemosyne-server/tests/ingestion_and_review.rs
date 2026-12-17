@@ -8,7 +8,9 @@ use mnemosyne_cli::{
     CliReviewInboxRequest, CliSourceFormat, CliWriteInboxRequest, MnemosyneRestClient,
 };
 use mnemosyne_ingest::IngestSettings;
-use mnemosyne_llm::{HashingEmbedder, ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge};
+use mnemosyne_llm::{
+    HashingEmbedder, ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge, ScriptedTranscriber,
+};
 use mnemosyne_okf::{Document, Frontmatter};
 use mnemosyne_server::{MnemosyneService, ServerConfig, build_router};
 use mnemosyne_store::{Committer, EntryPath, Vault};
@@ -22,6 +24,7 @@ struct TestServer {
     service: Arc<MnemosyneService>,
     extractor: Arc<ScriptedChatModel>,
     judge: Arc<ScriptedChatModel>,
+    transcriber: Arc<ScriptedTranscriber>,
     _directory: tempfile::TempDir,
 }
 
@@ -79,6 +82,8 @@ async fn start() -> TestServer {
             judge.clone(),
         )))
         .with_embedder(Arc::new(HashingEmbedder::new(512)));
+    let transcriber = Arc::new(ScriptedTranscriber::default());
+    let router = router.with_transcriber(transcriber.clone());
     let service = Arc::new(
         MnemosyneService::from_config_with_models(&config, router)
             .await
@@ -94,6 +99,7 @@ async fn start() -> TestServer {
         service,
         extractor,
         judge,
+        transcriber,
         _directory: directory,
     }
 }
@@ -514,4 +520,149 @@ async fn the_chat_model_drafts_a_merge_that_the_reviewer_applies() {
     owner.review_inbox(&merge).await.unwrap();
     let atlas = owner.read_entry("projects/atlas.md").await.unwrap();
     assert_eq!(atlas.body, draft.body);
+}
+
+#[tokio::test]
+async fn any_file_is_read_transcribed_or_refused_by_the_server() {
+    use mnemosyne_cli::CliFile;
+
+    let server = start().await;
+    let owner = MnemosyneRestClient::new(&server.base_url, OWNER_TOKEN).unwrap();
+    let file = |name: &str, media_type: Option<&str>, bytes: &[u8]| CliFile {
+        file_name: name.to_owned(),
+        media_type: media_type.map(str::to_owned),
+        bytes: bytes.to_vec(),
+    };
+
+    // A voice note: transcribed, then extracted like any text.
+    server
+        .transcriber
+        .push_transcript("Remind me that Aram sends the deck by Friday.");
+    let voice = owner
+        .ingest_file(
+            file("file_7.oga", Some("audio/ogg"), b"OggS voice"),
+            Some("telegram"),
+            Some("chat-1/message-7"),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(voice.read_as, "audio");
+    assert_eq!(
+        voice.transcript.as_deref(),
+        Some("Remind me that Aram sends the deck by Friday.")
+    );
+    assert_eq!(
+        voice.transcribed_by.as_deref(),
+        Some("scripted/transcriber")
+    );
+    let heard = server.transcriber.heard();
+    assert_eq!(heard[0].file_name, "file_7.ogg");
+    assert_eq!(heard[0].bytes, b"OggS voice");
+    server.extractor.push_answer(
+        json!({ "items": [{
+            "entry_type": "commitment",
+            "title": "Aram sends the deck",
+            "body": "Aram sends the deck by Friday.",
+            "attribution": "stated-by-other",
+            "speaker": null,
+            "quotes": ["Aram sends the deck by Friday."],
+            "due": null,
+            "stale_after": null,
+            "confidence": 0.9
+        }]})
+        .to_string(),
+    );
+    server.service.process_ingest_queue().await.unwrap();
+    let job = owner.ingest_job(&voice.job.job_id).await.unwrap();
+    assert_eq!(job.report.unwrap().proposed.len(), 1, "from the transcript");
+    let inbox = owner.list_inbox(CliPage::default()).await.unwrap();
+    let proposal = inbox
+        .items
+        .iter()
+        .find(|item| item.path == "inbox/aram-sends-the-deck.md")
+        .unwrap();
+    assert!(
+        proposal
+            .sources
+            .contains(&"telegram:chat-1/message-7".to_owned())
+    );
+
+    // Text is read as it is; Markdown by its extension.
+    let notes = owner
+        .ingest_file(
+            file("plan.md", None, b"# Plan\nShip Atlas."),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes.read_as, "markdown");
+    assert!(notes.transcript.is_none());
+
+    // What the server cannot read is refused with the reason.
+    let refused = owner
+        .ingest_file(
+            file("photo.jpg", Some("image/jpeg"), b"\xFF\xD8\xFF\x00"),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.http_status(), Some(415));
+    assert!(refused.to_string().contains("image/jpeg"), "{refused}");
+
+    // Transcription alone; text is not audio.
+    server.transcriber.push_transcript("Hello there.");
+    let transcript = owner
+        .transcribe(file("memo.mp3", None, b"ID3 memo"))
+        .await
+        .unwrap();
+    assert_eq!(transcript.text, "Hello there.");
+    let not_audio = owner
+        .transcribe(file("notes.txt", None, b"plain"))
+        .await
+        .unwrap_err();
+    assert_eq!(not_audio.http_status(), Some(415));
+
+    // Too large files are refused before anything is read.
+    let huge = owner
+        .ingest_file(
+            file(
+                "huge.txt",
+                None,
+                &vec![b'a'; mnemosyne_server::MAX_FILE_BYTES + 1],
+            ),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(huge.http_status(), Some(413));
+
+    // MCP takes the file base64-encoded.
+    let reply: Value = reqwest::Client::new()
+        .post(format!("{}/mcp", server.base_url))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "ingest_file", "arguments": {
+                "file_name": "note.txt",
+                "content_base64": "VGhlIHN0YW5kdXAgbW92ZXMgdG8gVHVlc2RheS4="
+            } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let result = &reply["result"]["structuredContent"];
+    assert_eq!(result["read_as"], "text", "{reply}");
+    assert_eq!(result["job"]["state"], "queued");
 }

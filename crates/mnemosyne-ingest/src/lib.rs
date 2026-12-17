@@ -6,6 +6,7 @@
 
 mod embedding;
 mod error;
+pub mod files;
 pub mod inbox;
 mod normalize;
 mod pipeline;

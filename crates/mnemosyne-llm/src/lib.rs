@@ -30,9 +30,12 @@ pub use error::LlmError;
 pub use hashing::{DEFAULT_HASHING_DIMENSIONS, HashingEmbedder};
 pub use http::CONNECT_TIMEOUT_SECONDS;
 pub use model::{
-    ChatModel, ChatRequest, ChatResponse, ConversationMessage, ConversationReply,
+    AudioInput, ChatModel, ChatRequest, ChatResponse, ConversationMessage, ConversationReply,
     ConversationRequest, EmbeddingModel, LlmFuture, LlmTask, ToolCall, ToolResult, ToolSpec,
+    Transcript, TranscriptionModel,
 };
-pub use openai_compatible::{OpenAiCompatibleChatModel, OpenAiCompatibleEmbedder};
+pub use openai_compatible::{
+    OpenAiCompatibleChatModel, OpenAiCompatibleEmbedder, OpenAiCompatibleTranscriber,
+};
 pub use router::ModelRouter;
-pub use scripted::{ScriptedChatModel, ScriptedReaderAndJudge};
+pub use scripted::{ScriptedChatModel, ScriptedReaderAndJudge, ScriptedTranscriber};

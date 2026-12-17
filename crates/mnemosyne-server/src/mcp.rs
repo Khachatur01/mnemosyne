@@ -425,6 +425,58 @@ async fn handle_tool_call(
             let job = service.ingest(raw_token, request).await?;
             Ok(serde_json::to_value(job).expect("serializable IngestJobView"))
         }
+        "ingest_file" | "transcribe" => {
+            let name = parsed.name.as_str();
+            let mut arguments = parsed.arguments;
+            let fields = arguments.as_object_mut().ok_or_else(|| {
+                McpCallFailure::InvalidParams(format!("`{name}` takes an object"))
+            })?;
+            let content = match fields.remove("content_base64") {
+                Some(Value::String(encoded)) => {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded.trim())
+                        .map_err(|error| {
+                            McpCallFailure::InvalidParams(format!("`content_base64`: {error}"))
+                        })?
+                }
+                _ => {
+                    return Err(McpCallFailure::InvalidParams(
+                        "`content_base64` holds the file, base64-encoded".to_owned(),
+                    ));
+                }
+            };
+            let media_type = match fields.remove("media_type") {
+                Some(Value::String(media_type)) => Some(media_type),
+                None | Some(Value::Null) => None,
+                Some(_) => {
+                    return Err(McpCallFailure::InvalidParams(
+                        "`media_type` is a string".to_owned(),
+                    ));
+                }
+            };
+            if name == "transcribe" {
+                let params: crate::service::TranscribeParams = body(name, arguments)?;
+                let upload = crate::service::FileUpload {
+                    file_name: params.file_name,
+                    media_type,
+                    bytes: content,
+                };
+                let response = service.transcribe(raw_token, upload).await?;
+                return Ok(serde_json::to_value(response).expect("serializable transcript"));
+            }
+            fields
+                .entry("source_kind")
+                .or_insert_with(|| Value::String("mcp".to_owned()));
+            let params: crate::service::IngestFileParams = body(name, arguments)?;
+            let upload = crate::service::FileUpload {
+                file_name: params.file_name.clone(),
+                media_type,
+                bytes: content,
+            };
+            let response = service.ingest_file(raw_token, params, upload).await?;
+            Ok(serde_json::to_value(response).expect("serializable file response"))
+        }
         "ingest_jobs" => {
             let query: crate::api_types::IngestJobsQuery = serde_json::from_value(parsed.arguments)
                 .map_err(|error| {
@@ -818,6 +870,36 @@ pub(crate) fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "ingest_file",
+            "description": "Queue any file for extraction into the review inbox, like `ingest`: text, Markdown and chat JSON are read as they are, PDF and DOCX for their text, and audio (voice notes, recordings) is transcribed first with the `transcribe` model route; other files are refused with the reason. At most 25 MiB. Answers with what the file was read as, the transcript for audio, and the job; follow it with `ingest_job`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file_name": { "type": "string", "description": "The file's name; its extension says what it is." },
+                    "content_base64": { "type": "string", "description": "The file, base64-encoded." },
+                    "media_type": { "type": "string", "description": "Its media type, if known (such as `audio/ogg`)." },
+                    "source_kind": { "type": "string", "description": "Kind of source (default `mcp`)." },
+                    "source_reference": { "type": "string", "description": "Stable locator (default: the file name)." },
+                    "captured_at": { "type": "string", "format": "date-time" },
+                    "force": { "type": "boolean", "default": false }
+                },
+                "required": ["file_name", "content_base64"]
+            }
+        },
+        {
+            "name": "transcribe",
+            "description": "What is said in an audio file, with the `transcribe` model route. Nothing is stored.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file_name": { "type": "string" },
+                    "content_base64": { "type": "string", "description": "The audio, base64-encoded (at most 25 MiB)." },
+                    "media_type": { "type": "string" }
+                },
+                "required": ["file_name", "content_base64"]
+            }
+        },
+        {
             "name": "list_commitments",
             "description": "List open commitment entries (soonest due first); done, inbox and archived ones only on request.",
             "inputSchema": {
@@ -997,7 +1079,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "administer",
-            "description": "Make one change; it takes effect at once, without a restart. `action` picks the change and the other fields are its arguments:\n- put_model_provider {name, adapter, base_url?, timeout_seconds? | no_timeout?: true (wait as long as the model needs), max_retries?, api_key?: {\"set\": \"...\"} | \"clear\", options?: {key: bool}}: `admin_overview` lists the adapters (catalog.adapters) and what each takes; settings an adapter does not take are refused. remove_model_provider {name}.\n- route_task {task: chat|embed, routes: [{provider, model, max_output_tokens?, reasoning_effort?: low|medium|high|max, dimensions?}, ...]}: models in the order to try them; later ones answer when earlier ones fail. `embed` takes at most one; an empty list unroutes. Options the provider's adapter does not support are refused.\n- put_channel {name, kind: log|webhook, url?, timeout_seconds?, bearer_token?: {\"set\": \"...\"} | \"clear\"}; remove_channel {name}.\n- set_reminder_schedule {tick_seconds?, max_attempts?, max_delivery_age_hours?}.\n- set_ingest_settings {settings: {max_part_chars, max_parts, max_source_bytes, duplicate_similarity, related_similarity, max_neighbors, min_confidence}}.\n- set_committer {name, email}.\n- set_owner_names {names[]}: the names the owner goes by, so extraction knows who \"I\" is.\n- set_instructions {task: assistant|extraction, text?}: the owner's own instructions (at most 8000 characters), added after the built-in prompt (admin_overview's catalog.builtin_prompts); without `text` they are cleared.\n- put_entry_type {name, folder, description, due_dates?, extractable?}; remove_entry_type {name}: entry types, all editable and removable (not the last one). `due_dates` gives entries due dates, completion and reminders; `extractable` (default true) lets extraction propose the type.",
+            "description": "Make one change; it takes effect at once, without a restart. `action` picks the change and the other fields are its arguments:\n- put_model_provider {name, adapter, base_url?, timeout_seconds? | no_timeout?: true (wait as long as the model needs), max_retries?, api_key?: {\"set\": \"...\"} | \"clear\", options?: {key: bool}}: `admin_overview` lists the adapters (catalog.adapters) and what each takes; settings an adapter does not take are refused. remove_model_provider {name}.\n- route_task {task: chat|agent|embed|transcribe, routes: [{provider, model, max_output_tokens?, reasoning_effort?: low|medium|high|max, dimensions?}, ...]}: models in the order to try them; later ones answer when earlier ones fail. `embed` takes at most one; `transcribe` (speech to text) takes models of adapters that transcribe; an empty list unroutes. Options the provider's adapter does not support are refused.\n- put_channel {name, kind: log|webhook, url?, timeout_seconds?, bearer_token?: {\"set\": \"...\"} | \"clear\"}; remove_channel {name}.\n- set_reminder_schedule {tick_seconds?, max_attempts?, max_delivery_age_hours?}.\n- set_ingest_settings {settings: {max_part_chars, max_parts, max_source_bytes, duplicate_similarity, related_similarity, max_neighbors, min_confidence}}.\n- set_committer {name, email}.\n- set_owner_names {names[]}: the names the owner goes by, so extraction knows who \"I\" is.\n- set_instructions {task: assistant|extraction, text?}: the owner's own instructions (at most 8000 characters), added after the built-in prompt (admin_overview's catalog.builtin_prompts); without `text` they are cleared.\n- put_entry_type {name, folder, description, due_dates?, extractable?}; remove_entry_type {name}: entry types, all editable and removable (not the last one). `due_dates` gives entries due dates, completion and reminders; `extractable` (default true) lets extraction propose the type.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

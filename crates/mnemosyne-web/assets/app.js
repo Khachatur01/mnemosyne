@@ -340,16 +340,33 @@ class ApiError extends Error {
   }
 }
 
-async function api(method, path, body) {
+function apiHeaders() {
   const headers = { Accept: "application/json" };
   if (state.token) {
     headers.Authorization = `Bearer ${state.token}`;
   }
+  return headers;
+}
+
+async function api(method, path, body) {
+  const headers = apiHeaders();
   const init = { method, headers, cache: "no-store", credentials: "omit" };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
+  return apiSend(path, init);
+}
+
+/** POSTs a file's bytes as they are, with its media type (or
+ *  `application/octet-stream` when the browser knows none). */
+async function apiUpload(path, file) {
+  const headers = apiHeaders();
+  headers["Content-Type"] = file.type || "application/octet-stream";
+  return apiSend(path, { method: "POST", headers, body: file, cache: "no-store", credentials: "omit" });
+}
+
+async function apiSend(path, init) {
   let response;
   try {
     response = await fetch(`api${path}`, init);
@@ -2160,33 +2177,64 @@ function ingestReport(report) {
   return element("div", { class: "card" }, parts);
 }
 
+/** The largest file the server reads. */
+const MAX_INGEST_FILE_BYTES = 25 * 1024 * 1024;
+/** File names the server takes as audio (transcribed with the `transcribe` route). */
+const AUDIO_FILE_NAME = /\.(ogg|oga|opus|mp3|m4a|wav|webm|flac|aac|mp4)$/i;
+/** How the server read a file (`read_as`). */
+const FILE_READ_AS = {
+  text: "plain text",
+  markdown: "Markdown",
+  chat_json: "a chat transcript (JSON)",
+  pdf: "PDF (text pulled out)",
+  docx: "DOCX (text pulled out)",
+  audio: "audio (transcribed)",
+};
+/** Transcripts longer than this are folded away. */
+const SHORT_TRANSCRIPT_CHARACTERS = 400;
+
+function formatFileSize(bytes) {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function isAudioFile(file) {
+  return AUDIO_FILE_NAME.test(file.name) || /^audio\//i.test(file.type || "");
+}
+
+/** What the server made of an uploaded file: how it was read and, for audio, what was heard. */
+function fileReadSummary(response) {
+  const parts = [
+    element(
+      "div",
+      { class: "meta" },
+      element("span", null, `Read as ${FILE_READ_AS[response.read_as] || response.read_as}`),
+      response.transcribed_by ? element("span", null, "transcribed by ", element("span", { class: "path" }, response.transcribed_by)) : null,
+    ),
+  ];
+  if (typeof response.transcript === "string") {
+    const text = response.transcript.trim() ? response.transcript : "(nothing was heard)";
+    const body = element("p", { class: "transcript" }, text);
+    parts.push(text.length > SHORT_TRANSCRIPT_CHARACTERS ? details("Transcript", false, body) : body);
+  }
+  return parts;
+}
+
 function ingestView() {
   const formats = [
     ["text", "Plain text"],
     ["markdown", "Markdown"],
     ["chat-json", "Chat transcript (JSON)"],
   ];
-  const formatForName = (name) => {
-    if (/\.json$/i.test(name)) {
-      return "chat-json";
-    }
-    return /\.(md|markdown)$/i.test(name) ? "markdown" : "text";
-  };
-  const fileInput = element("input", {
-    type: "file",
-    multiple: true,
-    accept: ".txt,.md,.markdown,.json,text/*,application/json",
-  });
+  const fileInput = element("input", { type: "file", multiple: true });
   const fileList = element("ul", { class: "plain" });
-  // Each chosen file with the format it will be read as (changeable).
+  // Each chosen file, with the reason it will not be sent when it is too large.
   let chosenFiles = [];
   const renderFiles = () => {
     fileList.replaceChildren(
       ...chosenFiles.map((chosen, index) => {
-        const formatSelect = select(formats, chosen.format, { "aria-label": `Format of ${chosen.file.name}` });
-        formatSelect.addEventListener("change", () => {
-          chosenFiles[index].format = formatSelect.value;
-        });
         const remove = element("button", { type: "button", class: "small", "aria-label": `Remove ${chosen.file.name}` }, "×");
         remove.addEventListener("click", () => {
           chosenFiles.splice(index, 1);
@@ -2195,8 +2243,9 @@ function ingestView() {
         return element(
           "li",
           { class: "row-inline" },
-          element("span", { class: "path" }, `${chosen.file.name} (${Math.max(1, Math.round(chosen.file.size / 1024))} KB)`),
-          formatSelect,
+          element("span", { class: "path" }, `${chosen.file.name} (${formatFileSize(chosen.file.size)})`),
+          chosen.refusal ? badge("skipped", "danger") : null,
+          chosen.refusal ? element("span", { class: "hint" }, chosen.refusal) : null,
           remove,
         );
       }),
@@ -2205,7 +2254,11 @@ function ingestView() {
   fileInput.addEventListener("change", () => {
     for (const file of fileInput.files) {
       if (!chosenFiles.some((chosen) => chosen.file.name === file.name && chosen.file.size === file.size)) {
-        chosenFiles.push({ file, format: formatForName(file.name) });
+        const refusal =
+          file.size > MAX_INGEST_FILE_BYTES
+            ? `${formatFileSize(file.size)} is over the 25 MiB a file may have; it will not be sent.`
+            : null;
+        chosenFiles.push({ file, refusal });
       }
     }
     fileInput.value = "";
@@ -2229,41 +2282,61 @@ function ingestView() {
       onsubmit: (event) => {
         event.preventDefault();
         busy(submit, result, async () => {
-          const sources = chosenFiles.map((chosen) => ({
-            label: chosen.file.name,
-            reference: chosen.file.name,
-            format: chosen.format,
-            read: () => chosen.file.text(),
-          }));
-          if (contentInput.value.trim()) {
-            sources.push({
-              label: "Pasted text",
-              reference: referenceInput.value.trim() || `pasted ${localToday()}`,
-              format: pastedFormat.value,
-              read: async () => contentInput.value,
-            });
+          const files = chosenFiles.filter((chosen) => !chosen.refusal).map((chosen) => chosen.file);
+          const pasted = contentInput.value.trim() !== "";
+          if (!files.length && !pasted) {
+            throw new Error(
+              chosenFiles.length
+                ? "Every chosen file is over 25 MiB, so nothing would be sent. Choose smaller files or paste text."
+                : "Choose files or paste text first.",
+            );
           }
-          if (!sources.length) {
-            throw new Error("Choose files or paste text first.");
-          }
+          const sourceKind = kindInput.value.trim() || "web";
+          const capturedAt = capturedInput.value ? new Date(capturedInput.value).toISOString() : null;
           // Each source is queued at once; the server reads them in the
           // background, and the job list below follows them.
           result.replaceChildren();
           let queued = 0;
-          for (const source of sources) {
+          // Files go as they are: the server reads text, Markdown and chat
+          // JSON, pulls the text out of PDF and DOCX, transcribes audio, and
+          // refuses anything else.
+          for (const file of files) {
+            const heading = element("h4", null, file.name);
+            const section = element("div", { class: "stack" }, heading, spinnerNotice(isAudioFile(file) ? `Sending and transcribing ${file.name}…` : `Sending ${file.name}…`));
+            result.append(section);
+            const query = new URLSearchParams({ file_name: file.name, source_kind: sourceKind, source_reference: file.name });
+            if (capturedAt) {
+              query.set("captured_at", capturedAt);
+            }
+            if (force.input.checked) {
+              query.set("force", "true");
+            }
+            try {
+              const response = await apiUpload(`/v1/ingest/file?${query}`, file);
+              section.replaceChildren(heading, ...fileReadSummary(response));
+              queued += 1;
+            } catch (error) {
+              const routeHint =
+                error instanceof ApiError && error.status === 503 && isAudioFile(file)
+                  ? notice("info", "Route ", element("code", null, "transcribe"), " in Administration → Models to read voice notes.")
+                  : null;
+              section.replaceChildren(...[heading, errorNotice(error), routeHint].filter(Boolean));
+            }
+          }
+          if (pasted) {
             try {
               await api("POST", "/v1/ingest", {
-                source_kind: kindInput.value.trim() || "web",
-                source_reference: source.reference,
-                format: source.format,
-                content: await source.read(),
+                source_kind: sourceKind,
+                source_reference: referenceInput.value.trim() || `pasted ${localToday()}`,
+                format: pastedFormat.value,
+                content: contentInput.value,
                 owner_names: owners.values(),
-                captured_at: capturedInput.value ? new Date(capturedInput.value).toISOString() : null,
+                captured_at: capturedAt,
                 force: force.input.checked,
               });
               queued += 1;
             } catch (error) {
-              result.append(element("h4", null, source.label), errorNotice(error));
+              result.append(element("h4", null, "Pasted text"), errorNotice(error));
             }
           }
           if (queued) {
@@ -2276,7 +2349,11 @@ function ingestView() {
         });
       },
     },
-    labelled("Files", element("div", { class: "stack" }, fileInput, fileList), "Choose one or more; each is ingested on its own."),
+    labelled(
+      "Files",
+      element("div", { class: "stack" }, fileInput, fileList),
+      "Choose one or more; each is ingested on its own. Text, Markdown, chat JSON, PDF, DOCX and audio (voice notes, recordings; transcribed with the `transcribe` model route); other files are refused. At most 25 MiB each.",
+    ),
     labelled("Or paste text", element("div", { class: "stack" }, contentInput, pastedFormat), "Secrets such as API keys are refused before anything is stored."),
     element(
       "details",
@@ -2286,7 +2363,7 @@ function ingestView() {
         "div",
         { class: "stack" },
         element("div", { class: "row" }, labelled("Source kind", kindInput), labelled("Reference for pasted text", referenceInput)),
-        labelled("Your names", owners.element, "Besides the owner names set in Admin; used to tell your statements from others'."),
+        labelled("Your names", owners.element, "Besides the owner names set in Admin; used to tell your statements from others'. Pasted text only: files use the owner names."),
         labelled("Written at", capturedInput, "When the material was written; dates such as “tomorrow” in it are read from then. Default: now."),
         force.label,
       ),

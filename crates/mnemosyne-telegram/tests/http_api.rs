@@ -97,3 +97,41 @@ async fn transport_errors_never_contain_the_token() {
     assert!(matches!(error, TelegramError::Transport(_)));
     assert!(!error.to_string().contains("topsecret"), "{error}");
 }
+
+#[tokio::test]
+async fn voice_messages_are_downloaded_by_their_file_path() {
+    use axum::routing::get;
+    let app = Router::new()
+        .route(
+            "/bot123:secret/getFile",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["file_id"], "voice-1");
+                Json(json!({ "ok": true, "result": {
+                    "file_id": "voice-1", "file_path": "voice/file_3.oga" } }))
+            }),
+        )
+        .route(
+            "/file/bot123:secret/voice/file_3.oga",
+            get(|| async { b"OggS voice".to_vec() }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let telegram = HttpTelegram::new(&format!("http://{address}"), "123:secret").unwrap();
+    assert_eq!(
+        telegram.download_file("voice-1").await.unwrap(),
+        b"OggS voice"
+    );
+
+    // A voice message reads with its file.
+    let update: mnemosyne_telegram::api::Update = serde_json::from_value(json!({
+        "update_id": 1,
+        "message": { "message_id": 3, "chat": { "id": 77, "type": "private" },
+            "voice": { "file_id": "voice-1", "file_unique_id": "u", "duration": 4,
+                "mime_type": "audio/ogg", "file_size": 10 } }
+    }))
+    .unwrap();
+    let voice = update.message.unwrap().voice.unwrap();
+    assert_eq!(voice.file_id, "voice-1");
+    assert_eq!(voice.file_size, Some(10));
+}

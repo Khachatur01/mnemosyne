@@ -28,7 +28,9 @@ pub use error::ServerError;
 pub use paging::{PageInfo, PageOffset, PageSize};
 pub use scheduler::run_reminder_scheduler;
 pub use service::{
-    MnemosyneService, ReminderTickReport, ServiceOptions, run_conflict_checker, run_ingest_worker,
+    FileUpload, IngestFileParams, IngestFileResponse, MAX_FILE_BYTES, MnemosyneService,
+    ReminderTickReport, ServiceOptions, TranscribeParams, TranscribeResponse, run_conflict_checker,
+    run_ingest_worker,
 };
 pub use settings::{ReminderSettings, ServiceSettings, StatePaths};
 

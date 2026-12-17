@@ -1096,3 +1096,89 @@ impl MnemosyneRestClient {
             .map(|result| result["structuredContent"].clone()))
     }
 }
+
+/// What `POST /v1/ingest/file` answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliIngestFileResponse {
+    pub file_name: String,
+    /// `text`, `markdown`, `chat_json`, `pdf`, `docx` or `audio`.
+    pub read_as: String,
+    #[serde(default)]
+    pub transcript: Option<String>,
+    #[serde(default)]
+    pub transcribed_by: Option<String>,
+    pub job: CliIngestJob,
+}
+
+/// What `POST /v1/transcribe` answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliTranscript {
+    pub text: String,
+    pub transcribed_by: String,
+}
+
+/// A file to send, and where it came from.
+#[derive(Debug, Clone, Default)]
+pub struct CliFile {
+    pub file_name: String,
+    pub media_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+impl MnemosyneRestClient {
+    /// Sends any file for the server to read (or transcribe) and ingest.
+    pub async fn ingest_file(
+        &self,
+        file: CliFile,
+        source_kind: Option<&str>,
+        source_reference: Option<&str>,
+        force: bool,
+    ) -> Result<CliIngestFileResponse, CliError> {
+        let endpoint = format!("{}/v1/ingest/file", self.base_url);
+        let mut query_pairs = vec![("file_name", file.file_name.clone())];
+        if let Some(kind) = source_kind {
+            query_pairs.push(("source_kind", kind.to_owned()));
+        }
+        if let Some(reference) = source_reference {
+            query_pairs.push(("source_reference", reference.to_owned()));
+        }
+        if force {
+            query_pairs.push(("force", "true".to_owned()));
+        }
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .query(&query_pairs)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                file.media_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream"),
+            )
+            .body(file.bytes)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// What is said in an audio file.
+    pub async fn transcribe(&self, file: CliFile) -> Result<CliTranscript, CliError> {
+        let endpoint = format!("{}/v1/transcribe", self.base_url);
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .query(&[("file_name", file.file_name.as_str())])
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                file.media_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream"),
+            )
+            .body(file.bytes)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+}
