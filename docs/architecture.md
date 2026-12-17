@@ -50,7 +50,7 @@ flowchart LR
 | Knowledge core | CRUD on OKF documents, git commits, link maintenance, promotion and archive |
 | Ingestion pipeline | normalize → extract (LLM) → dedupe → conflict-check → inbox |
 | Index | Full-text, embeddings, backlink graph, rebuilt from the repos at any time |
-| Scheduler | Pollers, commitment reminders, `stale_after` sweeps, digests |
+| Scheduler | Pollers, reminders (once, repeating, and deadlines with lead-day, due-day and overdue notices; entries carry no dates), `stale_after` sweeps, digests |
 | LLM router | Config maps four routes (`chat`, `agent`, `embed` and `transcribe`) to local or cloud models; chat models also hold conversations with tool calls |
 | Assistant | `POST /v1/converse`: a stateless tool loop on the `agent` model over a read-and-propose subset of the MCP tools (no direct edits or administration); clients send the conversation |
 | Files and speech | `POST /v1/ingest/file` takes any file and decides: text, Markdown and chat JSON as they are, PDF and DOCX for their text (`mnemosyne_ingest::files`), audio through the `transcribe` route (an OpenAI-compatible `/audio/transcriptions` adapter), anything else refused; the text then goes through ingest as usual |
@@ -83,5 +83,5 @@ flowchart LR
 - **Reminders (outbound):** an ordinary `webhook` channel POSTs the `ReminderEvent` to a local endpoint on the bot, authenticated with a shared bearer secret (sealed in configuration, as webhook tokens are). The bot formats the message, adds inline buttons, and sends it to every linked chat. The scheduler's retry and abandon rules apply unchanged. The bot is down means the delivery fails and retries on later ticks.
 - **Pairing:** the bot pairs chats itself, with its own page and API; the service knows nothing about chats.
 - **Inbound (capture and review):** the bot acts with the owner token. Free text and forwarded messages go to `ingest`; `/inbox` lists proposals with accept/reject buttons through the existing review calls.
-- **Planned — conversational agent mode:** today the bot is a thin command/ingest surface over the REST API. Next, it should run an interactive tool-calling chat loop (like Claude Code, Codex, or Antigravity) so the owner can talk to it naturally and the model decides when to search/read for recall, when to propose knowledge notes or commitments (`remember` / `ingest`), and when to just answer.
+- **Planned — conversational agent mode:** today the bot is a thin command/ingest surface over the REST API. Next, it should run an interactive tool-calling chat loop (like Claude Code, Codex, or Antigravity) so the owner can talk to it naturally and the model decides when to search/read for recall, when to propose knowledge notes (`remember` / `ingest`) or set reminders and deadlines, and when to just answer.
 - **Polling:** only the bot calls `getUpdates` (or receives the webhook).

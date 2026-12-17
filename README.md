@@ -15,7 +15,7 @@ How to set it up and use it, step by step: [`docs/user-guide.md`](docs/user-guid
 
 ## Status
 
-Milestones M0–M4 are complete: storage, index and search, access layer, ingestion and review, commitments and reminders. From later milestones, the web UI, configuration through the admin API (UI, REST, MCP, CLI), the NixOS module with a VM test, and a first Telegram bot are done. The service has since become single-user: one owner token and one vault. See [`docs/implementation-plan.md`](docs/implementation-plan.md) for the plan, what each milestone verified, and its known limits.
+Milestones M0–M4 are complete: storage, index and search, access layer, ingestion and review, reminders (commitments then; deadlines are reminders now). From later milestones, the web UI, configuration through the admin API (UI, REST, MCP, CLI), the NixOS module with a VM test, and a first Telegram bot are done. The service has since become single-user: one owner token and one vault. See [`docs/implementation-plan.md`](docs/implementation-plan.md) for the plan, what each milestone verified, and its known limits.
 
 ## Build
 
@@ -54,7 +54,7 @@ The state directory holds:
 
 | Area | What it sets |
 |---|---|
-| Entry types | The types entries may have, all editable and removable (ten to start with). Each has a folder, a description that guides extraction, and options: `due_dates` (completion, reminders), `schedules` (a repeating reminder) and `extractable` |
+| Entry types | The types entries may have, all editable and removable (ten to start with). Each has a folder, a description that guides extraction, and one option, `extractable`. Types carry no behaviour: dates and schedules are reminders |
 | Models | Providers, each reached through an adapter (this build: `openai-compatible` for hosted or local servers such as Ollama and `anthropic`), and which models serve each route, in order with fallbacks (one for embeddings): `chat`, `agent` (the assistant; empty uses `chat`) and `embed`. The service uses only generic options (answer length, reasoning effort, vector size); each adapter maps them and declares what it takes, so a provider is one module to add or replace. Changing the embedder re-indexes the vault |
 | Reminders | Delivery channels (`log` to the server journal, `webhook` with an optional bearer token) and the scheduler: tick interval, delivery attempts, give-up age |
 | General | The names the owner goes by in sources (so extraction knows who "I" is), the git identity for the service's commits, and the ingestion limits and similarity thresholds |
@@ -82,9 +82,9 @@ mnemosyne-cli inbox accept inbox/renew-passport.md
 mnemosyne-cli inbox merge inbox/bob-moved.md --into people/bob.md
 mnemosyne-cli inbox reject inbox/noise.md
 
-mnemosyne-cli commitments                     # open ones, soonest due first
-mnemosyne-cli complete commitments/renew-passport.md
-mnemosyne-cli complete commitments/renew-passport.md --reopen
+mnemosyne-cli remind "Renew passport" --due 2027-02-01   # a deadline
+mnemosyne-cli upcoming --link commitments/renew-passport.md
+mnemosyne-cli finish 1f3a9c2e7b6d4a10                    # done: no more notices
 
 mnemosyne-cli notify show
 mnemosyne-cli notify set --lead-days 7,1 --at 08:30 --timezone Europe/Berlin
@@ -109,7 +109,7 @@ Entry types start as `commitment`, `decision`, `person`, `preference`, `project`
 mnemosyne-web --listen 127.0.0.1:8081 --upstream http://127.0.0.1:8080
 ```
 
-Sign in with the owner token (`admin.token`). Search and read entries (Markdown with wikilinks and backlinks), explore them as an Obsidian-style knowledge graph (whole, or around one entry), review the inbox (accept, edit, merge, reject, with source quotes and conflicts), list and complete commitments, propose entries, ingest text or files, see and set reminders, change your reminder settings, and link a Telegram chat. Every list comes in pages. An Administration section has tabs for entry types, models, reminders, general settings and the configuration history. The token stays in the browser tab (or in local storage if you tick "keep me signed in"); `mnemosyne-web` keeps no state and holds no secrets. Pages carry a strict content security policy, and entry text is never inserted as HTML.
+Sign in with the owner token (`admin.token`). Search and read entries (Markdown with wikilinks and backlinks), explore them as an Obsidian-style knowledge graph (whole, or around one entry), review the inbox (accept, edit, merge, reject, with source quotes and conflicts), set and finish reminders and deadlines (on the Reminders page or an entry's page), propose entries, ingest text or files, change your reminder settings, and link a Telegram chat. Every list comes in pages. An Administration section has tabs for entry types, models, reminders, general settings and the configuration history. The token stays in the browser tab (or in local storage if you tick "keep me signed in"); `mnemosyne-web` keeps no state and holds no secrets. Pages carry a strict content security policy, and entry text is never inserted as HTML.
 
 `mnemosyne-web` takes `--timeout-seconds` (300; ingestion waits for the model) and `--max-body-bytes` (8 MiB). Each flag can also be set from the environment: `MNEMOSYNE_WEB_LISTEN`, `MNEMOSYNE_URL`, `MNEMOSYNE_WEB_TIMEOUT_SECONDS` and `MNEMOSYNE_WEB_MAX_BODY_BYTES`.
 
@@ -152,18 +152,16 @@ All endpoints except `/healthz` need `Authorization: Bearer <owner token>`.
 | `POST` | `/v1/ingest` | Queue a source for extraction into the inbox (202, a job) |
 | `GET` | `/v1/ingest/jobs`, `/v1/ingest/jobs/{id}` | Ingest jobs and their progress; `DELETE` cancels |
 | `GET` | `/v1/graph` | Entries and the wikilinks between them |
-| `GET` | `/v1/commitments` | List commitments |
-| `POST` | `/v1/commitments/complete` | Mark a commitment done, or reopen it |
 | `GET` `PUT` | `/v1/notifications/preferences` | Reminder settings |
-| `GET` `POST` | `/v1/reminders` | Sent reminders and how they were delivered; set a reminder |
-| `GET` | `/v1/reminders/upcoming` | Reminders to come; `DELETE /v1/reminders/upcoming/{id}` cancels one |
+| `GET` `POST` | `/v1/reminders` | Sent reminders and how they were delivered; set a reminder (`in`, `at`, `cron` or a deadline `due`) |
+| `GET` | `/v1/reminders/upcoming` | Reminders and deadlines to come (`?link=` for one entry's); `POST /v1/reminders/upcoming/{id}/done` finishes one, `DELETE` cancels it |
 | `POST` | `/v1/reminders/{event_id}/snooze`, `/v1/reminders/{event_id}/done` | Snooze or finish a sent reminder |
 | `GET` | `/v1/admin` | Configuration (never secrets) |
 | `POST` | `/v1/admin/actions` | One change, such as `{"action": "set_owner_names", "names": ["Alice"]}` |
 | `GET` | `/v1/admin/providers/{provider}/models` | The models a provider offers, to pick one for a task |
 | `GET` | `/v1/admin/history` | Configuration revisions |
 
-The MCP endpoint `/mcp` serves the tools `converse`, `search`, `read`, `update_entry`, `delete_entry`, `remember`, `ingest`, `ingest_file`, `transcribe`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `administer`, `provider_models` and `admin_history`, with the same token. Every REST function has an MCP tool and the other way round (only `/healthz` is REST-only); a test in `crates/mnemosyne-server/src/parity.rs` fails when a route is added without its counterpart.
+The MCP endpoint `/mcp` serves the tools `converse`, `search`, `read`, `update_entry`, `delete_entry`, `remember`, `ingest`, `ingest_file`, `transcribe`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `finish_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `administer`, `provider_models` and `admin_history`, with the same token. Every REST function has an MCP tool and the other way round (only `/healthz` is REST-only); a test in `crates/mnemosyne-server/src/parity.rs` fails when a route is added without its counterpart.
 
 The admin actions are `put_model_provider`, `remove_model_provider`, `route_task`, `put_channel`, `remove_channel`, `set_reminder_schedule`, `set_ingest_settings`, `set_committer`, `set_owner_names`, `put_entry_type` and `remove_entry_type`; the MCP `administer` tool describes the fields of each. Secrets go in as `"api_key": {"set": "..."}` (or `"clear"`) and never come back out.
 

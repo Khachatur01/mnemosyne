@@ -561,12 +561,19 @@ async fn entry_types_are_data_and_behaviour_follows_their_options() {
         "seeded"
     );
 
-    // A new type with due dates behaves like a commitment; the seeded
-    // `commitment` can go.
+    // Types carry no behaviour: a date belongs to a reminder, whatever
+    // the type, and the seeded `commitment` can go.
+    let (status, _) = server
+        .act(
+            &owner,
+            json!({ "action": "put_entry_type", "name": "chore", "folder": "chores", "description": "Housework", "due_dates": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "no such option any more");
     server
         .act_ok(
             &owner,
-            json!({ "action": "put_entry_type", "name": "chore", "folder": "chores", "description": "Housework", "due_dates": true }),
+            json!({ "action": "put_entry_type", "name": "chore", "folder": "chores", "description": "Housework" }),
         )
         .await;
     server
@@ -586,14 +593,10 @@ async fn entry_types_are_data_and_behaviour_follows_their_options() {
             .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "removed type");
     let (status, reply) = propose(
-        json!({ "entry_type": "decision", "title": "Use the train", "body": "Faster.", "due": "2030-11-01" }),
+        json!({ "entry_type": "decision", "title": "Use the train", "body": "Faster.", "remind": "0 9 * * *" }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        reply["error"].as_str().unwrap().contains("due dates"),
-        "{reply}"
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
     let (status, _) = propose(
         json!({ "entry_type": "chore", "title": "Gutters", "body": "x", "assignee": "Bob" }),
     )
@@ -607,10 +610,11 @@ async fn entry_types_are_data_and_behaviour_follows_their_options() {
             json!({ "inbox_path": proposal["inbox_path"], "decision": "accept" }),
         )
         .await;
-    let (_, commitments) = server.get(&owner, "/v1/commitments").await;
-    assert_eq!(commitments["commitments"][0]["title"], "Clean the gutters");
+    let (_, upcoming) = server.get(&owner, "/v1/reminders/upcoming").await;
+    assert_eq!(upcoming["reminders"][0]["title"], "Clean the gutters");
+    assert_eq!(upcoming["reminders"][0]["due"], "2030-11-01");
     assert!(
-        commitments["commitments"][0]["path"]
+        upcoming["reminders"][0]["link"]
             .as_str()
             .unwrap()
             .starts_with("chores/")
@@ -727,8 +731,8 @@ async fn every_list_comes_in_pages() {
         "/v1/inbox?limit=0",
         "/v1/inbox?limit=501",
         "/v1/admin/history?offset=10001",
-        "/v1/commitments?limit=-1",
-        "/v1/commitments?spaces=home",
+        "/v1/reminders/upcoming?limit=-1",
+        "/v1/reminders/upcoming?spaces=home",
     ] {
         assert_eq!(
             server.get(&owner, refused).await.0,
@@ -1043,12 +1047,12 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "not written yet: {linked}");
 
-    // A routine entry reminds the owner on its schedule.
+    // A routine's schedule is a reminder linked to its entry.
     let (status, proposal) = server
         .post(
             &owner,
             "/v1/inbox",
-            json!({ "entry_type": "routine", "title": "Water the plants", "body": "The big ones too.", "remind": "0 9 * * *" }),
+            json!({ "entry_type": "routine", "title": "Water the plants", "body": "The big ones too." }),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{proposal}");
@@ -1066,13 +1070,26 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
             json!({ "entry_type": "decision", "title": "No", "body": "x", "remind": "0 9 * * *" }),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "only types with schedules");
-    let (_, upcoming) = server.get(&owner, "/v1/reminders/upcoming").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "entries hold no schedules");
+    let (status, schedule) = server
+        .post(
+            &owner,
+            "/v1/reminders",
+            json!({ "message": "Water the plants", "cron": "0 9 * * *", "link": "routines/water-the-plants.md" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{schedule}");
+    let (_, upcoming) = server
+        .get(
+            &owner,
+            "/v1/reminders/upcoming?link=routines/water-the-plants.md",
+        )
+        .await;
     let plants = upcoming["reminders"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|reminder| reminder["source"] == "schedule")
+        .find(|reminder| reminder["repeat"] == "0 9 * * *")
         .unwrap()
         .clone();
     assert_eq!(plants["title"], "Water the plants");
@@ -1099,7 +1116,7 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|reminder| reminder["kind"] == "scheduled"
+            .any(|reminder| reminder["kind"] == "manual"
                 && reminder["title"] == "Water the plants"),
         "{feed}"
     );
@@ -1395,14 +1412,6 @@ async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
         let (status, reply) = server.patch(&owner, "people/sam.md", refused.clone()).await;
         assert_eq!(status, expected, "{refused} -> {reply}");
     }
-    let (status, _) = server
-        .patch(
-            &owner,
-            "commitments/call-sam.md",
-            json!({ "entry_type": "decision" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "a due date needs its type");
     let (status, _) = server
         .patch(&owner, "people/nobody.md", json!({ "title": "x" }))
         .await;

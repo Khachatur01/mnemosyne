@@ -354,9 +354,9 @@ dl.fields dd {
   overflow-wrap: anywhere;
 }
 
-/* Commitments */
+/* Dated reminders */
 
-.commitment {
+.dated {
   align-items: start;
   display: grid;
   gap: 0.25rem 1rem;
@@ -385,7 +385,7 @@ dl.fields dd {
   font-weight: 600;
 }
 
-.commitment.done h3 {
+.dated.done h3 {
   color: var(--text-muted);
   text-decoration: line-through;
 }
@@ -677,7 +677,7 @@ button:disabled {
     margin-left: auto;
   }
 
-  .commitment {
+  .dated {
     grid-template-columns: 1fr;
   }
 

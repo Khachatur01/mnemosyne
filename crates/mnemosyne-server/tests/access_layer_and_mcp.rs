@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use mnemosyne_cli::{
-    CliCommitmentsFilter, CliPage, CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest,
-    CliSearchRequest, CliWriteInboxRequest, MnemosyneRestClient,
+    CliPage, CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest,
+    CliWriteInboxRequest, MnemosyneRestClient,
 };
 use mnemosyne_core::ClaimAttribution;
 use mnemosyne_okf::{Document, Frontmatter};
@@ -170,7 +170,7 @@ async fn only_the_owner_token_gets_in() {
             .unwrap_err()
             .http_status(),
         wrong_client
-            .list_commitments(CliCommitmentsFilter::default())
+            .list_reminders(CliPage::default())
             .await
             .unwrap_err()
             .http_status(),
@@ -320,16 +320,9 @@ async fn rest_inbox_review_promotion_and_disposable_index_end_to_end() {
         sam_entry.backlinks
     );
 
-    let commitments = owner
-        .list_commitments(CliCommitmentsFilter::default())
-        .await
-        .unwrap();
-    assert_eq!(commitments.commitments.len(), 2);
-    // Due 2027-01-05 sorts ahead of the existing 2027-01-10.
-    assert_eq!(
-        commitments.commitments[0].path,
-        "commitments/m2-benchmark.md"
-    );
+    // Its due date went to a reminder (none here: this server has no
+    // reminders), not into the entry.
+    assert!(!active_entry.extra.contains_key("due"));
 
     // Delete the index and restart: it is rebuilt from git.
     let before_wipe = owner.search(&search("benchmark latency")).await.unwrap();
@@ -446,8 +439,6 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
             "ingest",
             "ingest_file",
             "transcribe",
-            "list_commitments",
-            "complete_commitment",
             "converse",
             "review_inbox",
             "graph",
@@ -457,6 +448,7 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
             "set_reminder",
             "upcoming_reminders",
             "cancel_reminder",
+            "finish_reminder",
             "snooze_reminder",
             "reminder_done",
             "whoami",
@@ -523,9 +515,6 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
     let read = call_tool(&http, base_url, 7, "read", json!({ "path": promoted_path })).await;
     assert_eq!(read["outgoing_links"], json!(["people/sam"]));
     assert_eq!(read["links"]["people/sam"], "people/sam.md");
-
-    let commitments = call_tool(&http, base_url, 8, "list_commitments", json!({})).await;
-    assert_eq!(commitments["commitments"].as_array().unwrap().len(), 2);
 
     let graph = call_tool(&http, base_url, 9, "graph", json!({})).await;
     let node_ids: Vec<&str> = graph["nodes"]

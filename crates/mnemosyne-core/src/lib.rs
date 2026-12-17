@@ -10,5 +10,5 @@ pub use checked::{
     Line, ProviderName, Text,
 };
 pub use claim::{ClaimAttribution, UnknownClaimAttribution};
-pub use entry_types::{EntryType, EntryTypeCatalog, RESERVED_FOLDERS, seed_types};
+pub use entry_types::{EntryType, EntryTypeCatalog, RESERVED_FOLDERS, StoredEntryType, seed_types};
 pub use lifecycle::{LifecycleError, LifecycleStatus};

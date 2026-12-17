@@ -1,6 +1,6 @@
-//! Commitment reminders: a pure planner that turns open commitments and
-//! the owner's preferences into channel-agnostic [`ReminderEvent`]s, a Turso log
-//! that makes each event fire once, and pluggable [`DeliveryChannel`]s.
+//! Reminders: a pure planner that turns deadlines and the owner's
+//! preferences into channel-agnostic [`ReminderEvent`]s, a Turso log that
+//! makes each event fire once, and pluggable [`DeliveryChannel`]s.
 
 mod channel;
 mod cron;
@@ -18,13 +18,12 @@ pub use cron::{CronError, CronSchedule};
 pub use dispatch::{DeliveryReport, DeliverySettings, NotifyConfig, deliver_pending};
 pub use error::NotifyError;
 pub use model::{
-    CommitmentDue, DeliveryState, DeliveryStatus, DeliveryTime, LeadDays, MAX_LEAD_DAYS,
-    ManualReminder, ManualReminderState, NotificationPreference, NotifyFuture, PendingDelivery,
-    PreferenceSource, ReminderEvent, ReminderKind, ReminderRecord, ReminderSchedule,
-    ScheduledEntry, StoredPreference,
+    Deadline, DeliveryState, DeliveryStatus, DeliveryTime, LeadDays, MAX_LEAD_DAYS, ManualReminder,
+    ManualReminderState, NotificationPreference, NotifyFuture, PendingDelivery, PreferenceSource,
+    ReminderEvent, ReminderKind, ReminderRecord, ReminderSchedule, StoredPreference,
 };
 pub use planner::{
-    event_id, manual_event, next_delivery_time, next_scheduled, plan_reminder, plan_scheduled,
+    deadline_event_id, event_id, manual_event, next_delivery_time, plan_reminder,
     reminder_event_id_for,
 };
 pub use store::{NotifyStorage, TursoNotifyStore};

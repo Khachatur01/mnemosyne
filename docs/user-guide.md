@@ -1,6 +1,6 @@
 # Mnemosyne: User Guide
 
-This guide explains how to set up and use the memory service: storing and finding knowledge, reviewing what agents and imports propose, tracking commitments and reminders, connecting AI agents over MCP, and configuring the server. For the design behind it, see [`architecture.md`](architecture.md); for build and development, see the [README](../README.md).
+This guide explains how to set up and use the memory service: storing and finding knowledge, reviewing what agents and imports propose, reminders and deadlines, connecting AI agents over MCP, and configuring the server. For the design behind it, see [`architecture.md`](architecture.md); for build and development, see the [README](../README.md).
 
 Examples assume the server at `http://127.0.0.1:7810` and the web UI at `http://127.0.0.1:7811` (the ports on the `rogstrix` host). A standalone server defaults to `8080` and `8081`.
 
@@ -14,7 +14,7 @@ Examples assume the server at `http://127.0.0.1:7810` and the web UI at `http://
 6. [Reviewing the inbox](#6-reviewing-the-inbox)
 7. [Ingesting sources](#7-ingesting-sources)
 8. [Searching and reading](#8-searching-and-reading)
-9. [Commitments and reminders](#9-commitments-and-reminders)
+9. [Reminders](#9-reminders)
 10. [Connecting AI agents (MCP)](#10-connecting-ai-agents-mcp)
 11. [Configuration](#11-configuration)
 12. [Running the service](#12-running-the-service)
@@ -44,7 +44,7 @@ reviewed_by: owner
 Decided on 2026-11-30 to go skiing. Ask [[people/sam]] about the cabin.
 ```
 
-Every entry has a **type** from the list you keep. A new server starts with `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, `sensitive` and `routine`; you may change or remove any of them and add others (see [Entry types](#entry-types)). A type with **due dates** makes its entries commitments: they can have a due date, be completed, and get reminders. The type chooses the folder an entry goes to (`commitments/`, `decisions/`, `people/`, …).
+Every entry has a **type** from the list you keep. A new server starts with `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, `sensitive` and `routine`; you may change or remove any of them and add others (see [Entry types](#entry-types)). Types carry no behaviour of their own: dates and schedules are [reminders](#9-reminders), linked to entries. The type chooses the folder an entry goes to (`commitments/`, `decisions/`, `people/`, …).
 
 **Links.** `[[wikilinks]]` link entries to each other by path, without `.md`: `[[people/sam]]`. You may also write just the file name, `[[sam]]`: when exactly one entry has that name, the server writes the link out in full (`[[people/sam]]`) when it saves the entry (when you propose it, and again when it is accepted, edited or merged). `[[path|label]]` shows a label instead of the path.
 
@@ -113,20 +113,19 @@ Sign in with the owner token. Tick **Keep me signed in on this device** to remem
 | Page | What you do there |
 |---|---|
 | **Search** | Find entries by words and meaning. Filter by type; include inbox or archived entries |
-| *Entry* (from any link) | Read an entry: rendered Markdown, metadata, sources, links to and from it. Commitments get **Mark done** / **Reopen** |
+| *Entry* (from any link) | Read an entry: rendered Markdown, metadata, sources, links to and from it, and its reminders (**Done**, **Cancel**, **Add a reminder**) |
 | **Graph** | Entries as dots and their [[wikilinks]] as lines, like Obsidian: colours by type (click a type to hide it), bigger dots for more links, dashed dots for links to entries not written yet. Drag, scroll to zoom, hover to light up an entry's neighbours, click to open it. **Show in the graph** on an entry draws its neighbourhood 1 to 3 links deep |
 | **Assistant** | Talk with a model that searches your vault and writes things down for you (see below) |
 | **Inbox** | Review proposals: accept, edit, merge, reject. Shows source quotes, the model's confidence, and contradictions |
-| **Commitments** | Open commitments, soonest due first, with "in 3 days" / "2 days overdue". Mark them done |
 | **Remember** | Write an entry. It goes to the inbox |
 | **Ingest** | Paste text or pick a file; a model proposes entries from it |
-| **Reminders** | Set reminders, see what is coming, and what was sent and how |
+| **Reminders** | Everything time-bound: set reminders and deadlines, see what is coming (overdue deadlines first), and what was sent and how |
 | **Settings** | Your reminder settings |
 | **Admin** | Entry types, models, reminder channels, general settings, and the configuration history |
 
 Forms offer choices instead of free text wherever the set is known (entry types, time zones, reminder days), and actions that would be refused are disabled with the reason beside them. The server checks everything again.
 
-**Changing an entry.** Below an entry, **Edit** changes its title, type, text, status, stale-after date, attribution, author and sources, plus the due date or schedule when its type has them; only what you changed is saved, and an emptied field is removed. Status offers only the allowed next steps: archiving moves the entry under `archive/`, making an archived entry active moves it back. **Move or rename** gives it a new path; links to it in other entries are rewritten and its reminders follow it. **Delete** removes it after you confirm (git history keeps it) and lists the entries whose links now lead nowhere. Inbox proposals are changed through review instead, and the vault's `index.md` offers none of these.
+**Changing an entry.** Below an entry, **Edit** changes its title, type, text, status, stale-after date, attribution, author and sources; only what you changed is saved, and an emptied field is removed. Status offers only the allowed next steps: archiving moves the entry under `archive/`, making an archived entry active moves it back. **Move or rename** gives it a new path; links to it in other entries are rewritten and its reminders follow it. **Delete** removes it after you confirm (git history keeps it) and lists the entries whose links now lead nowhere. Inbox proposals are changed through review instead, and the vault's `index.md` offers none of these.
 
 **The Assistant.** Ask questions and tell it things in plain language; it searches and reads your vault to answer, and what you ask it to keep goes to the inbox for review (see [The assistant](#the-assistant)). Enter sends, Shift+Enter starts a new line. A reply can take a while, since the model may look several things up first; under each reply a muted line lists the tools it used, marking any that failed. The conversation lives only in the open page: it is gone after a reload or sign-out, and **New conversation** starts over. If the reply fails, the error shows under the box and your message stays there to send again. It needs a model on the `agent` route, or on `chat` when `agent` is empty.
 
@@ -152,8 +151,8 @@ mnemosyne-cli remember --type commitment --title "Renew passport" \
 mnemosyne-cli ingest notes.md --format markdown
 mnemosyne-cli inbox list
 mnemosyne-cli inbox accept inbox/renew-passport.md
-mnemosyne-cli commitments
-mnemosyne-cli complete commitments/renew-passport.md
+mnemosyne-cli upcoming
+mnemosyne-cli finish 1f3a9c2e7b6d4a10                 # the passport is renewed
 mnemosyne-cli notify set --lead-days 7,1 --at 09:00 --timezone Asia/Yerevan --channel journal
 mnemosyne-cli reminders
 mnemosyne-cli admin show
@@ -172,7 +171,7 @@ Write an entry from **Remember** in the web UI, with `mnemosyne-cli remember`, t
 | Type | One of the types the server offers (Admin → Entry types) |
 | Title | Short name; also used to build the file name |
 | Text (body) | Markdown. Link other entries with `[[path/to/entry]]` (`.md` optional), `[[name]]` or `[[path\|label]]` |
-| Due | For types with due dates: `YYYY-MM-DD`. Drives reminders |
+| Due | Optional deadline, `YYYY-MM-DD`, for any type. Accepting the proposal sets a deadline reminder linked to the entry (see [Deadlines](#deadlines)); the entry itself keeps no date |
 | Stale after | A date after which the entry should be checked again; it then ranks lower in search |
 | Attribution | `stated-by-owner`, `stated-by-other` or `ai-inferred`. Defaults to `stated-by-owner`, and to `ai-inferred` for the MCP `remember` tool |
 | Sources | Where it came from: URLs, "meeting 2026-12-01", a message id |
@@ -295,39 +294,41 @@ mnemosyne-cli read index.md
 
 ---
 
-## 9. Commitments and reminders
+## 9. Reminders
 
-### Commitments
+Entries hold knowledge; time lives in reminders. A reminder is a message, optionally about an entry, that fires once (after a wait or at a time), again and again (a cron schedule), or as a **deadline**. Every reminder goes through the same log and the same channels, and can be snoozed or marked done.
 
-A commitment is an entry whose type has due dates (`commitment` on a new server). Its header fields:
+### Deadlines
 
-| Field | Meaning |
-|---|---|
-| `due` | `YYYY-MM-DD`; set when you write it or during review |
-| `completed` | The date it was done. Done commitments get no reminders and are hidden from lists unless asked for |
+A deadline is a date by which something must be done, such as "Renew passport" by 2027-02-01. Until you mark it done it sends notices at your delivery time: on the days before it that you chose, on the day itself, and then every few days while it is overdue (see [Your reminder settings](#your-reminder-settings)).
+
+A deadline comes from:
+
+- **Reminders → Set a reminder → By a date (deadline)** in the web UI, `mnemosyne-cli remind MESSAGE --due 2027-02-01`, or `due` in `POST /v1/reminders` and the MCP `set_reminder` tool. The date is today or later, at most a year away, read in your time zone.
+- **A proposal with a date.** Extraction notices when something must be done by a date, and **Remember** has an optional **Deadline**; the inbox shows it. Accepting the proposal (or merging it into an entry) sets the deadline, linked to the entry. The entry itself keeps no date.
+
+Mark it done with **Done** on the Reminders page, on the entry's page, in Telegram, or on any of its sent notices; or `mnemosyne-cli finish ID` (`POST /v1/reminders/upcoming/{id}/done`, MCP `finish_reminder`). It then sends no more. **Cancel** removes it without marking it done.
 
 ```bash
-mnemosyne-cli commitments                       # open ones, soonest due first
-mnemosyne-cli commitments --include-completed
-mnemosyne-cli complete commitments/renew-passport.md             # done today
-mnemosyne-cli complete commitments/renew-passport.md --on 2026-12-10
-mnemosyne-cli complete commitments/renew-passport.md --reopen
+mnemosyne-cli remind "Renew passport" --due 2027-02-01 --link commitments/renew-passport
+mnemosyne-cli upcoming --link commitments/renew-passport.md
+mnemosyne-cli finish 1f3a9c2e7b6d4a10
 ```
 
-Inbox and archived commitments cannot be completed.
+**Upgrading.** Earlier builds kept dates on entries: `due` on commitments and `remind` (with `remind_until`) on routines. At start the server moves them: each live entry with a `due` date, not marked `completed`, gets a deadline linked to it; each with a `remind` schedule (not past `remind_until`) gets a repeating reminder linked to it, in your time zone; the fields are removed in one commit, "Move due dates and schedules from entries into reminders". Inbox proposals keep their `due` until accepted; archived entries are left as they are.
 
 ### Your reminder settings
 
-Set reminders up under **Settings** in the web UI or with `mnemosyne-cli notify`. Until you save settings, you get no reminders.
+Set reminders up under **Settings** in the web UI or with `mnemosyne-cli notify`. Until you save settings, you get no deadline notices. The days before, due date and overdue settings apply to deadlines only.
 
 | Setting | Meaning | Default |
 |---|---|---|
 | Send me reminders | On or off | On once you save |
 | Deliver through | Channels you created, such as `journal` or `phone`. None: reminders are only listed on the Reminders page | none |
-| Days before | Tick the days before the due date to be reminded (up to 8) | 1 day |
-| On the due date | Remind on the day itself | yes |
-| Overdue: repeat every | After the due date, remind again every N days; `0` reminds once | 7 |
-| Overdue: stop after | Stop overdue reminders N days after the due date | 90 |
+| Days before | Tick the days before a deadline to be reminded (up to 8) | 1 day |
+| On the due date | Remind on a deadline's day itself | yes |
+| Overdue: repeat every | After a deadline, remind again every N days; `0` reminds once | 7 |
+| Overdue: stop after | Stop overdue notices N days after the deadline | 90 |
 | Time of day | Local time, `HH:MM` | 09:00 |
 | Time zone | Picked from the list of time zones | UTC (the web UI suggests your browser's) |
 
@@ -341,19 +342,17 @@ mnemosyne-cli notify set --disable
 
 ### How reminders are sent
 
-Every reminder, whatever it comes from, goes through the same log and the same channels, and can be snoozed or marked done. They come from three places:
-
-| Source | Example |
+| Kind | Example |
 |---|---|
-| A commitment's due date | "Renew passport", due 2027-02-01 |
-| An entry's schedule | A routine "Water the plants" with `remind: 0 9 * * SAT` |
-| A reminder you set | "Check the oven" in 10 minutes; "Stand-up" every weekday at 9:45 |
+| Once | "Check the oven" in 10 minutes; "Call Anna" at 18:30 |
+| Repeating | "Stand-up" every weekday at 9:45; "Water the plants" on Saturdays at 9:00, linked to `routines/water-the-plants.md` |
+| Deadline | "Renew passport" by 2027-02-01 |
 
-The scheduler wakes at the next moment something is due, and at least every few minutes (you set the interval), so a reminder set for 14:30 arrives at 14:30. For each open commitment it works out the reminder due now: one of the lead days, the due date, or an overdue repeat, each opening at your delivery time in your time zone. A schedule fires at its times in your time zone. Each reminder is recorded once and sent to each of your channels. If the server was down, you get one catch-up reminder for the latest slot or firing, not a backlog; a set reminder more than the give-up age late is listed but not pushed. Changing a due date starts a new series.
+The scheduler wakes at the next moment something is due, and at least every few minutes (you set the interval), so a reminder set for 14:30 arrives at 14:30. For each open deadline it works out the notice due now: one of the days before, the day itself, or an overdue repeat, each opening at your delivery time in your time zone. A repeating reminder fires at its times in its time zone. Each reminder is recorded once and sent to each of your channels. If the server was down, you get one catch-up reminder for the latest slot or firing, not a backlog; a reminder more than the give-up age late is listed but not pushed.
 
 A failed delivery is retried on later ticks up to the attempt limit; a reminder older than the give-up age is abandoned. Sent reminders are kept for 90 days.
 
-**Message text** looks like `Due in 3 days (2027-02-01): Renew passport [commitments/renew-passport.md]`, `Scheduled: Water the plants [routines/water-the-plants.md]` or `Reminder: Check the oven`.
+**Message text** looks like `Due in 3 days (2027-02-01): Renew passport [commitments/renew-passport.md]`, or `Reminder: Check the oven` (with the linked entry in brackets when there is one). `Scheduled: …` appears only in notices from earlier builds.
 
 ### Setting reminders
 
@@ -362,24 +361,26 @@ In the web UI, **Reminders → Set a reminder**: a message, and when:
 - **After a wait:** `10m`, `1h30m`, `2d`, `1w`, or a quick button (10 min to 1 day).
 - **At a time:** a date and time in your browser's time zone.
 - **Repeating:** every day, every weekday, every week on a day, every month on a day, at a time; or a cron line (`minute hour day-of-month month day-of-week`, such as `45 9 * * MON-FRI`).
+- **By a date (deadline):** a date, today or later (see [Deadlines](#deadlines)).
 
-Optionally it is about an entry (**About an entry**), which then appears as a link. **Coming up** lists what you set and the schedules of routines, soonest first, with **Cancel** for those you set. **Sent** lists what was sent, with **Snooze 10 min** (it comes back, as a new reminder) and **Done** (no more delivery attempts).
+Optionally it is about an entry (**About an entry**), which then appears as a link; an entry's page lists its reminders and has **Add a reminder**, already linked. **Coming up** lists everything to come, overdue deadlines first, then soonest first, with **Done** (finished for good: a deadline met, a schedule stopped) and **Cancel**. **Sent** lists what was sent, with **Snooze 10 min** (it comes back, as a new reminder) and **Done** (no more delivery attempts).
 
 ```bash
 mnemosyne-cli remind "Check the oven" --in 10m
 mnemosyne-cli remind "Call Anna" --at 2026-12-16T18:30
 mnemosyne-cli remind "Stand-up" --cron "45 9 * * MON-FRI" --timezone Asia/Yerevan
 mnemosyne-cli remind "Read this again" --in 3d --link decisions/use-turso
+mnemosyne-cli remind "Renew passport" --due 2027-02-01
 mnemosyne-cli upcoming
+mnemosyne-cli upcoming --link decisions/use-turso.md
+mnemosyne-cli finish 1f3a9c2e7b6d4a10
 mnemosyne-cli cancel-reminder 1f3a9c2e7b6d4a10
 mnemosyne-cli reminders                      # sent, with their ids
 mnemosyne-cli snooze 9a8b7c6d5e4f3a2b --in 30m
 mnemosyne-cli done 9a8b7c6d5e4f3a2b
 ```
 
-Times without an offset are read in the time zone you give, or else your own (from your reminder settings). A reminder is at least a minute and at most a year away; at most 500 may wait at once. Set reminders go to the channels you name, or else your reminder channels, even when commitment reminders are switched off in your settings. AI agents can set them too, with the MCP `set_reminder` tool.
-
-**Routines.** An entry of a type with **Schedules** (`routine` on a new server) may carry a schedule: in **Remember**, tick **Remind on a schedule**, choose the repeat, and optionally an end date. Over the API this is `remind` (a cron line) and `remind_until` (a date). The schedule is read in your time zone, so `0 9 * * SAT` means Saturday 9:00 where you are.
+Times without an offset are read in the time zone you give, or else your own (from your reminder settings). A reminder is at least a minute and at most a year away; at most 500 may wait at once. Reminders go to the channels you name, or else your reminder channels; reminders set for a time fire even when reminders are switched off in your settings (deadline notices do not). AI agents can set them too, with the MCP `set_reminder` tool.
 
 ### Telegram bot
 
@@ -423,11 +424,11 @@ Its API, under `/api/v1/` with the owner token as bearer token:
 
 Voice messages, audio and files sent to a paired chat go to Mnemosyne as they are (see [Any file](#7-ingesting-sources)): the bot answers with the transcript of a voice message, and later with what extraction proposed. Telegram lets bots download files of at most 20 MB. Voice messages need a model routed to `transcribe`.
 
-In a paired chat, plain messages are a conversation with the assistant (see [The assistant](#the-assistant)); `/new` starts a new one, `/capture TEXT` sends a note straight to extraction, `/inbox` lists proposals with **Accept** / **Reject** buttons, `/tasks` lists open commitments with **Done** buttons, `/search WORDS` searches, `/status` (or `/whoami`) says whether the bot reaches the service and reminders are on, and `/unlink` makes the bot forget the chat.
+In a paired chat, plain messages are a conversation with the assistant (see [The assistant](#the-assistant)); `/new` starts a new one, `/capture TEXT` sends a note straight to extraction, `/inbox` lists proposals with **Accept** / **Reject** buttons, `/reminders` (or `/tasks`) lists what is coming with **Done** and **Cancel** buttons, pushed reminders come with **Done** and **Snooze** (**Done** on a deadline's notice meets it), `/search WORDS` searches, `/status` (or `/whoami`) says whether the bot reaches the service and reminders are on, and `/unlink` makes the bot forget the chat.
 
 ### The assistant
 
-The assistant talks with you in plain language in the Telegram bot, the web UI's **Assistant** view and `mnemosyne-cli chat`, using the `agent` model route (or `chat` when `agent` is empty; the Telegram bot may use [a model of its own](#telegram-bot)). It searches and reads the vault before answering about your people, projects and plans, and says so when the vault has nothing. What you tell it to keep it proposes with `remember`, attributed as stated by you, so it waits in the inbox for your review. It reviews the inbox (accept, edit, merge, reject) only when you ask it to, and sets, lists, snoozes and cancels reminders, lists and completes commitments, and sends long pasted notes to `ingest`. It has no tools that change, move or delete entries directly, and none for administration.
+The assistant talks with you in plain language in the Telegram bot, the web UI's **Assistant** view and `mnemosyne-cli chat`, using the `agent` model route (or `chat` when `agent` is empty; the Telegram bot may use [a model of its own](#telegram-bot)). It searches and reads the vault before answering about your people, projects and plans, and says so when the vault has nothing. What you tell it to keep it proposes with `remember`, attributed as stated by you, so it waits in the inbox for your review. It reviews the inbox (accept, edit, merge, reject) only when you ask it to, and sets, lists, snoozes, finishes and cancels reminders (a deadline is `set_reminder` with `due`), and sends long pasted notes to `ingest`. It has no tools that change, move or delete entries directly, and none for administration.
 
 The server keeps no conversation: each client sends the turns so far (the bot keeps the last 30 per chat in memory, for six idle hours or until `/new`). Each answer may use up to 12 model turns; the reply lists the tools used.
 
@@ -469,13 +470,11 @@ Other MCP clients take the same URL and header, often as JSON:
 | `ingest` | Queue a text or transcript for extraction; returns a job at once. Needs a chat model |
 | `ingest_jobs`, `ingest_job`, `cancel_ingest_job` | Follow, read and cancel ingest jobs |
 | `graph` | Entries and the wikilinks between them |
-| `list_commitments` | List commitments |
-| `complete_commitment` | Mark a commitment done, or reopen it |
 | `review_inbox` | List or review the inbox; `draft_merge` has the chat model write a merged text |
 | `whoami` | Check the token; whether reminders are available, and the entry types `remember` takes |
 | `reminder_settings` | Show the reminder settings (no arguments) or change them (any field) |
 | `list_reminders` | Sent reminders, and their delivery |
-| `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done` | Set reminders, what is coming, snooze and done |
+| `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `finish_reminder`, `snooze_reminder`, `reminder_done` | Set reminders and deadlines, what is coming (`link` for one entry's), cancel, finish, snooze and done |
 | `admin_overview`, `administer`, `provider_models`, `admin_history` | Configuration |
 
 If the token reaches someone it should not, make a new one (see [Lost or leaked token](#lost-or-leaked-token)) and give it to each client again.
@@ -505,16 +504,16 @@ Entry types are data. A new server starts with ten (below); change, remove or ad
 
 - **Name** (fixed once created) and **folder** (where accepted entries go; not `inbox` or `archive`).
 - **Description:** shown to you, and given to the model when it extracts entries, so it decides what the model files under the type.
-- **Due dates:** its entries can have a due date, be completed, and get reminders; they are the ones listed under **Commitments**. Without it, `due` is refused.
-- **Extractable** (default on): extraction from sources may propose it, and gives a due date only to types with due dates.
-- **Schedules:** its entries may carry a repeating reminder (`remind`, a cron line, and optionally `remind_until`), which reminds you each time it fires. See [Setting reminders](#setting-reminders).
+- **Extractable** (default on): extraction from sources may propose it.
 
-The starting types: `commitment` (due dates), `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, `sensitive` (not extractable), and `routine` (schedules).
+A type carries no behaviour: dates and schedules are [reminders](#9-reminders), linked to an entry of any type. Earlier builds' `due_dates` and `schedules` options are dropped from stored settings and refused in new actions.
 
-Removing a type keeps existing entries as they are, but new entries cannot use it, and if it had due dates its entries are no longer listed or reminded. The last type cannot be removed. With no extractable type, ingest is unavailable. Changing a type's folder sends new entries to the new folder; old ones stay.
+The starting types: `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, `sensitive` (not extractable), and `routine`.
+
+Removing a type keeps existing entries as they are, but new entries cannot use it. The last type cannot be removed. With no extractable type, ingest is unavailable. Changing a type's folder sends new entries to the new folder; old ones stay.
 
 ```bash
-mnemosyne-cli admin apply '{"action": "put_entry_type", "name": "chore", "folder": "chores", "description": "Housework with a date", "due_dates": true}'
+mnemosyne-cli admin apply '{"action": "put_entry_type", "name": "chore", "folder": "chores", "description": "Housework"}'
 mnemosyne-cli admin apply '{"action": "put_entry_type", "name": "howto", "folder": "howtos", "description": "Step-by-step instructions for recurring tasks"}'
 mnemosyne-cli admin apply '{"action": "remove_entry_type", "name": "concept"}'
 ```
@@ -587,7 +586,7 @@ The page shows the built-in prompts as they read now, under **Built-in prompt**.
 **Channels** are what you choose from in your reminder settings:
 
 - `log`: writes `reminder: <message>` to the server log (`journalctl -u mnemosyne`).
-- `webhook`: POSTs JSON to a URL, with an optional bearer token sent as `Authorization: Bearer …` (stored encrypted). The body is `{"event": {…}, "message": "Due today (2027-03-10): …"}`, where `event` holds the event id, the entry path, title, due date, kind (`upcoming`, `due_today`, `overdue`, `scheduled`, `manual`) and the days until or past the due date. Any 2xx answer counts as delivered. Point it at something that accepts JSON: the Telegram bot, a Home Assistant webhook automation, an n8n flow, or a small script that forwards `message` to your phone.
+- `webhook`: POSTs JSON to a URL, with an optional bearer token sent as `Authorization: Bearer …` (stored encrypted). The body is `{"event": {…}, "message": "Due today (2027-03-10): …"}`, where `event` holds the event id, the entry path, title, a deadline's date and `deadline_id`, kind (`upcoming`, `due_today`, `overdue` for a deadline; `manual` for a reminder set for a time; `scheduled` only from earlier builds) and the days until or past the deadline. Any 2xx answer counts as delivered. Point it at something that accepts JSON: the Telegram bot, a Home Assistant webhook automation, an n8n flow, or a small script that forwards `message` to your phone.
 
 ```bash
 mnemosyne-cli admin apply '{"action": "put_channel", "name": "journal", "kind": "log"}'
@@ -712,7 +711,7 @@ Then give the new token to every client: sign in to the web UI again, update `MN
 | HTTP 409 on a configuration change | Something else changed the configuration meanwhile; reload and retry |
 | A red banner in **Admin**: "could not use part of its configuration at startup" | Something stored no longer works (a provider key environment variable missing). The server started without it; fix it from **Admin** |
 | The server refuses to start: "found N space repositories" | A state directory from a multi-space build with several spaces. Merge them into one (see [Upgrading from a multi-space build](#upgrading-from-a-multi-space-build)) |
-| No reminders | Check, in order: the commitment is `active`, not done, and has a `due` date; your **Settings** have reminders on, a channel chosen, and the right time zone and time of day; that channel exists in **Admin → Reminders**; **Reminders** shows the reminder and its delivery state; `journalctl -u mnemosyne` for errors |
+| No reminders | Check, in order: **Reminders → Coming up** lists it (a deadline until it is done); your **Settings** have reminders on, a channel chosen, and the right time zone and time of day; that channel exists in **Admin → Reminders**; **Reminders** shows the reminder and its delivery state; `journalctl -u mnemosyne` for errors |
 | Search misses obvious matches by meaning | No **embed** route: search matches words only. Route `embed` to an embedding model, such as `nomic-embed-text` on a local Ollama |
 | "contains what looks like a … key; remove it" when writing or ingesting | The text contains an API key or private key. Remove it; the service will not commit secrets |
 | Ingest says "already ingested" | That exact text was ingested before. Tick **Extract again** / `--force` to extract anyway |
@@ -724,7 +723,7 @@ Then give the new token to every client: sign in to the web UI again, update `MN
 
 ### REST API
 
-All endpoints except `/healthz` need `Authorization: Bearer <owner token>`. Every list (search hits, inbox items, commitments, reminders, ingest jobs, configuration history) comes in pages: send `limit` (1 to 500; each list has its own default) and `offset` (from 0, at most 10 000), and the answer carries `page: {offset, limit, next_offset}`, where `next_offset` is absent on the last page. Errors are `{"code": "...", "error": "..."}` with HTTP 400 (including a body that does not fit the request: an unknown field, a field that does not belong with the others, a value out of range; the message names it), 401, 404, 409, 503 (not configured) or 502 (model provider failed).
+All endpoints except `/healthz` need `Authorization: Bearer <owner token>`. Every list (search hits, inbox items, reminders, ingest jobs, configuration history) comes in pages: send `limit` (1 to 500; each list has its own default) and `offset` (from 0, at most 10 000), and the answer carries `page: {offset, limit, next_offset}`, where `next_offset` is absent on the last page. Errors are `{"code": "...", "error": "..."}` with HTTP 400 (including a body that does not fit the request: an unknown field, a field that does not belong with the others, a value out of range; the message names it), 401, 404, 409, 503 (not configured) or 502 (model provider failed).
 
 | Method | Path | Body or query | Purpose |
 |---|---|---|---|
@@ -733,10 +732,10 @@ All endpoints except `/healthz` need `Authorization: Bearer <owner token>`. Ever
 | `POST` | `/v1/converse` | `messages`: `[{role: user\|assistant, text}]`, oldest first, the last the owner's, at most 60 | The assistant's answer: `reply`, and the `actions` (tools) it used. The server keeps no conversation between calls |
 | `POST` | `/v1/search` | `query`, `entry_types`, `include_inbox`, `include_archived`, `as_of_date`, `limit`, `offset` | Search |
 | `GET` | `/v1/entries/{path}` | | Read an entry and its links (`links` maps each link as written to the entry path it leads to) |
-| `PATCH` | `/v1/entries/{path}` | `path`, `title`, `entry_type`, `body`, `status`, `stale_after`, `due`, `remind`, `remind_until`, `attribution`, `author`, `sources`, `extra` | Change an entry (not an inbox proposal, not `index.md`): fields left out stay, `null` removes an optional one, `extra` values set your own fields and `null` removes them. A new `path` renames or moves it: every link and path reference to it is rewritten and its reminders follow, in one commit. `status: archived` moves it under `archive/`, `active` brings it back. Answers `previous_path`, `path`, `status`, `relinked`, `reminders_moved` |
+| `PATCH` | `/v1/entries/{path}` | `path`, `title`, `entry_type`, `body`, `status`, `stale_after`, `attribution`, `author`, `sources`, `extra` | Change an entry (not an inbox proposal, not `index.md`): fields left out stay, `null` removes an optional one, `extra` values set your own fields and `null` removes them. A new `path` renames or moves it: every link and path reference to it is rewritten and its reminders follow, in one commit. `status: archived` moves it under `archive/`, `active` brings it back. Answers `previous_path`, `path`, `status`, `relinked`, `reminders_moved` |
 | `DELETE` | `/v1/entries/{path}` | | Delete an entry (git history keeps it); `dangling_links_from` lists entries whose links now lead nowhere |
 | `GET` | `/v1/inbox` | `limit`, `offset` | List the inbox |
-| `POST` | `/v1/inbox` | `entry_type`, `title`, `body`, `attribution`, `sources`, `target_path`, `stale_after`, `due`, `extra` | Propose an entry (201, or 200 with `outcome: duplicate`) |
+| `POST` | `/v1/inbox` | `entry_type`, `title`, `body`, `attribution`, `sources`, `target_path`, `stale_after`, `due` (a deadline set on accept), `extra` | Propose an entry (201, or 200 with `outcome: duplicate`) |
 | `POST` | `/v1/inbox/review` | `inbox_path`, `decision`, and only what that decision takes: `accept`/`edit`: `destination_path`, `title`, `body`, `entry_type`, `stale_after` (an edit changes at least one); `merge`: `merge_into`, `body`; `reject`: nothing | Review a proposal |
 | `POST` | `/v1/inbox/merge-draft` | `inbox_path`, `merge_into` | The chat model's draft of the merged `body` (and `drafted_by`); changes nothing |
 | `POST` | `/v1/ingest` | `source_kind`, `source_reference`, `format`, `content`, `captured_at`, `owner_names`, `force` | Queue a source; answers 202 with the job |
@@ -744,16 +743,15 @@ All endpoints except `/healthz` need `Authorization: Bearer <owner token>`. Ever
 | `GET` | `/v1/ingest/jobs/{job_id}` | | One job: state, progress, report or error |
 | `DELETE` | `/v1/ingest/jobs/{job_id}` | | Cancel a queued job, or stop a running one after its part |
 | `GET` | `/v1/graph` | `include_inbox`, `include_archived` | The knowledge graph: `nodes` (`id` is the entry path; `missing` for links to nothing, named by the link target), `edges` (`source` and `target` of each link), `truncated` past 5000 nodes |
-| `GET` | `/v1/commitments` | `include_inbox`, `include_archived`, `include_completed`, `limit`, `offset` | List commitments |
-| `POST` | `/v1/commitments/complete` | `path`, and `completed_on` or `reopen: true` (not both) | Complete or reopen |
 | `GET` | `/v1/notifications/preferences` | | The reminder settings and the available channels |
 | `PUT` | `/v1/notifications/preferences` | any of `enabled`, `channels`, `lead_days`, `remind_on_due_date`, `overdue_repeat_days`, `overdue_horizon_days`, `deliver_at`, `timezone` | Change them |
 | `GET` | `/v1/reminders` | `limit`, `offset` | Sent reminders, with delivery states and `event_id` |
-| `POST` | `/v1/reminders` | `message`, one of `in` / `at` / `cron`, `timezone?`, `link?` (an entry path), `channels?` | Set a reminder (201) |
-| `GET` | `/v1/reminders/upcoming` | `limit`, `offset` | Set reminders and schedules to come |
-| `DELETE` | `/v1/reminders/upcoming/{reminder_id}` | | Cancel a set reminder |
+| `POST` | `/v1/reminders` | `message`, one of `in` / `at` / `cron` / `due` (a deadline, `YYYY-MM-DD`), `timezone?` (not with `due`), `link?` (an entry path), `channels?` | Set a reminder (201) |
+| `GET` | `/v1/reminders/upcoming` | `link?` (an entry path), `limit`, `offset` | Reminders to come and open deadlines, overdue first: `source` (`set` or `deadline`), `repeat` (`once`, `deadline` or the cron line), `due` |
+| `POST` | `/v1/reminders/upcoming/{reminder_id}/done` | | Finish a reminder for good (a deadline met, a schedule stopped) |
+| `DELETE` | `/v1/reminders/upcoming/{reminder_id}` | | Cancel a reminder |
 | `POST` | `/v1/reminders/{event_id}/snooze` | `in?` (default `10m`) | Bring a sent reminder back later |
-| `POST` | `/v1/reminders/{event_id}/done` | | Mark a sent reminder done |
+| `POST` | `/v1/reminders/{event_id}/done` | | Mark a sent reminder done; for a deadline's notice, the deadline is met |
 | `GET` | `/v1/admin` | | The configuration, stored secret names (never secrets), problems, and the choices the actions accept |
 | `POST` | `/v1/admin/actions` | one action (below) | Make a change |
 | `GET` | `/v1/admin/providers/{provider}/models` | | The models the provider offers, asked of it with its stored key |
@@ -775,7 +773,7 @@ Fields marked `?` are optional. Secrets are sent as `{"set": "value"}` to set or
 | `set_committer` | `name`, `email` |
 | `set_owner_names` | `names`: the names the owner goes by in sources |
 | `set_instructions` | `task`: `assistant` or `extraction`, `text?` (at most 8000 characters; left out, the instructions are cleared) |
-| `put_entry_type` | `name`, `folder`, `description`, `due_dates?` (default false), `extractable?` (default true), `schedules?` (default false) |
+| `put_entry_type` | `name`, `folder`, `description`, `extractable?` (default true) |
 | `remove_entry_type` | `name` (not the last type) |
 
 Every field is checked when the request is read: names must be lowercase identifiers, URLs absolute `http(s)://`, emails real addresses, numbers in range, and combinations that cannot work (an option the chosen kind does not take, a webhook without a URL) are refused with a 400 that names the field. Nothing is stored.
@@ -784,11 +782,11 @@ The answer is `{"summary": "...", "revision": 7}` (the new configuration revisio
 
 ### MCP tools
 
-`converse` (the assistant), `search`, `read`, `update_entry` (the entry is `path`, a rename is `new_path`), `delete_entry`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `list_commitments`, `complete_commitment`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`. The endpoint is `POST /mcp` with the owner token; `tools/list` describes each tool's arguments.
+`converse` (the assistant), `search`, `read`, `update_entry` (the entry is `path`, a rename is `new_path`), `delete_entry`, `remember`, `ingest`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `finish_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `provider_models`, `administer` (takes one admin action), `admin_history`. The endpoint is `POST /mcp` with the owner token; `tools/list` describes each tool's arguments.
 
 ### CLI commands
 
-List commands (`search`, `inbox list`, `commitments`, `reminders`, `upcoming`, `ingest-jobs`, `admin history`) take `--limit` and `--offset`; when more follow, they end with `More: add --offset N`. In the web UI every list has **Previous** and **Next** under it.
+List commands (`search`, `inbox list`, `reminders`, `upcoming`, `ingest-jobs`, `admin history`) take `--limit` and `--offset`; when more follow, they end with `More: add --offset N`. In the web UI every list has **Previous** and **Next** under it.
 
 | Command | Purpose |
 |---|---|
@@ -796,10 +794,10 @@ List commands (`search`, `inbox list`, `commitments`, `reminders`, `upcoming`, `
 | `mnemosyne-cli chat [MESSAGE…]` | Ask the assistant one question, or without one talk line by line (an empty line ends) |
 | `mnemosyne-cli search <query> [--type T]… [--include-inbox] [--include-archived] [--as-of D] [--limit N]` | Search |
 | `mnemosyne-cli read <path>` | Read an entry |
-| `mnemosyne-cli edit <path> [--title …] [--type …] [--body …\|--body-file …] [--status …] [--stale-after …] [--due …] [--remind …] [--attribution …] [--author …] [--source …]… [--extra KEY=VALUE]… [--unset KEY]…` | Change an entry; `--clear-<field>` removes an optional field |
+| `mnemosyne-cli edit <path> [--title …] [--type …] [--body …\|--body-file …] [--status …] [--stale-after …] [--attribution …] [--author …] [--source …]… [--extra KEY=VALUE]… [--unset KEY]…` | Change an entry; `--clear-<field>` removes an optional field |
 | `mnemosyne-cli mv <path> <new-path>` | Rename or move an entry; links and reminders follow |
 | `mnemosyne-cli rm <path>` | Delete an entry |
-| `mnemosyne-cli remember --type T --title … --body … [--attribution A] [--source X]… [--target-path P] [--stale-after D] [--due D] [--extra KEY=VALUE]…` | Propose an entry |
+| `mnemosyne-cli remember --type T --title … --body … [--attribution A] [--source X]… [--target-path P] [--stale-after D] [--due D] [--extra KEY=VALUE]…` | Propose an entry; `--due` is a deadline set on accept |
 | `mnemosyne-cli ingest [FILE or -] [--format text\|markdown\|chat-json] [--owner NAME]… [--source-kind K] [--source-reference R] [--captured-at TIME] [--force]` | Queue a source; prints the job id |
 | `mnemosyne-cli ingest-jobs`, `ingest-job ID`, `cancel-ingest ID` | Follow, read and cancel ingest jobs |
 | `mnemosyne-cli inbox list` | List the inbox |
@@ -809,11 +807,9 @@ List commands (`search`, `inbox list`, `commitments`, `reminders`, `upcoming`, `
 | `mnemosyne-cli inbox draft-merge <inbox-path> --into P` | Print the chat model's merged text; changes nothing |
 | `mnemosyne-cli inbox reject <inbox-path>` | Reject |
 | `mnemosyne-cli graph [--include-inbox] [--include-archived]` | The knowledge graph, as `source -> target` lines (`--json` for all of it) |
-| `mnemosyne-cli commitments [--include-completed] [--include-inbox] [--include-archived] [--limit N] [--offset N]` | List commitments |
-| `mnemosyne-cli complete <path> [--on D \| --reopen]` | Complete or reopen |
 | `mnemosyne-cli reminders [--limit N] [--offset N]` | Sent reminders |
-| `mnemosyne-cli remind MESSAGE (--in W | --at T | --cron C) [--timezone Z] [--link path] [--channel C]…` | Set a reminder |
-| `mnemosyne-cli upcoming`, `cancel-reminder ID`, `snooze EVENT [--in W]`, `done EVENT` | What is coming; cancel, snooze, done |
+| `mnemosyne-cli remind MESSAGE (--in W | --at T | --cron C | --due D) [--timezone Z] [--link path] [--channel C]…` | Set a reminder |
+| `mnemosyne-cli upcoming [--link path]`, `finish ID`, `cancel-reminder ID`, `snooze EVENT [--in W]`, `done EVENT` | What is coming; finish, cancel, snooze, done |
 | `mnemosyne-cli notify show` | The reminder settings |
 | `mnemosyne-cli notify set [--enable\|--disable] [--channel C]… [--no-channels] [--lead-days 7,1] [--remind-on-due-date true\|false] [--overdue-every N] [--overdue-horizon N] [--at HH:MM] [--timezone TZ]` | Change them |
 | `mnemosyne-cli admin show` | Owner names, models, entry types, reminders, git identity |

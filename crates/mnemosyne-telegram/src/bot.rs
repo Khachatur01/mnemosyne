@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use mnemosyne_cli::{
-    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliConverseTurn, CliError, CliFile,
-    CliIngestRequest, CliPage, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest,
-    CliSourceFormat, MnemosyneRestClient,
+    CliConverseTurn, CliError, CliFile, CliIngestRequest, CliPage, CliReviewDecision,
+    CliReviewInboxRequest, CliSearchRequest, CliSourceFormat, MnemosyneRestClient,
 };
 
 use mnemosyne_llm::agent::{
@@ -50,7 +49,7 @@ reads them and proposes what is worth keeping.\n\
 • /new — start a new conversation\n\
 • /capture TEXT — extract entries from a note, without conversation\n\
 • /inbox — review what was captured\n\
-• /tasks — open commitments\n\
+• /reminders — what is coming, with Done and Cancel\n\
 • /search WORDS — find entries\n\
 • /status — whether this chat is linked and reminders are on\n\
 • /unlink — disconnect this chat";
@@ -82,18 +81,12 @@ pub struct PushedReminder {
 pub struct PushedEvent {
     #[serde(default)]
     pub event_id: String,
-    /// `upcoming`, `due_today`, `overdue` (a commitment), `scheduled` or `manual`.
+    /// `upcoming`, `due_today`, `overdue` (a deadline's notices) or `manual`.
     #[serde(default)]
     pub kind: String,
     /// The entry it is about, when it is about one.
     #[serde(default)]
     pub entry_path: Option<String>,
-}
-
-impl PushedEvent {
-    fn is_commitment(&self) -> bool {
-        matches!(self.kind.as_str(), "upcoming" | "due_today" | "overdue")
-    }
 }
 
 /// What a chat has said to the assistant lately. Kept in memory only: a
@@ -298,8 +291,8 @@ impl Bot {
     }
 
     /// Sends a reminder to every linked chat (they all belong to the one
-    /// owner), with buttons: a commitment can be completed, any other
-    /// reminder marked done, and every reminder snoozed for ten minutes.
+    /// owner), with buttons: Done (for a deadline's notice, the deadline is
+    /// met and sends no more) and Snooze for ten minutes.
     pub async fn send_reminder(&self, reminder: &PushedReminder) -> Result<usize, PushError> {
         let event = &reminder.event;
         let chats: Vec<i64> = self
@@ -314,26 +307,17 @@ impl Bot {
         let telegram = self.telegram().ok_or(PushError::NoTelegram)?;
         for chat_id in &chats {
             let mut buttons = Vec::new();
-            let finish = match &event.entry_path {
-                Some(path) if event.is_commitment() => {
-                    Some(("Complete", PendingAction::Complete { path: path.clone() }))
-                }
-                _ if !event.event_id.is_empty() => Some((
-                    "Done",
+            if !event.event_id.is_empty() {
+                let id = self.state.remember_action(
+                    *chat_id,
                     PendingAction::Dismiss {
                         event_id: event.event_id.clone(),
                     },
-                )),
-                _ => None,
-            };
-            if let Some((label, action)) = finish {
-                let id = self.state.remember_action(*chat_id, action)?;
+                )?;
                 buttons.push(Button {
-                    label: label.to_owned(),
+                    label: "Done".to_owned(),
                     data: format!("{CALLBACK_PREFIX}{id}"),
                 });
-            }
-            if !event.event_id.is_empty() {
                 let id = self.state.remember_action(
                     *chat_id,
                     PendingAction::Snooze {
@@ -411,7 +395,7 @@ impl Bot {
             Some("unlink") => self.unlink(chat_id).await,
             Some("status" | "whoami") => self.status(chat_id).await,
             Some("inbox") => self.inbox(chat_id).await,
-            Some("tasks" | "commitments") => self.tasks(chat_id).await,
+            Some("reminders" | "tasks" | "commitments") => self.upcoming(chat_id).await,
             Some("search") => self.search(chat_id, argument).await,
             Some("new" | "reset") => {
                 self.forget_conversation(chat_id);
@@ -848,7 +832,9 @@ impl Bot {
         }
     }
 
-    async fn tasks(&self, chat_id: i64) {
+    /// `/reminders`: what is coming and open deadlines, overdue ones first,
+    /// each with Done and Cancel.
+    async fn upcoming(&self, chat_id: i64) {
         let Some(chat) = self.state.chat(chat_id) else {
             return self.reply_not_linked(chat_id).await;
         };
@@ -856,43 +842,67 @@ impl Bot {
             Ok(client) => client,
             Err(error) => return self.report_failure(chat_id, &error).await,
         };
-        let filter = CliCommitmentsFilter {
-            page: CliPage {
-                limit: Some(10),
-                offset: None,
-            },
-            ..CliCommitmentsFilter::default()
+        let page = CliPage {
+            limit: Some(10),
+            offset: None,
         };
-        let listing = match client.list_commitments(filter).await {
+        let listing = match client.upcoming_reminders(None, page).await {
             Ok(listing) => listing,
             Err(error) => return self.report_failure(chat_id, &error).await,
         };
-        if listing.commitments.is_empty() {
-            return self.reply(chat_id, "No open commitments.").await;
+        let reminders = listing["reminders"].as_array().cloned().unwrap_or_default();
+        if reminders.is_empty() {
+            return self.reply(chat_id, "Nothing to come.").await;
         }
-        for commitment in &listing.commitments {
-            let title = commitment.title.as_deref().unwrap_or(&commitment.path);
-            let due = commitment
-                .due
-                .map(|due| format!(" — due {due}"))
-                .unwrap_or_default();
-            let text = format!("{title}{due}");
-            let buttons: Vec<Button> = match self.remember(
-                chat_id,
-                PendingAction::Complete {
-                    path: commitment.path.clone(),
-                },
-            ) {
-                Some(id) => vec![Button {
-                    label: "Done".to_owned(),
-                    data: format!("{CALLBACK_PREFIX}{id}"),
-                }],
-                None => Vec::new(),
+        let today = chrono::Utc::now().date_naive();
+        for reminder in &reminders {
+            let Some(reminder_id) = reminder["reminder_id"].as_str() else {
+                continue;
             };
+            let title = reminder["title"].as_str().unwrap_or("(untitled)");
+            let when = match reminder["due"]
+                .as_str()
+                .and_then(|due| chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d").ok())
+            {
+                Some(due) if due < today => format!("due {due}, overdue"),
+                Some(due) => format!("due {due}"),
+                None => {
+                    let next = reminder["next_fire_at"].as_str().unwrap_or_default();
+                    match reminder["repeat"].as_str() {
+                        Some("once") | None => format!("at {next}"),
+                        Some(repeat) => format!("{repeat}, next {next}"),
+                    }
+                }
+            };
+            let mut text = format!("{title} — {when}");
+            if let Some(link) = reminder["link"].as_str() {
+                text.push_str(&format!("\n[{link}]"));
+            }
+            let mut buttons = Vec::new();
+            for (label, action) in [
+                (
+                    "Done",
+                    PendingAction::Finish {
+                        reminder_id: reminder_id.to_owned(),
+                    },
+                ),
+                (
+                    "Cancel",
+                    PendingAction::Cancel {
+                        reminder_id: reminder_id.to_owned(),
+                    },
+                ),
+            ] {
+                if let Some(id) = self.remember(chat_id, action) {
+                    buttons.push(Button {
+                        label: label.to_owned(),
+                        data: format!("{CALLBACK_PREFIX}{id}"),
+                    });
+                }
+            }
             self.reply_with(chat_id, &text, &buttons).await;
         }
     }
-
     async fn search(&self, chat_id: i64, query: &str) {
         let Some(chat) = self.state.chat(chat_id) else {
             return self.reply_not_linked(chat_id).await;
@@ -988,9 +998,17 @@ impl Bot {
                     .await
                     .map(|_| "Rejected.".to_owned())
             }
-            PendingAction::Complete { path } => complete(&client, path)
+            PendingAction::Complete { .. } => {
+                Ok("Commitments are reminders now: send /reminders.".to_owned())
+            }
+            PendingAction::Finish { reminder_id } => client
+                .finish_reminder(reminder_id)
                 .await
-                .map(|()| "Marked done.".to_owned()),
+                .map(|_| "Done.".to_owned()),
+            PendingAction::Cancel { reminder_id } => client
+                .cancel_reminder(reminder_id)
+                .await
+                .map(|_| "Cancelled.".to_owned()),
             PendingAction::Snooze { event_id } => client
                 .snooze_reminder(event_id, None)
                 .await
@@ -1116,8 +1134,6 @@ async fn assistant_context(
                 name: text(&entry_type["name"]),
                 folder: text(&entry_type["folder"]),
                 description: text(&entry_type["description"]),
-                due_dates: entry_type["due_dates"].as_bool().unwrap_or(false),
-                schedules: entry_type["schedules"].as_bool().unwrap_or(false),
             })
             .collect(),
     })
@@ -1188,17 +1204,6 @@ async fn review(
         merge_into: None,
     };
     Ok(client.review_inbox(&request).await?.final_path)
-}
-
-async fn complete(client: &MnemosyneRestClient, path: &str) -> Result<(), CliError> {
-    client
-        .complete_commitment(&CliCompleteCommitmentRequest {
-            path: path.to_owned(),
-            completed_on: None,
-            reopen: false,
-        })
-        .await
-        .map(|_| ())
 }
 
 /// `/command@botname rest` becomes (`command`, `rest`); plain text has no command.

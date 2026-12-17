@@ -9,7 +9,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use mnemosyne_core::{
-    CheckedValueError, EmailAddress, EntryType, Line, RESERVED_FOLDERS, seed_types,
+    CheckedValueError, EmailAddress, EntryType, Line, RESERVED_FOLDERS, StoredEntryType, seed_types,
 };
 use mnemosyne_ingest::IngestSettings;
 use mnemosyne_llm::{LlmConfig, LlmTask, check_provider, check_route};
@@ -213,9 +213,9 @@ struct StoredSettings {
     instructions: ModelInstructions,
     #[serde(default, rename = "spaces")]
     earlier_spaces: Vec<EarlierSpace>,
-    types: Option<Vec<EntryType>>,
+    types: Option<Vec<StoredEntryType>>,
     #[serde(default, rename = "entry_types")]
-    earlier_custom_types: Vec<EntryType>,
+    earlier_custom_types: Vec<StoredEntryType>,
     #[serde(default)]
     llm: Value,
     #[serde(default)]
@@ -235,15 +235,18 @@ impl TryFrom<StoredSettings> for ServiceSettings {
     type Error = String;
 
     fn try_from(stored: StoredSettings) -> Result<Self, Self::Error> {
-        let entry_types = stored.types.unwrap_or_else(|| {
-            let mut types = seed_types();
-            for custom_type in stored.earlier_custom_types {
-                if !types.iter().any(|seed| seed.name == custom_type.name) {
-                    types.push(custom_type);
+        let entry_types = match stored.types {
+            Some(types) => types.into_iter().map(EntryType::from).collect(),
+            None => {
+                let mut types = seed_types();
+                for custom_type in stored.earlier_custom_types.into_iter().map(EntryType::from) {
+                    if !types.iter().any(|seed| seed.name == custom_type.name) {
+                        types.push(custom_type);
+                    }
                 }
+                types
             }
-            types
-        });
+        };
         let llm = match without_retired_providers(stored.llm) {
             Value::Null => LlmConfig::default(),
             llm => serde_json::from_value(llm).map_err(|error| format!("llm: {error}"))?,
@@ -453,7 +456,6 @@ mod tests {
         assert_eq!(names.len(), 11);
         assert_eq!(names[0], "commitment");
         assert_eq!(names[10], "howto");
-        assert!(earlier.entry_types[0].due_dates);
 
         // Stored again, the document has the whole list and reads back as is.
         let stored = serde_json::to_value(&earlier).unwrap();

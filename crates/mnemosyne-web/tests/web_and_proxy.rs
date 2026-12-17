@@ -131,8 +131,8 @@ async fn serves_the_app_and_passes_api_calls_through() {
     let proposal: Value = proposal.json().await.unwrap();
     let inbox_path = proposal["inbox_path"].as_str().unwrap().to_owned();
 
-    let commitments: Value = client
-        .get(format!("{web_url}/api/v1/commitments?include_inbox=true"))
+    let inbox: Value = client
+        .get(format!("{web_url}/api/v1/inbox?limit=5"))
         .bearer_auth(OWNER_TOKEN)
         .send()
         .await
@@ -140,7 +140,8 @@ async fn serves_the_app_and_passes_api_calls_through() {
         .json()
         .await
         .unwrap();
-    assert_eq!(commitments["commitments"][0]["title"], "Renew passport");
+    assert_eq!(inbox["items"][0]["title"], "Renew passport");
+    assert_eq!(inbox["items"][0]["due"], "2027-02-01");
 
     let entry: Value = client
         .get(format!("{web_url}/api/v1/entries/{inbox_path}"))

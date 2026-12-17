@@ -1014,7 +1014,7 @@ mod tests {
             json!({"action": "route_task", "task": "chat", "routes": [{"provider": "a", "model": "m"}, {"provider": "a", "model": "m"}]}),
             json!({"action": "route_task", "task": "chat", "route": {"provider": "a", "model": "m"}}),
             json!({"action": "put_entry_type", "name": "howto", "folder": "../etc", "description": "x"}),
-            json!({"action": "put_entry_type", "name": "chore", "folder": "chores", "description": "x", "due_dates": "yes"}),
+            json!({"action": "put_entry_type", "name": "chore", "folder": "chores", "description": "x", "due_dates": true}),
         ];
         for action in refused {
             assert!(parse(action.clone()).is_err(), "should not parse: {action}");
@@ -1023,12 +1023,11 @@ mod tests {
 
     #[test]
     fn valid_actions_parse_into_their_one_shape() {
-        let chore = parse(json!({"action": "put_entry_type", "name": "chore", "folder": "chores", "description": "Housework", "due_dates": true})).unwrap();
+        let chore = parse(json!({"action": "put_entry_type", "name": "chore", "folder": "chores", "description": "Housework", "extractable": false})).unwrap();
         assert!(matches!(
             chore,
             AdminAction::PutEntryType(EntryType {
-                due_dates: true,
-                extractable: true,
+                extractable: false,
                 ..
             })
         ));

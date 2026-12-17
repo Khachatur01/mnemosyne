@@ -15,13 +15,12 @@ use crate::admin::{
     AdminAction, AdminOutcome, AdminOverview, HistoryPage, HistoryQueryParams, ProviderModels,
 };
 use crate::api_types::{
-    CommitmentsQueryParams, CompleteCommitmentRequest, CompleteCommitmentResponse, ConverseRequest,
-    ConverseResponse, DeleteEntryResponse, EntryView, IngestJobView, IngestJobsQuery,
-    IngestJobsResponse, IngestRequest, ListCommitmentsResponse, ListInboxResponse,
-    ListRemindersResponse, MergeDraftRequest, MergeDraftResponse, NotificationPreferenceUpdate,
+    ConverseRequest, ConverseResponse, DeleteEntryResponse, EntryView, IngestJobView,
+    IngestJobsQuery, IngestJobsResponse, IngestRequest, ListInboxResponse, ListRemindersResponse,
+    MergeDraftRequest, MergeDraftResponse, NotificationPreferenceUpdate,
     NotificationPreferenceView, PageQuery, ProposalOutcome, RemindersQueryParams,
     ReviewInboxRequest, ReviewInboxResponse, SearchRequest, SearchResponse, SessionView,
-    SetReminderRequest, SetReminderView, SnoozeRequest, UpcomingRemindersResponse,
+    SetReminderRequest, SetReminderView, SnoozeRequest, UpcomingQuery, UpcomingRemindersResponse,
     UpdateEntryRequest, UpdateEntryResponse, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::error::ServerError;
@@ -114,8 +113,6 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
             get(handle_ingest_job).delete(handle_cancel_ingest_job),
         )
         .route("/v1/graph", get(handle_graph))
-        .route("/v1/commitments", get(handle_list_commitments))
-        .route("/v1/commitments/complete", post(handle_complete_commitment))
         .route(
             "/v1/notifications/preferences",
             get(handle_get_preferences).put(handle_update_preferences),
@@ -128,6 +125,10 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
         .route(
             "/v1/reminders/upcoming/{reminder_id}",
             axum::routing::delete(handle_cancel_reminder),
+        )
+        .route(
+            "/v1/reminders/upcoming/{reminder_id}/done",
+            post(handle_finish_reminder),
         )
         .route(
             "/v1/reminders/{event_id}/snooze",
@@ -337,26 +338,6 @@ async fn handle_graph(
     Ok(Json(service.knowledge_graph(token, options).await?))
 }
 
-async fn handle_list_commitments(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-    ApiQuery(params): ApiQuery<CommitmentsQueryParams>,
-) -> Result<Json<ListCommitmentsResponse>, ServerError> {
-    let token = extract_bearer_token(&headers);
-    let response = service.list_commitments(token, params.options()).await?;
-    Ok(Json(response))
-}
-
-async fn handle_complete_commitment(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-    ApiJson(request): ApiJson<CompleteCommitmentRequest>,
-) -> Result<Json<CompleteCommitmentResponse>, ServerError> {
-    let token = extract_bearer_token(&headers);
-    let response = service.complete_commitment(token, request).await?;
-    Ok(Json(response))
-}
-
 async fn handle_get_preferences(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
@@ -391,10 +372,19 @@ async fn handle_set_reminder(
 async fn handle_upcoming_reminders(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
-    ApiQuery(page): ApiQuery<PageQuery>,
+    ApiQuery(query): ApiQuery<UpcomingQuery>,
 ) -> Result<Json<UpcomingRemindersResponse>, ServerError> {
     let token = extract_bearer_token(&headers);
-    Ok(Json(service.upcoming_reminders(token, page).await?))
+    Ok(Json(service.upcoming_reminders(token, query).await?))
+}
+
+async fn handle_finish_reminder(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(reminder_id): Path<String>,
+) -> Result<Json<SetReminderView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.finish_reminder(token, &reminder_id).await?))
 }
 
 async fn handle_cancel_reminder(

@@ -17,103 +17,98 @@ pub struct EntryType {
     pub folder: FolderName,
     /// What the type is for; shown to people and to the extraction model.
     pub description: Line,
-    /// Entries can have a due date and an assignee, be completed, and get
-    /// reminders.
-    #[serde(default)]
-    pub due_dates: bool,
     /// Extraction from sources may propose it.
     #[serde(default = "extractable_by_default")]
     pub extractable: bool,
-    /// Entries can carry a `remind` schedule (cron) that reminds their
-    /// owner each time it fires.
-    #[serde(default)]
-    pub schedules: bool,
+}
+
+/// An entry type as stored settings hold it, including the options of
+/// earlier builds (`due_dates`, `schedules`), which are read and dropped:
+/// due dates and schedules are reminders now.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredEntryType {
+    name: EntryTypeName,
+    folder: FolderName,
+    description: Line,
+    #[serde(default = "extractable_by_default")]
+    extractable: bool,
+    #[serde(default, rename = "due_dates")]
+    _due_dates: bool,
+    #[serde(default, rename = "schedules")]
+    _schedules: bool,
+}
+
+impl From<StoredEntryType> for EntryType {
+    fn from(stored: StoredEntryType) -> Self {
+        Self {
+            name: stored.name,
+            folder: stored.folder,
+            description: stored.description,
+            extractable: stored.extractable,
+        }
+    }
 }
 
 fn extractable_by_default() -> bool {
     true
 }
 
-/// (name, folder, description, due dates, extractable, schedules)
-const SEED_TYPES: [(&str, &str, &str, bool, bool, bool); 10] = [
+/// (name, folder, description, extractable)
+const SEED_TYPES: [(&str, &str, &str, bool); 10] = [
     (
         "commitment",
         "commitments",
         "Someone will do something: who, what and by when.",
         true,
-        true,
-        false,
     ),
-    (
-        "decision",
-        "decisions",
-        "What was decided, and why.",
-        false,
-        true,
-        false,
-    ),
+    ("decision", "decisions", "What was decided, and why.", true),
     (
         "person",
         "people",
         "Lasting facts about a person, such as role, relationship or how the owner knows them.",
-        false,
         true,
-        false,
     ),
     (
         "preference",
         "preferences",
         "What someone likes, dislikes, or wants done a certain way.",
-        false,
         true,
-        false,
     ),
     (
         "project",
         "projects",
         "The goal, scope or status of an ongoing effort.",
-        false,
         true,
-        false,
     ),
     (
         "event",
         "events",
         "Something that happened or is scheduled, with its date.",
-        false,
         true,
-        false,
     ),
     (
         "reference",
         "references",
         "Something worth finding again, such as a document, link, account or place.",
-        false,
         true,
-        false,
     ),
     (
         "concept",
         "concepts",
         "An idea or explanation worth keeping on its own.",
-        false,
         true,
-        false,
     ),
     (
         "sensitive",
         "sensitive",
         "Private material written by hand; never proposed by extraction.",
         false,
-        false,
-        false,
     ),
     (
         "routine",
         "routines",
         "Something done again and again on a schedule, such as watering plants or a weekly review.",
-        false,
-        true,
         true,
     ),
 ];
@@ -122,16 +117,12 @@ const SEED_TYPES: [(&str, &str, &str, bool, bool, bool); 10] = [
 pub fn seed_types() -> Vec<EntryType> {
     SEED_TYPES
         .iter()
-        .map(
-            |(name, folder, description, due_dates, extractable, schedules)| EntryType {
-                name: EntryTypeName::new(name).expect("seed type name"),
-                folder: FolderName::new(folder).expect("seed folder"),
-                description: Line::new(description).expect("seed description"),
-                due_dates: *due_dates,
-                extractable: *extractable,
-                schedules: *schedules,
-            },
-        )
+        .map(|(name, folder, description, extractable)| EntryType {
+            name: EntryTypeName::new(name).expect("seed type name"),
+            folder: FolderName::new(folder).expect("seed folder"),
+            description: Line::new(description).expect("seed description"),
+            extractable: *extractable,
+        })
         .collect()
 }
 
@@ -167,19 +158,6 @@ impl EntryTypeCatalog {
             .unwrap_or("notes")
     }
 
-    /// Whether entries of `name` are tracked by due date. Entries whose type
-    /// was removed, or lost the option, are no longer tracked.
-    pub fn has_due_dates(&self, name: &str) -> bool {
-        self.get(name)
-            .is_some_and(|entry_type| entry_type.due_dates)
-    }
-
-    /// Whether entries of `name` may carry a `remind` schedule.
-    pub fn has_schedules(&self, name: &str) -> bool {
-        self.get(name)
-            .is_some_and(|entry_type| entry_type.schedules)
-    }
-
     /// Types extraction may propose, in catalog order.
     pub fn extractable(&self) -> impl Iterator<Item = &EntryType> {
         self.types
@@ -200,14 +178,9 @@ mod tests {
             name: EntryTypeName::new("chore").unwrap(),
             folder: FolderName::new("chores").unwrap(),
             description: Line::new("Housework with a date").unwrap(),
-            due_dates: true,
             extractable: true,
-            schedules: false,
         });
         let catalog = EntryTypeCatalog::new(types);
-        assert!(catalog.has_due_dates("chore"));
-        assert!(!catalog.has_due_dates("commitment"), "removed");
-        assert!(!catalog.has_due_dates("decision"));
         assert_eq!(catalog.folder_for("chore"), "chores");
         assert_eq!(catalog.folder_for("commitment"), "notes");
         let extractable: Vec<&str> = catalog
@@ -224,7 +197,24 @@ mod tests {
             "name": "howto", "folder": "howtos", "description": "Steps"
         }))
         .unwrap();
-        assert!(!entry_type.due_dates);
         assert!(entry_type.extractable);
+        // Options of earlier builds are read and dropped.
+        let earlier: StoredEntryType = serde_json::from_value(serde_json::json!({
+            "name": "chore", "folder": "chores", "description": "Housework",
+            "due_dates": true, "schedules": false
+        }))
+        .unwrap();
+        let earlier = EntryType::from(earlier);
+        assert!(
+            serde_json::from_value::<EntryType>(serde_json::json!({
+                "name": "chore", "folder": "chores", "description": "Housework", "due_dates": true
+            }))
+            .is_err(),
+            "a new type has no such option"
+        );
+        assert_eq!(
+            serde_json::to_value(&earlier).unwrap(),
+            serde_json::json!({ "name": "chore", "folder": "chores", "description": "Housework", "extractable": true })
+        );
     }
 }

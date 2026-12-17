@@ -156,9 +156,7 @@ function entryTypeForm(definition) {
     maxlength: 300,
     placeholder: "Step-by-step instructions for recurring tasks",
   });
-  const dueDates = checkbox("Due dates: entries can have a due date, be completed, and get reminders", definition ? definition.due_dates : false);
   const extractable = checkbox("Extractable: extraction from sources may propose this type", definition ? definition.extractable : true);
-  const schedules = checkbox("Schedules: entries can carry a repeating reminder (such as every Saturday at 9:00)", definition ? definition.schedules : false);
   // Folders the service reserves are never accepted.
   folder.addEventListener("input", () => {
     folder.setCustomValidity(["inbox", "archive"].includes(folder.value.trim()) ? "inbox and archive are reserved" : "");
@@ -170,16 +168,12 @@ function entryTypeForm(definition) {
       name: name.value.trim(),
       folder: folder.value.trim(),
       description: description.value.trim(),
-      due_dates: dueDates.input.checked,
       extractable: extractable.input.checked,
-      schedules: schedules.input.checked,
     }),
     isNew ? "Add type" : "Save type",
     element("div", { class: "row" }, labelled("Name", name, isNew ? IDENTIFIER_HINT : "Names do not change."), labelled("Folder", folder, "Accepted entries go here; not inbox or archive.")),
     labelled("Description", description, "Shown in pickers, and to the model when it extracts entries."),
-    dueDates.label,
     extractable.label,
-    schedules.label,
   );
 }
 
@@ -189,13 +183,12 @@ function typesTab(overview) {
     element(
       "p",
       { class: "hint" },
-      "Every type can be changed or removed. What the service does differently follows each type's options: types with due dates get reminders and appear under Commitments; only extractable types are proposed by extraction. Removing a type keeps existing entries, but new ones cannot use it.",
+      "Every type can be changed or removed. What the service does differently follows each type's options: only extractable types are proposed by extraction. Dates and schedules are reminders, set on the Reminders page or an entry's page, not part of a type. Removing a type keeps existing entries, but new ones cannot use it.",
     ),
   ];
   parts.push(pagedList(types, (definition) => {
     const messageArea = element("div");
     const lastOne = types.length === 1 ? "The last type stays: entries need a type." : null;
-    const warning = definition.due_dates ? " Its entries will no longer be tracked or reminded." : "";
     return (
       element(
         "article",
@@ -206,8 +199,6 @@ function typesTab(overview) {
           "div",
           { class: "meta" },
           element("span", { class: "path" }, `${definition.folder}/`),
-          definition.due_dates ? badge("due dates", "accent") : null,
-          definition.schedules ? badge("schedules", "accent") : null,
           definition.extractable ? badge("extractable") : badge("not extracted"),
         ),
         messageArea,
@@ -219,7 +210,7 @@ function typesTab(overview) {
             tone: "danger",
             messageArea,
             blockedBecause: lastOne,
-            confirm: `Remove type “${definition.name}”? Existing entries keep it; new ones cannot use it.${warning}`,
+            confirm: `Remove type “${definition.name}”? Existing entries keep it; new ones cannot use it.`,
           }),
         ),
       )
@@ -650,7 +641,7 @@ function remindersAdminTab(overview) {
   const parts = [
     sectionCard(
       "Schedule",
-      "Reminders are sent on time: the scheduler wakes when the next one is due (a set reminder, a routine's schedule, or the delivery time for commitment reminders). The tick is the longest it waits in between, and when failed deliveries are retried.",
+      "Reminders are sent on time: the scheduler wakes when the next one is due (a set reminder, a schedule, or the delivery time for deadline notices). The tick is the longest it waits in between, and when failed deliveries are retried.",
       actionForm(
         { class: "stack" },
         () => ({

@@ -6,11 +6,10 @@ use std::process::ExitCode;
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use mnemosyne_cli::{
-    CliCommitmentsFilter, CliCompleteCommitmentRequest, CliConverseTurn, CliError, CliFile,
-    CliIngestJob, CliIngestRequest, CliMergeDraftRequest, CliNotificationPreferenceUpdate,
-    CliNotificationPreferenceView, CliPage, CliProposalOutcome, CliReviewDecision,
-    CliReviewInboxRequest, CliSearchRequest, CliSourceFormat, CliUpdateEntryResponse,
-    CliWriteInboxRequest, MnemosyneRestClient,
+    CliConverseTurn, CliError, CliFile, CliIngestJob, CliIngestRequest, CliMergeDraftRequest,
+    CliNotificationPreferenceUpdate, CliNotificationPreferenceView, CliPage, CliProposalOutcome,
+    CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliSourceFormat,
+    CliUpdateEntryResponse, CliWriteInboxRequest, MnemosyneRestClient,
 };
 use mnemosyne_core::ClaimAttribution;
 
@@ -199,6 +198,7 @@ enum Command {
         target_path: Option<String>,
         #[arg(long)]
         stale_after: Option<NaiveDate>,
+        /// A deadline: accepting the proposal sets a deadline reminder for it.
         #[arg(long)]
         due: Option<NaiveDate>,
         /// Another frontmatter field, `KEY=VALUE` (VALUE is JSON or text; repeatable).
@@ -254,29 +254,6 @@ enum Command {
         action: InboxCommand,
     },
 
-    /// List commitment entries.
-    Commitments {
-        #[arg(long)]
-        include_inbox: bool,
-        #[arg(long)]
-        include_archived: bool,
-        /// Also list commitments marked done.
-        #[arg(long)]
-        include_completed: bool,
-        #[command(flatten)]
-        page: PageArgs,
-    },
-
-    /// Mark a commitment done (no more reminders), or reopen it.
-    Complete {
-        path: String,
-        /// Date it was done (default: today).
-        #[arg(long = "on")]
-        completed_on: Option<NaiveDate>,
-        #[arg(long, conflicts_with = "completed_on")]
-        reopen: bool,
-    },
-
     /// The knowledge graph: entries and the wikilinks between them.
     Graph {
         #[arg(long)]
@@ -297,18 +274,23 @@ enum Command {
     /// Cancel a queued ingest job, or stop a running one after its current part.
     CancelIngest { job_id: String },
 
-    /// Set a reminder for yourself: after a wait, at a time, or on a schedule.
+    /// Set a reminder for yourself: after a wait, at a time, on a schedule,
+    /// or a deadline.
     Remind {
         message: String,
         /// A wait: `10m`, `2h30m`, `3d`, `1w`.
-        #[arg(long = "in", conflicts_with_all = ["at", "cron"])]
+        #[arg(long = "in", conflicts_with_all = ["at", "cron", "due"])]
         wait: Option<String>,
         /// A time: `2026-12-16T18:30` (your time zone) or with an offset.
-        #[arg(long, conflicts_with = "cron")]
+        #[arg(long, conflicts_with_all = ["cron", "due"])]
         at: Option<String>,
         /// A repeating schedule: `"45 9 * * MON-FRI"`.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "due")]
         cron: Option<String>,
+        /// A deadline, `2026-12-18`: notices before, on and after the day
+        /// until it is marked done (`finish`).
+        #[arg(long, conflicts_with = "timezone")]
+        due: Option<NaiveDate>,
         /// Time zone for `--at` or `--cron` (default: yours).
         #[arg(long)]
         timezone: Option<String>,
@@ -320,14 +302,21 @@ enum Command {
         channels: Vec<String>,
     },
 
-    /// Reminders to come: those you set, and entries' schedules.
+    /// Reminders to come and open deadlines (overdue first).
     Upcoming {
+        /// Only those about this entry, such as `projects/garden.md`.
+        #[arg(long)]
+        link: Option<String>,
         #[command(flatten)]
         page: PageArgs,
     },
 
     /// Cancel a reminder you set (its id from `upcoming`).
     CancelReminder { reminder_id: String },
+
+    /// Mark a reminder done for good (its id from `upcoming`): a deadline
+    /// sends no more notices, a schedule stops.
+    Finish { reminder_id: String },
 
     /// Bring a sent reminder back later (its id from `reminders`).
     Snooze {
@@ -996,63 +985,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
         },
-        Command::Commitments {
-            include_inbox,
-            include_archived,
-            include_completed,
-            page,
-        } => {
-            let filter = CliCommitmentsFilter {
-                include_inbox,
-                include_archived,
-                include_completed,
-                page: page.into(),
-            };
-            let response = client.list_commitments(filter).await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&response)?);
-            } else if response.commitments.is_empty() {
-                println!("No commitments found.");
-            } else {
-                for commitment in &response.commitments {
-                    let title = commitment.title.as_deref().unwrap_or("(untitled)");
-                    let mut due_label = commitment
-                        .due
-                        .map(|date| format!("due {date}"))
-                        .unwrap_or_else(|| "no due date".to_owned());
-                    if let Some(completed) = commitment.completed {
-                        due_label.push_str(&format!(", done {completed}"));
-                    }
-                    println!(
-                        "[{path}] ({due_label}, {status}) {title}",
-                        path = commitment.path,
-                        status = commitment.status,
-                    );
-                }
-                print_next_page(response.page.and_then(|page| page.next_offset));
-            }
-        }
-        Command::Complete {
-            path,
-            completed_on,
-            reopen,
-        } => {
-            let response = client
-                .complete_commitment(&CliCompleteCommitmentRequest {
-                    path,
-                    completed_on,
-                    reopen,
-                })
-                .await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&response)?);
-            } else {
-                match response.completed {
-                    Some(date) => println!("Completed [{}] on {date}", response.path),
-                    None => println!("Reopened [{}]", response.path),
-                }
-            }
-        }
         Command::Admin { action } => match action {
             AdminCommand::Show => {
                 let overview = client.admin_overview().await?;
@@ -1163,11 +1095,15 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             wait,
             at,
             cron,
+            due,
             timezone,
             link,
             channels,
         } => {
             let mut request = serde_json::json!({ "message": message });
+            if let Some(due) = due {
+                request["due"] = serde_json::json!(due);
+            }
             for (key, value) in [
                 ("in", wait),
                 ("at", at),
@@ -1186,17 +1122,22 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&view)?);
             } else {
+                let when = match view["due"].as_str() {
+                    Some(due) => format!("due {due}"),
+                    None => format!("next {}", text_of(&view["next_fire_at"])),
+                };
                 println!(
-                    "Reminder {} set: {} ({}), next {}",
+                    "Reminder {} set: {} ({}), {when}",
                     text_of(&view["reminder_id"]),
                     text_of(&view["message"]),
                     text_of(&view["repeat"]),
-                    text_of(&view["next_fire_at"])
                 );
             }
         }
-        Command::Upcoming { page } => {
-            let listing = client.upcoming_reminders(page.into()).await?;
+        Command::Upcoming { link, page } => {
+            let listing = client
+                .upcoming_reminders(link.as_deref(), page.into())
+                .await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&listing)?);
             } else {
@@ -1205,10 +1146,13 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     println!("Nothing to come.");
                 }
                 for reminder in &reminders {
+                    let when = match reminder["due"].as_str() {
+                        Some(due) => format!("due {due}"),
+                        None => text_of(&reminder["next_fire_at"]),
+                    };
                     println!(
-                        "{} {} ({}) {}{}",
-                        text_of(&reminder["next_fire_at"]),
-                        reminder["reminder_id"].as_str().unwrap_or("schedule"),
+                        "{when} {} ({}) {}{}",
+                        reminder["reminder_id"].as_str().unwrap_or("-"),
                         text_of(&reminder["repeat"]),
                         text_of(&reminder["title"]),
                         reminder["link"]
@@ -1230,6 +1174,14 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 println!("{}", serde_json::to_string_pretty(&view)?);
             } else {
                 println!("Cancelled: {}", text_of(&view["message"]));
+            }
+        }
+        Command::Finish { reminder_id } => {
+            let view = client.finish_reminder(&reminder_id).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            } else {
+                println!("Done: {}", text_of(&view["message"]));
             }
         }
         Command::Snooze { event_id, wait } => {
@@ -1362,19 +1314,6 @@ struct EntryChanges {
     stale_after: Option<NaiveDate>,
     #[arg(long)]
     clear_stale_after: bool,
-    #[arg(long, conflicts_with = "clear_due")]
-    due: Option<NaiveDate>,
-    #[arg(long)]
-    clear_due: bool,
-    /// A cron line, such as `0 9 * * SAT`.
-    #[arg(long, conflicts_with = "clear_remind")]
-    remind: Option<String>,
-    #[arg(long)]
-    clear_remind: bool,
-    #[arg(long, conflicts_with = "clear_remind_until")]
-    remind_until: Option<NaiveDate>,
-    #[arg(long)]
-    clear_remind_until: bool,
     #[arg(long, value_parser = ["stated-by-owner", "stated-by-other", "ai-inferred"], conflicts_with = "clear_attribution")]
     attribution: Option<String>,
     #[arg(long)]
@@ -1424,13 +1363,6 @@ impl EntryChanges {
             "stale_after",
             self.stale_after.map(|date| json!(date)),
             self.clear_stale_after,
-        );
-        put("due", self.due.map(|date| json!(date)), self.clear_due);
-        put("remind", self.remind.map(Value::from), self.clear_remind);
-        put(
-            "remind_until",
-            self.remind_until.map(|date| json!(date)),
-            self.clear_remind_until,
         );
         put(
             "attribution",
@@ -1602,12 +1534,6 @@ fn print_entry_types(entry_types: &[serde_json::Value]) {
     println!("Entry types:");
     for entry_type in entry_types {
         let mut traits = vec![format!("folder `{}`", text_of(&entry_type["folder"]))];
-        if entry_type["due_dates"] == true {
-            traits.push("due dates".to_owned());
-        }
-        if entry_type["schedules"] == true {
-            traits.push("schedules".to_owned());
-        }
         if entry_type["extractable"] == false {
             traits.push("not extracted".to_owned());
         }
@@ -1774,34 +1700,53 @@ mod tests {
     }
 
     #[test]
-    fn commitment_and_reminder_commands_parse() {
-        let complete = CliArgs::try_parse_from([
+    fn reminder_commands_parse() {
+        let deadline = CliArgs::try_parse_from([
             "mnemosyne-cli",
-            "complete",
-            "commitments/taxes.md",
-            "--on",
+            "remind",
+            "File taxes",
+            "--due",
             "2027-03-09",
+            "--link",
+            "commitments/taxes.md",
         ])
         .unwrap();
         assert!(matches!(
-            complete.command,
-            Command::Complete {
-                completed_on: Some(_),
-                reopen: false,
+            deadline.command,
+            Command::Remind {
+                due: Some(_),
+                wait: None,
                 ..
             }
         ));
         assert!(
             CliArgs::try_parse_from([
                 "mnemosyne-cli",
-                "complete",
-                "commitments/taxes.md",
-                "--on",
+                "remind",
+                "File taxes",
+                "--due",
                 "2027-03-09",
-                "--reopen",
+                "--in",
+                "10m",
             ])
             .is_err()
         );
+        for gone in ["commitments", "complete", "reopen"] {
+            assert!(CliArgs::try_parse_from(["mnemosyne-cli", gone]).is_err());
+        }
+        let upcoming =
+            CliArgs::try_parse_from(["mnemosyne-cli", "upcoming", "--link", "people/sam.md"])
+                .unwrap();
+        assert!(matches!(
+            upcoming.command,
+            Command::Upcoming { link: Some(_), .. }
+        ));
+        assert!(matches!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "finish", "0123456789abcdef"])
+                .unwrap()
+                .command,
+            Command::Finish { .. }
+        ));
 
         let set = CliArgs::try_parse_from([
             "mnemosyne-cli",

@@ -1,6 +1,8 @@
 //! The bot against a real `mnemosyne-server` (and its webhook channel), with
 //! a recording stand-in for Telegram: its own page's API, pairing, capture,
-//! conversation, review, commitments, reminders pushed by the service to
+//! conversation, review, deadlines and other reminders (`/reminders`; the
+//! seeded entries' old `due` fields become deadlines when the server
+//! starts), reminders pushed by the service to
 //! every paired chat, and unlinking.
 
 use std::collections::VecDeque;
@@ -210,6 +212,7 @@ struct Harness {
     _directory: tempfile::TempDir,
 }
 
+/// An entry as earlier builds wrote commitments: with `due` on it.
 fn commitment(title: &str, due: &str) -> Document {
     let mut frontmatter = Frontmatter::new("commitment");
     frontmatter.title = Some(title.to_owned());
@@ -490,25 +493,37 @@ async fn a_linked_chat_captures_reviews_and_completes() {
     let answers = harness.say(OWNER_CHAT, "/search window seat").await;
     assert!(answers[0].text.contains("Window seat"), "{answers:?}");
 
-    // Commitments with a Done button.
-    let answers = harness.say(OWNER_CHAT, "/tasks").await;
+    // Deadlines (the seeded entries' due dates) with Done and Cancel.
+    let answers = harness.say(OWNER_CHAT, "/reminders").await;
     assert_eq!(answers.len(), 2, "{answers:?}");
     let taxes = answers
         .iter()
         .find(|answer| answer.text.contains("File taxes"))
         .unwrap();
-    assert!(taxes.text.contains("due 2027-03-10"));
-    assert_eq!(
-        harness.press(OWNER_CHAT, &taxes.buttons[0]).await,
-        "Marked done."
-    );
+    assert!(taxes.text.contains("due 2027-03-10"), "{taxes:?}");
+    assert!(taxes.text.contains("commitments/taxes.md"), "{taxes:?}");
+    let labels: Vec<&str> = taxes.buttons.iter().map(|b| b.label.as_str()).collect();
+    assert_eq!(labels, ["Done", "Cancel"]);
+    assert!(taxes.buttons.iter().all(|button| button.data.len() <= 64));
+    assert_eq!(harness.press(OWNER_CHAT, &taxes.buttons[0]).await, "Done.");
     let open = harness
         .owner()
-        .list_commitments(Default::default())
+        .upcoming_reminders(None, Default::default())
         .await
         .unwrap();
-    assert_eq!(open.commitments.len(), 1);
-    assert_eq!(open.commitments[0].title.as_deref(), Some("Renew visa"));
+    let open = open["reminders"].as_array().unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0]["title"], "Renew visa");
+    let visa = answers
+        .iter()
+        .find(|answer| answer.text.contains("Renew visa"))
+        .unwrap();
+    assert_eq!(
+        harness.press(OWNER_CHAT, &visa.buttons[1]).await,
+        "Cancelled."
+    );
+    let answers = harness.say(OWNER_CHAT, "/reminders").await;
+    assert_eq!(answers[0].text, "Nothing to come.", "{answers:?}");
 
     // The session says the chat is linked and whether reminders work.
     let answers = harness.say(OWNER_CHAT, "/status").await;
@@ -525,7 +540,7 @@ async fn plain_messages_are_a_conversation_with_the_assistant() {
         "",
         vec![mnemosyne_llm::ToolCall {
             id: "c1".to_owned(),
-            name: "list_commitments".to_owned(),
+            name: "upcoming_reminders".to_owned(),
             input: json!({}),
         }],
     );
@@ -569,7 +584,7 @@ async fn plain_messages_are_a_conversation_with_the_assistant() {
 }
 
 #[tokio::test]
-async fn the_service_pushes_reminders_with_complete_and_snooze_buttons() {
+async fn the_service_pushes_reminders_with_done_and_snooze_buttons() {
     let harness = Harness::start().await;
     harness.link(OWNER_CHAT).await;
 
@@ -598,7 +613,7 @@ async fn the_service_pushes_reminders_with_complete_and_snooze_buttons() {
         .unwrap_or_else(|| panic!("no reminder in {sent:?}"));
     assert_eq!(reminder.chat_id, OWNER_CHAT);
     assert!(reminder.text.starts_with("Due today"), "{}", reminder.text);
-    assert_eq!(reminder.buttons[0].label, "Complete");
+    assert_eq!(reminder.buttons[0].label, "Done");
     assert_eq!(reminder.buttons[1].label, "Snooze 10 min");
     assert_eq!(
         harness.press(OWNER_CHAT, &reminder.buttons[1]).await,
@@ -606,8 +621,23 @@ async fn the_service_pushes_reminders_with_complete_and_snooze_buttons() {
     );
     assert_eq!(
         harness.press(OWNER_CHAT, &reminder.buttons[0]).await,
-        "Marked done."
+        "Done."
     );
+    // Done on a deadline's notice meets the deadline: only taxes (and the
+    // snoozed copy) remain.
+    let open = harness
+        .owner()
+        .upcoming_reminders(None, Default::default())
+        .await
+        .unwrap();
+    let deadlines: Vec<&str> = open["reminders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|reminder| reminder["source"] == "deadline")
+        .filter_map(|reminder| reminder["title"].as_str())
+        .collect();
+    assert_eq!(deadlines, ["File taxes"]);
 }
 
 #[tokio::test]
@@ -668,7 +698,7 @@ async fn the_reminder_endpoint_checks_its_secret_and_reaches_every_linked_chat()
     assert_eq!(chats, [OWNER_CHAT, SECOND_CHAT]);
     assert!(
         sent.iter()
-            .all(|message| message.buttons[0].label == "Complete")
+            .all(|message| message.buttons[0].label == "Done")
     );
 }
 
@@ -680,7 +710,7 @@ async fn unlinking_forgets_the_chat_and_a_refused_token_is_noticed() {
     let answers = harness.say(OWNER_CHAT, "/unlink").await;
     assert!(answers[0].text.contains("Unlinked"), "{answers:?}");
     assert!(harness.state.chat(OWNER_CHAT).is_none());
-    let answers = harness.say(OWNER_CHAT, "/tasks").await;
+    let answers = harness.say(OWNER_CHAT, "/reminders").await;
     assert!(answers[0].text.contains("not linked"), "{answers:?}");
 
     // A token the service no longer takes (the owner token was replaced):
@@ -691,7 +721,7 @@ async fn unlinking_forgets_the_chat_and_a_refused_token_is_noticed() {
         .state
         .set_server_token("mem_replaced_owner_token_0000002")
         .unwrap();
-    let answers = harness.say(OWNER_CHAT, "/tasks").await;
+    let answers = harness.say(OWNER_CHAT, "/reminders").await;
     assert!(answers[0].text.contains("no longer accepts"), "{answers:?}");
     assert!(harness.state.chat(OWNER_CHAT).is_some());
     let status = harness
@@ -700,7 +730,7 @@ async fn unlinking_forgets_the_chat_and_a_refused_token_is_noticed() {
         .await
         .unwrap();
     assert_eq!(status.status(), 200);
-    let answers = harness.say(OWNER_CHAT, "/tasks").await;
+    let answers = harness.say(OWNER_CHAT, "/reminders").await;
     assert!(
         answers
             .iter()
@@ -1014,7 +1044,7 @@ async fn the_bot_answers_with_its_own_model_set_on_its_page() {
         "tool_calls": [{
             "id": "call-1",
             "type": "function",
-            "function": { "name": "list_commitments", "arguments": "{}" }
+            "function": { "name": "upcoming_reminders", "arguments": "{}" }
         }]
     }));
     model.answer(json!({ "role": "assistant", "content": "Taxes, then the visa." }));

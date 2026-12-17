@@ -74,7 +74,7 @@ pkgs.testers.runNixOSTest {
         today = machine.succeed("date +%F").strip()
         as_operator(f"mnemosyne-cli remember --type commitment --title 'Pay rent' --body 'Monthly.' --due {today}")
         as_operator("mnemosyne-cli inbox accept inbox/pay-rent.md")
-        assert "Pay rent" in as_operator("mnemosyne-cli commitments")
+        assert "Pay rent" in as_operator("mnemosyne-cli upcoming")
         assert "Pay rent" in as_operator("mnemosyne-cli search rent")
         as_operator("mnemosyne-cli notify set --enable --channel journal --at 00:00")
 
@@ -128,7 +128,7 @@ pkgs.testers.runNixOSTest {
     with subtest("configuration and data survive a restart"):
         machine.succeed("systemctl restart mnemosyne.service")
         machine.wait_for_open_port(8080)
-        assert "Pay rent" in as_operator("mnemosyne-cli commitments")
+        assert "Pay rent" in as_operator("mnemosyne-cli upcoming")
         assert "Owner names: Alice" in as_operator("mnemosyne-cli admin show")
         machine.succeed("git -c safe.directory='*' -C /var/lib/mnemosyne/vault log --oneline | grep pay-rent > /dev/null")
   '';

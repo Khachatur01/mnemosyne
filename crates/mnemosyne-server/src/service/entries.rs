@@ -74,7 +74,6 @@ impl MnemosyneService {
         apply_fields(&mut document, fields)?;
         document.frontmatter.status = Some(status.as_str().to_owned());
         document.body = self.with_full_links(&document.body)?;
-        self.check_type_fields(&document)?;
 
         let mut writes: BTreeMap<EntryPath, Document> = BTreeMap::new();
         let mut relinked = Vec::new();
@@ -229,29 +228,6 @@ impl MnemosyneService {
         }
         Ok(destination)
     }
-
-    /// `due` and `remind` only on types that have them.
-    fn check_type_fields(&self, document: &Document) -> Result<(), ServerError> {
-        let runtime = self.runtime();
-        let entry_type = document.frontmatter.entry_type.as_str();
-        let extra = &document.frontmatter.extra;
-        if extra.contains_key(keys::DUE) && !runtime.catalog.has_due_dates(entry_type) {
-            return Err(ServerError::BadRequest(format!(
-                "`due` needs an entry type with due dates; `{entry_type}` has none (clear `due` to change the type)"
-            )));
-        }
-        if extra.contains_key(keys::REMIND) && !runtime.catalog.has_schedules(entry_type) {
-            return Err(ServerError::BadRequest(format!(
-                "`remind` needs an entry type with schedules; `{entry_type}` has none (clear `remind` to change the type)"
-            )));
-        }
-        if extra.contains_key(keys::REMIND_UNTIL) && !extra.contains_key(keys::REMIND) {
-            return Err(ServerError::BadRequest(
-                "`remind_until` needs a `remind` schedule".to_owned(),
-            ));
-        }
-        Ok(())
-    }
 }
 
 fn status_of(document: &Document) -> Result<LifecycleStatus, ServerError> {
@@ -297,29 +273,6 @@ fn apply_fields(document: &mut Document, fields: UpdateEntryFields) -> Result<()
             extra.remove(key);
         }
     };
-    if let Some(due) = fields.due {
-        put(
-            keys::DUE,
-            due.into_option()
-                .map(|date| YamlValue::String(date.to_string())),
-        );
-    }
-    if let Some(remind) = fields.remind {
-        put(
-            keys::REMIND,
-            remind
-                .into_option()
-                .map(|cron| YamlValue::String(cron.to_string())),
-        );
-    }
-    if let Some(until) = fields.remind_until {
-        put(
-            keys::REMIND_UNTIL,
-            until
-                .into_option()
-                .map(|date| YamlValue::String(date.to_string())),
-        );
-    }
     if let Some(attribution) = fields.attribution {
         let value = match attribution {
             Patch::Set(attribution) => Some(yaml(keys::ATTRIBUTION, &attribution)?),

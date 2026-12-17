@@ -386,16 +386,10 @@ impl IngestPipeline {
             .map(|definition| ExtractableType {
                 name: definition.name.as_str(),
                 description: definition.description.as_str(),
-                due_dates: definition.due_dates,
             })
             .collect();
         let allowed_types: Vec<&str> = extractable
             .iter()
-            .map(|entry_type| entry_type.name)
-            .collect();
-        let dated_types: Vec<&str> = extractable
-            .iter()
-            .filter(|entry_type| entry_type.due_dates)
             .map(|entry_type| entry_type.name)
             .collect();
         // Each part's proposals are committed before the next part is read:
@@ -441,7 +435,6 @@ impl IngestPipeline {
                 extracted_by: &extracted_by,
                 min_confidence: self.settings().min_confidence.get(),
                 entry_types: &allowed_types,
-                dated_types: &dated_types,
             };
             // A looping model repeats itself; one copy of each item is enough.
             let mut proposals = Vec::new();

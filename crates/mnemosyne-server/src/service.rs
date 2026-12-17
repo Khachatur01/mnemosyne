@@ -14,22 +14,20 @@ use mnemosyne_ingest::{ConflictCheck, IndexEmbedder, IngestPipeline, Proposal, T
 use mnemosyne_llm::prompts::{self, OfferedEntry};
 use mnemosyne_llm::{LlmTask, ModelRouter, ProviderConfig, TaskRoute};
 use mnemosyne_notify::{
-    CommitmentDue, DeliveryChannel, DeliveryReport, DeliverySettings, ManualReminderState,
+    Deadline, DeliveryChannel, DeliveryReport, DeliverySettings, ManualReminderState,
     NotificationPreference, NotifyStorage, PreferenceSource, TursoNotifyStore, deliver_pending,
-    manual_event, next_delivery_time, next_scheduled, plan_reminder, plan_scheduled,
+    manual_event, next_delivery_time, plan_reminder,
 };
 use mnemosyne_okf::{Document, Frontmatter, OkfError, extract_links};
 use mnemosyne_store::{BatchOperation, EntryPath, RawArchive, StoreError, Vault};
 use serde_yaml_ng::Value as YamlValue;
 
 use crate::api_types::{
-    CommitmentChange, CommitmentView, CompleteCommitmentRequest, CompleteCommitmentResponse,
-    DEFAULT_PAGE_SIZE, EntryEdits, EntryView, InboxItemView, ListCommitmentsOptions,
-    ListCommitmentsResponse, ListInboxResponse, ListRemindersResponse, MergeDraftRequest,
-    MergeDraftResponse, NotificationPreferenceUpdate, NotificationPreferenceView, PageQuery,
-    PreferenceOrigin, ProposalOutcome, RemindersQueryParams, ReviewAction, ReviewInboxRequest,
-    ReviewInboxResponse, SearchHitView, SearchRequest, SearchResponse, SessionView,
-    WriteInboxRequest, WriteInboxResponse,
+    DEFAULT_PAGE_SIZE, EntryEdits, EntryView, InboxItemView, ListInboxResponse,
+    ListRemindersResponse, MergeDraftRequest, MergeDraftResponse, NotificationPreferenceUpdate,
+    NotificationPreferenceView, PageQuery, PreferenceOrigin, ProposalOutcome, RemindersQueryParams,
+    ReviewAction, ReviewInboxRequest, ReviewInboxResponse, SearchHitView, SearchRequest,
+    SearchResponse, SessionView, WriteInboxRequest, WriteInboxResponse,
 };
 use crate::auth::OwnerToken;
 use crate::config::ServerConfig;
@@ -336,7 +334,7 @@ impl MnemosyneService {
             runtime.catalog.clone(),
         );
 
-        Ok(Self {
+        let service = Self {
             paths,
             index: index_store,
             owner_token,
@@ -352,7 +350,12 @@ impl MnemosyneService {
             jobs,
             job_changes: tokio::sync::Notify::new(),
             conflict_checks: tokio::sync::Notify::new(),
-        })
+        };
+        let moved = service.move_dates_into_reminders().await?;
+        if moved > 0 {
+            eprintln!("upgrade: {moved} entries' due dates and schedules became reminders");
+        }
+        Ok(service)
     }
 
     /// Accepts the owner token and nothing else.
@@ -567,28 +570,6 @@ impl MnemosyneService {
         let vault = self.vault();
 
         self.require_entry_type(fields.entry_type.as_str())?;
-        if fields.remind.is_some()
-            && !self
-                .runtime()
-                .catalog
-                .has_schedules(fields.entry_type.as_str())
-        {
-            return Err(ServerError::BadRequest(format!(
-                "`remind` needs an entry type with schedules; `{}` has none",
-                fields.entry_type
-            )));
-        }
-        if fields.due.is_some()
-            && !self
-                .runtime()
-                .catalog
-                .has_due_dates(fields.entry_type.as_str())
-        {
-            return Err(ServerError::BadRequest(format!(
-                "`due` needs an entry type with due dates; `{}` has none",
-                fields.entry_type
-            )));
-        }
         let attribution = fields
             .attribution
             .unwrap_or(ClaimAttribution::StatedByOwner);
@@ -606,18 +587,6 @@ impl MnemosyneService {
         proposal.stale_after = fields.stale_after;
         proposal.due = fields.due;
         proposal.target_path = fields.target_path.map(|path| path.to_string());
-        if let Some(remind) = fields.remind {
-            proposal.extra.insert(
-                keys::REMIND.to_owned(),
-                YamlValue::String(remind.to_string()),
-            );
-        }
-        if let Some(until) = fields.remind_until {
-            proposal.extra.insert(
-                keys::REMIND_UNTIL.to_owned(),
-                YamlValue::String(until.to_string()),
-            );
-        }
         for (key, json_value) in fields.extra {
             let yaml_value = serde_yaml_ng::to_value(&json_value).map_err(|error| {
                 ServerError::BadRequest(format!("invalid frontmatter field `{key}`: {error}"))
@@ -809,6 +778,8 @@ impl MnemosyneService {
         self.apply_review_edits(&mut document, &edits)?;
 
         document.frontmatter.extra.remove(keys::CONFLICT_CHECK);
+        let due = extract_date(&document.frontmatter, keys::DUE);
+        document.frontmatter.extra.remove(keys::DUE);
         let recorded_target = document
             .frontmatter
             .extra
@@ -903,6 +874,15 @@ impl MnemosyneService {
             self.index.remove_entry(&inbox_path).await?;
         }
         self.reindex(&reindex, &embeddings).await?;
+        if let Some(due) = due {
+            let title = reindex[0]
+                .1
+                .frontmatter
+                .title
+                .clone()
+                .unwrap_or_else(|| destination_path.to_string());
+            self.deadline_for_entry(title, &destination_path, due).await;
+        }
 
         Ok(ReviewInboxResponse {
             previous_path: inbox_path.to_string(),
@@ -1065,6 +1045,14 @@ impl MnemosyneService {
         )?;
         self.index.remove_entry(&inbox_path).await?;
         self.reindex(&reindex, &embeddings).await?;
+        if let Some(due) = extract_date(&document.frontmatter, keys::DUE) {
+            let title = document
+                .frontmatter
+                .title
+                .clone()
+                .unwrap_or_else(|| target_path.to_string());
+            self.deadline_for_entry(title, &target_path, due).await;
+        }
 
         Ok(ReviewInboxResponse {
             previous_path: inbox_path.to_string(),
@@ -1115,131 +1103,6 @@ impl MnemosyneService {
             merge_into: target_path.to_string(),
             body,
             drafted_by: format!("{}/{}", response.provider, response.model),
-        })
-    }
-
-    pub async fn list_commitments(
-        &self,
-        raw_token: Option<&str>,
-        options: ListCommitmentsOptions,
-    ) -> Result<ListCommitmentsResponse, ServerError> {
-        self.authenticate(raw_token)?;
-        let catalog = self.runtime().catalog.clone();
-        let mut commitments = Vec::new();
-        {
-            for (path, document) in self.vault().read_all_entries()? {
-                if !catalog.has_due_dates(&document.frontmatter.entry_type) {
-                    continue;
-                }
-                let status = document
-                    .frontmatter
-                    .status
-                    .as_deref()
-                    .unwrap_or(LifecycleStatus::Active.as_str())
-                    .to_owned();
-                if status == LifecycleStatus::Inbox.as_str() && !options.include_inbox {
-                    continue;
-                }
-                if status == LifecycleStatus::Archived.as_str() && !options.include_archived {
-                    continue;
-                }
-                let completed = extract_date(&document.frontmatter, keys::COMPLETED);
-                if completed.is_some() && !options.include_completed {
-                    continue;
-                }
-
-                let due = extract_due_date(&document.frontmatter);
-                let attribution = extract_attribution(&document.frontmatter);
-                commitments.push(CommitmentView {
-                    path: path.to_string(),
-                    title: document.frontmatter.title,
-                    status,
-                    due,
-                    completed,
-                    stale_after: document.frontmatter.stale_after,
-                    attribution,
-                    sources: document.frontmatter.sources,
-                    body: document.body,
-                });
-            }
-        }
-
-        commitments.sort_by(|left, right| {
-            left.due
-                .is_none()
-                .cmp(&right.due.is_none())
-                .then_with(|| left.due.cmp(&right.due))
-                .then_with(|| left.path.cmp(&right.path))
-        });
-        let (commitments, page) = options.page.cut(commitments);
-
-        Ok(ListCommitmentsResponse { commitments, page })
-    }
-
-    /// Marks a live commitment done on a date (default today, UTC), or
-    /// reopens it. Done commitments drop out of reminders and of default
-    /// commitment lists.
-    pub async fn complete_commitment(
-        &self,
-        raw_token: Option<&str>,
-        request: CompleteCommitmentRequest,
-    ) -> Result<CompleteCommitmentResponse, ServerError> {
-        self.authenticate(raw_token)?;
-        let path = request.path;
-        let repository = self.vault();
-        let write_lock = self.pipeline.write_lock();
-        let _guard = write_lock.lock().await;
-        let mut document = repository.read(&path)?;
-
-        if !self
-            .runtime()
-            .catalog
-            .has_due_dates(&document.frontmatter.entry_type)
-        {
-            return Err(ServerError::BadRequest(format!(
-                "entry `{path}` is a `{}`, a type without due dates, so it cannot be completed",
-                document.frontmatter.entry_type
-            )));
-        }
-        let status = document
-            .frontmatter
-            .status
-            .as_deref()
-            .unwrap_or(LifecycleStatus::Active.as_str());
-        if status == LifecycleStatus::Inbox.as_str() || status == LifecycleStatus::Archived.as_str()
-        {
-            return Err(ServerError::Conflict(format!(
-                "commitment `{path}` has status `{status}`; only live commitments can be completed"
-            )));
-        }
-
-        let actor = OWNER;
-        let previous = extract_date(&document.frontmatter, keys::COMPLETED);
-        let (completed, message) = if let CommitmentChange::Complete { on } = request.change {
-            let completed_on = on.unwrap_or_else(|| Utc::now().date_naive());
-            set_text(
-                &mut document.frontmatter.extra,
-                keys::COMPLETED,
-                &completed_on.to_string(),
-            );
-            (
-                Some(completed_on),
-                format!("Complete commitment `{path}` on {completed_on} (by {actor})"),
-            )
-        } else {
-            document.frontmatter.extra.remove(keys::COMPLETED);
-            (None, format!("Reopen commitment `{path}` (by {actor})"))
-        };
-
-        if completed != previous {
-            let reindex = vec![(path.clone(), document.clone())];
-            let embeddings = self.embed_documents(&reindex).await;
-            repository.write(&path, &document, &message)?;
-            self.reindex(&reindex, &embeddings).await?;
-        }
-        Ok(CompleteCommitmentResponse {
-            path: path.to_string(),
-            completed,
         })
     }
 
@@ -1323,9 +1186,9 @@ impl MnemosyneService {
         Ok(ListRemindersResponse { reminders, page })
     }
 
-    /// One scheduler pass: plans the reminders the owner is owed about open
-    /// commitments and entries' schedules, records new ones, fires set
-    /// reminders that are due, then delivers everything outstanding.
+    /// One scheduler pass: plans the notices the owner is owed about open
+    /// deadlines, records new ones, fires reminders that are due, then
+    /// delivers everything outstanding.
     pub async fn run_reminder_tick(
         &self,
         now: DateTime<Utc>,
@@ -1350,24 +1213,22 @@ impl MnemosyneService {
                 .iter()
                 .map(ToString::to_string)
                 .collect();
-            let commitments = self.open_commitments()?;
-            for commitment in &commitments {
-                if let Some(event) = plan_reminder(commitment, &preference, now)
+            let deadlines: Vec<Deadline> = runtime
+                .store
+                .list_set_reminders(false)
+                .await?
+                .iter()
+                .filter_map(Deadline::of)
+                .collect();
+            for deadline in &deadlines {
+                if let Some(event) = plan_reminder(deadline, &preference, now)
                     && runtime.store.record_event(&event, &channels).await?
                 {
                     new_reminders += 1;
                 }
             }
-            for entry in &self.scheduled_entries()? {
-                if let Some(event) = plan_scheduled(entry, &preference, now, max_age)
-                    && runtime.store.record_event(&event, &channels).await?
-                {
-                    new_reminders += 1;
-                }
-                next_wake = earliest(next_wake, next_scheduled(entry, preference.timezone, now));
-            }
-            // Commitment reminders open at the delivery time: wake for it.
-            if !commitments.is_empty() {
+            // Deadline notices open at the delivery time: wake for it.
+            if !deadlines.is_empty() {
                 next_wake = earliest(next_wake, next_delivery_time(&preference, now));
             }
         }
@@ -1481,39 +1342,16 @@ impl MnemosyneService {
         })
     }
 
-    /// Live, not yet completed commitments with a due date.
-    fn open_commitments(&self) -> Result<Vec<CommitmentDue>, ServerError> {
-        let repository = self.vault();
-        let catalog = self.runtime().catalog.clone();
-        let mut commitments = Vec::new();
-        for (path, document) in repository.read_all_entries()? {
-            let frontmatter = &document.frontmatter;
-            if !catalog.has_due_dates(&frontmatter.entry_type) {
-                continue;
-            }
-            let status = frontmatter
-                .status
-                .as_deref()
-                .unwrap_or(LifecycleStatus::Active.as_str());
-            if status == LifecycleStatus::Inbox.as_str()
-                || status == LifecycleStatus::Archived.as_str()
-                || extract_date(frontmatter, keys::COMPLETED).is_some()
-            {
-                continue;
-            }
-            let Some(due) = extract_due_date(frontmatter) else {
-                continue;
-            };
-            commitments.push(CommitmentDue {
-                entry_path: path.to_string(),
-                title: frontmatter
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| path.to_string()),
-                due,
-            });
+    /// Sets the deadline an accepted proposal carried, linked to its entry.
+    /// The entry is already written: a failure here is reported in the log,
+    /// not to the reviewer.
+    async fn deadline_for_entry(&self, title: String, entry_path: &EntryPath, due: NaiveDate) {
+        if let Err(error) = self
+            .new_deadline(title, Some(entry_path.to_string()), due, Utc::now())
+            .await
+        {
+            eprintln!("reminders: no deadline for `{entry_path}` ({due}): {error}");
         }
-        Ok(commitments)
     }
 
     /// Refuses entry types the server does not offer (see the type catalog).
@@ -1780,7 +1618,7 @@ fn extract_attribution(frontmatter: &Frontmatter) -> Option<ClaimAttribution> {
 }
 
 fn extract_due_date(frontmatter: &Frontmatter) -> Option<NaiveDate> {
-    extract_date(frontmatter, keys::DUE).or_else(|| extract_date(frontmatter, "x-due"))
+    extract_date(frontmatter, keys::DUE)
 }
 
 fn extract_date(frontmatter: &Frontmatter, key: &str) -> Option<NaiveDate> {

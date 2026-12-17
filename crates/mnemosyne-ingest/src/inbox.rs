@@ -12,10 +12,12 @@ pub const ARCHIVE_FOLDER: &str = "archive/";
 /// Frontmatter keys the service writes besides the typed OKF fields.
 pub mod keys {
     pub const ATTRIBUTION: &str = "attribution";
+    /// On a proposal in the inbox: a deadline; accepting it sets a deadline
+    /// reminder linked to the entry. Earlier builds kept it on entries.
     pub const DUE: &str = "due";
-    /// On a type with schedules: a cron line, read in each recipient's time zone.
+    /// Earlier builds: a cron schedule on an entry (now a reminder).
     pub const REMIND: &str = "remind";
-    /// No scheduled reminders after this date (`YYYY-MM-DD`).
+    /// Earlier builds: no scheduled reminders after this date.
     pub const REMIND_UNTIL: &str = "remind_until";
     pub const TARGET_PATH: &str = "x-target-path";
     pub const REVIEWED_BY: &str = "reviewed_by";
@@ -31,10 +33,9 @@ pub mod keys {
     pub const CONTESTED_BY: &str = "contested_by";
     /// Path of an existing entry this proposal adds to or updates.
     pub const REFINES: &str = "refines";
-    /// On a commitment: the date it was done (`YYYY-MM-DD`).
+    /// Earlier builds: the date a commitment was done (`YYYY-MM-DD`).
     pub const COMPLETED: &str = "completed";
-    /// On a commitment: principal id or display name it is assigned to;
-    /// only they get reminders. Without it, every subscribed reader does.
+    /// Earlier builds: who a commitment was assigned to.
     pub const ASSIGNEE: &str = "assignee";
     /// `pending` while the conflict judge has yet to look at a proposal.
     pub const CONFLICT_CHECK: &str = "conflict_check";

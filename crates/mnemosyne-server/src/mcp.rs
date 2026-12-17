@@ -14,14 +14,13 @@ use serde_json::{Value, json};
 
 use crate::admin::{AdminAction, HistoryQueryParams};
 use crate::api_types::{
-    CompleteCommitmentRequest, ConverseRequest, DEFAULT_PAGE_SIZE, IngestRequest,
-    ListCommitmentsOptions, MergeDraftRequest, NotificationPreferenceUpdate, PageQuery,
+    ConverseRequest, IngestRequest, MergeDraftRequest, NotificationPreferenceUpdate, PageQuery,
     RemindersQueryParams, ReviewInboxRequest, SearchRequest, SetReminderRequest, SnoozeRequest,
-    UpdateEntryRequest, WriteInboxRequest,
+    UpcomingQuery, UpdateEntryRequest, WriteInboxRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
-use crate::paging::{Page, PageOffset, PageSize};
+use crate::paging::{PageOffset, PageSize};
 use crate::rest::extract_bearer_token;
 use crate::service::MnemosyneService;
 use mnemosyne_store::EntryPath;
@@ -292,21 +291,6 @@ struct McpReadArgs {
     path: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct McpListCommitmentsArgs {
-    #[serde(default)]
-    include_inbox: bool,
-    #[serde(default)]
-    include_archived: bool,
-    #[serde(default)]
-    include_completed: bool,
-    #[serde(default)]
-    limit: Option<PageSize>,
-    #[serde(default)]
-    offset: Option<PageOffset>,
-}
-
 /// Parses a tool's arguments as the REST body type, so MCP and REST accept
 /// and refuse exactly the same requests.
 /// Takes the entry `path` out of a tool's arguments.
@@ -506,26 +490,6 @@ async fn handle_tool_call(
             };
             Ok(serde_json::to_value(job).expect("serializable IngestJobView"))
         }
-        "list_commitments" => {
-            let args: McpListCommitmentsArgs =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!(
-                        "invalid `list_commitments` arguments: {error}"
-                    ))
-                })?;
-            let response = service
-                .list_commitments(
-                    raw_token,
-                    ListCommitmentsOptions {
-                        include_inbox: args.include_inbox,
-                        include_archived: args.include_archived,
-                        include_completed: args.include_completed,
-                        page: Page::new(args.offset, args.limit, DEFAULT_PAGE_SIZE),
-                    },
-                )
-                .await?;
-            Ok(serde_json::to_value(response).expect("serializable ListCommitmentsResponse"))
-        }
         "graph" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -549,11 +513,6 @@ async fn handle_tool_call(
                 )
                 .await?;
             Ok(serde_json::to_value(graph).expect("serializable GraphView"))
-        }
-        "complete_commitment" => {
-            let request: CompleteCommitmentRequest = body("complete_commitment", parsed.arguments)?;
-            let response = service.complete_commitment(raw_token, request).await?;
-            Ok(serde_json::to_value(response).expect("serializable CompleteCommitmentResponse"))
         }
         "review_inbox" => {
             // `action: list` lists; any other action is a review decision,
@@ -633,29 +592,37 @@ async fn handle_tool_call(
             Ok(serde_json::to_value(view).expect("serializable SetReminderView"))
         }
         "upcoming_reminders" => {
-            let page: PageQuery = serde_json::from_value(parsed.arguments).map_err(|error| {
-                McpCallFailure::InvalidParams(format!(
-                    "invalid `upcoming_reminders` arguments: {error}"
-                ))
-            })?;
-            let response = service.upcoming_reminders(raw_token, page).await?;
-            Ok(serde_json::to_value(response).expect("serializable UpcomingRemindersResponse"))
-        }
-        "cancel_reminder" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct CancelArguments {
-                reminder_id: String,
-            }
-            let args: CancelArguments =
+            let query: UpcomingQuery =
                 serde_json::from_value(parsed.arguments).map_err(|error| {
                     McpCallFailure::InvalidParams(format!(
-                        "invalid `cancel_reminder` arguments: {error}"
+                        "invalid `upcoming_reminders` arguments: {error}"
                     ))
                 })?;
-            let view = service
-                .cancel_reminder(raw_token, &args.reminder_id)
-                .await?;
+            let response = service.upcoming_reminders(raw_token, query).await?;
+            Ok(serde_json::to_value(response).expect("serializable UpcomingRemindersResponse"))
+        }
+        "cancel_reminder" | "finish_reminder" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ReminderArguments {
+                reminder_id: String,
+            }
+            let args: ReminderArguments =
+                serde_json::from_value(parsed.arguments).map_err(|error| {
+                    McpCallFailure::InvalidParams(format!(
+                        "invalid `{}` arguments: {error}",
+                        parsed.name
+                    ))
+                })?;
+            let view = if parsed.name == "cancel_reminder" {
+                service
+                    .cancel_reminder(raw_token, &args.reminder_id)
+                    .await?
+            } else {
+                service
+                    .finish_reminder(raw_token, &args.reminder_id)
+                    .await?
+            };
             Ok(serde_json::to_value(view).expect("serializable SetReminderView"))
         }
         "snooze_reminder" => {
@@ -778,9 +745,6 @@ pub(crate) fn tool_definitions() -> Value {
                     "body": { "type": "string", "description": "The whole new Markdown body (supports `[[wikilinks]]`)." },
                     "status": { "type": "string", "enum": ["active", "contested", "stale", "archived"] },
                     "stale_after": { "type": ["string", "null"], "format": "date" },
-                    "due": { "type": ["string", "null"], "format": "date", "description": "Types with due dates only." },
-                    "remind": { "type": ["string", "null"], "description": "A cron line (`0 9 * * SAT`); types with schedules only." },
-                    "remind_until": { "type": ["string", "null"], "format": "date" },
                     "attribution": { "type": ["string", "null"], "enum": ["stated-by-owner", "stated-by-other", "ai-inferred", null] },
                     "author": { "type": ["string", "null"] },
                     "sources": { "type": "array", "items": { "type": "string" }, "description": "Replaces the sources." },
@@ -817,7 +781,7 @@ pub(crate) fn tool_definitions() -> Value {
                     "sources": { "type": "array", "items": { "type": "string" }, "description": "Source identifiers or quotes." },
                     "target_path": { "type": "string", "description": "Optional destination path once promoted out of `inbox/`." },
                     "stale_after": { "type": "string", "format": "date", "description": "Optional `YYYY-MM-DD` review date." },
-                    "due": { "type": "string", "format": "date", "description": "Optional `YYYY-MM-DD` due date; only for entry types with due dates (see `whoami`)." },
+                    "due": { "type": "string", "format": "date", "description": "Optional `YYYY-MM-DD` deadline: accepting the proposal sets a deadline reminder linked to the entry." },
                     "extra": { "type": "object", "description": "Fields of your own (lowercase names); fields the service sets, such as status or due, cannot be set here." }
                 },
                 "required": ["entry_type", "title", "body"]
@@ -900,20 +864,6 @@ pub(crate) fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "list_commitments",
-            "description": "List open commitment entries (soonest due first); done, inbox and archived ones only on request.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "include_inbox": { "type": "boolean", "default": false },
-                    "include_archived": { "type": "boolean", "default": false },
-                    "include_completed": { "type": "boolean", "default": false, "description": "Also list commitments marked done." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
-                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." }
-                }
-            }
-        },
-        {
             "name": "graph",
             "description": "The knowledge graph: entries (nodes, their paths as ids) and the wikilinks between them (edges). Links resolve by path or, when unique, by file name; a link to nothing is a `missing` node. Inbox and archived entries are left out unless asked for.",
             "inputSchema": {
@@ -922,19 +872,6 @@ pub(crate) fn tool_definitions() -> Value {
                     "include_inbox": { "type": "boolean" },
                     "include_archived": { "type": "boolean" }
                 }
-            }
-        },
-        {
-            "name": "complete_commitment",
-            "description": "Mark a commitment done (it stops sending reminders), or reopen it with `reopen: true`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "Commitment entry path, such as `commitments/file-taxes.md`." },
-                    "completed_on": { "type": "string", "format": "date", "description": "`YYYY-MM-DD` it was done (default: today)." },
-                    "reopen": { "type": "boolean", "default": false }
-                },
-                "required": ["path"]
             }
         },
         {
@@ -986,7 +923,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "reminder_settings",
-            "description": "With no arguments, show the commitment reminder settings and the channels the server offers; with any of the fields, change them (fields left out keep their value; saving turns reminders on unless `enabled` is false).",
+            "description": "With no arguments, show the reminder settings (how deadlines are announced) and the channels the server offers; with any of the fields, change them (fields left out keep their value; saving turns reminders on unless `enabled` is false).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1015,7 +952,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "set_reminder",
-            "description": "Set a reminder. Exactly one of `in` (`10m`, `2h30m`, `3d`), `at` (`2026-12-16T18:30`, read in `timezone` or the owner's; or with an offset) or `cron` (five fields, such as `45 9 * * MON-FRI`, read in `timezone` or the owner's). It is delivered on `channels` or the owner's reminder channels. `link` names an entry by path.",
+            "description": "Set a reminder. Exactly one of `in` (`10m`, `2h30m`, `3d`), `at` (`2026-12-16T18:30`, read in `timezone` or the owner's; or with an offset), `cron` (five fields, such as `45 9 * * MON-FRI`, read in `timezone` or the owner's) or `due` (a deadline `2026-12-18`: notices at the owner's lead days, on the day, and while overdue, until it is marked done with `finish_reminder` or a notice's `reminder_done`). It is delivered on `channels` or the owner's reminder channels. `link` names an entry by path.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1023,6 +960,7 @@ pub(crate) fn tool_definitions() -> Value {
                     "in": { "type": "string", "description": "A wait: `10m`, `2h30m`, `3d`, `1w` (one minute to a year)." },
                     "at": { "type": "string", "description": "A time to come: `2026-12-16T18:30`, or RFC 3339 with an offset." },
                     "cron": { "type": "string", "description": "A repeating schedule: minute hour day-of-month month day-of-week." },
+                    "due": { "type": "string", "format": "date", "description": "A deadline, `YYYY-MM-DD`, today or later." },
                     "timezone": { "type": "string", "description": "IANA time zone for `at` or `cron`, such as `Asia/Yerevan`." },
                     "link": { "type": "string", "description": "An entry it is about, by path (`people/sam` or `people/sam.md`)." },
                     "channels": { "type": "array", "items": { "type": "string" } }
@@ -1032,10 +970,11 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "upcoming_reminders",
-            "description": "Reminders to come, soonest first: those set (with `reminder_id` to cancel) and entries' schedules.",
+            "description": "Reminders to come and open deadlines, soonest first (overdue deadlines first), each with `reminder_id` to cancel or finish it. `link` lists only those about one entry.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "link": { "type": "string", "description": "An entry's path, such as `projects/garden.md`." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
                     "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
                 }
@@ -1043,7 +982,16 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "cancel_reminder",
-            "description": "Cancel a set reminder by its `reminder_id` (from `upcoming_reminders`).",
+            "description": "Cancel a reminder by its `reminder_id` (from `upcoming_reminders`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "reminder_id": { "type": "string" } },
+                "required": ["reminder_id"]
+            }
+        },
+        {
+            "name": "finish_reminder",
+            "description": "Mark a reminder done for good by its `reminder_id` (from `upcoming_reminders`): a deadline that is met sends no more notices; a schedule stops.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "reminder_id": { "type": "string" } },
@@ -1079,7 +1027,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "administer",
-            "description": "Make one change; it takes effect at once, without a restart. `action` picks the change and the other fields are its arguments:\n- put_model_provider {name, adapter, base_url?, timeout_seconds? | no_timeout?: true (wait as long as the model needs), max_retries?, api_key?: {\"set\": \"...\"} | \"clear\", options?: {key: bool}}: `admin_overview` lists the adapters (catalog.adapters) and what each takes; settings an adapter does not take are refused. remove_model_provider {name}.\n- route_task {task: chat|agent|embed|transcribe, routes: [{provider, model, max_output_tokens?, reasoning_effort?: low|medium|high|max, dimensions?}, ...]}: models in the order to try them; later ones answer when earlier ones fail. `embed` takes at most one; `transcribe` (speech to text) takes models of adapters that transcribe; an empty list unroutes. Options the provider's adapter does not support are refused.\n- put_channel {name, kind: log|webhook, url?, timeout_seconds?, bearer_token?: {\"set\": \"...\"} | \"clear\"}; remove_channel {name}.\n- set_reminder_schedule {tick_seconds?, max_attempts?, max_delivery_age_hours?}.\n- set_ingest_settings {settings: {max_part_chars, max_parts, max_source_bytes, duplicate_similarity, related_similarity, max_neighbors, min_confidence}}.\n- set_committer {name, email}.\n- set_owner_names {names[]}: the names the owner goes by, so extraction knows who \"I\" is.\n- set_instructions {task: assistant|extraction, text?}: the owner's own instructions (at most 8000 characters), added after the built-in prompt (admin_overview's catalog.builtin_prompts); without `text` they are cleared.\n- put_entry_type {name, folder, description, due_dates?, extractable?}; remove_entry_type {name}: entry types, all editable and removable (not the last one). `due_dates` gives entries due dates, completion and reminders; `extractable` (default true) lets extraction propose the type.",
+            "description": "Make one change; it takes effect at once, without a restart. `action` picks the change and the other fields are its arguments:\n- put_model_provider {name, adapter, base_url?, timeout_seconds? | no_timeout?: true (wait as long as the model needs), max_retries?, api_key?: {\"set\": \"...\"} | \"clear\", options?: {key: bool}}: `admin_overview` lists the adapters (catalog.adapters) and what each takes; settings an adapter does not take are refused. remove_model_provider {name}.\n- route_task {task: chat|agent|embed|transcribe, routes: [{provider, model, max_output_tokens?, reasoning_effort?: low|medium|high|max, dimensions?}, ...]}: models in the order to try them; later ones answer when earlier ones fail. `embed` takes at most one; `transcribe` (speech to text) takes models of adapters that transcribe; an empty list unroutes. Options the provider's adapter does not support are refused.\n- put_channel {name, kind: log|webhook, url?, timeout_seconds?, bearer_token?: {\"set\": \"...\"} | \"clear\"}; remove_channel {name}.\n- set_reminder_schedule {tick_seconds?, max_attempts?, max_delivery_age_hours?}.\n- set_ingest_settings {settings: {max_part_chars, max_parts, max_source_bytes, duplicate_similarity, related_similarity, max_neighbors, min_confidence}}.\n- set_committer {name, email}.\n- set_owner_names {names[]}: the names the owner goes by, so extraction knows who \"I\" is.\n- set_instructions {task: assistant|extraction, text?}: the owner's own instructions (at most 8000 characters), added after the built-in prompt (admin_overview's catalog.builtin_prompts); without `text` they are cleared.\n- put_entry_type {name, folder, description, extractable?}; remove_entry_type {name}: entry types, all editable and removable (not the last one). `extractable` (default true) lets extraction propose the type.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

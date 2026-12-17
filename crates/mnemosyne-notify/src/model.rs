@@ -19,8 +19,9 @@ pub const MAX_LEAD_DAYS: u32 = 365;
 const MAX_LEAD_TIMES: usize = 8;
 const MAX_CHANNELS: usize = 8;
 
-/// What a reminder is about: a commitment and how it stands on the
-/// owner's local date, an entry's schedule, or a reminder someone set.
+/// What a reminder is about: a deadline and how it stands on the owner's
+/// local date, or a reminder that fired at its time. (`Scheduled` came from
+/// entries' `remind` schedules in earlier builds; old records keep it.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReminderKind {
@@ -62,13 +63,16 @@ impl ReminderKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReminderEvent {
     pub event_id: String,
-    /// The entry it is about: always for commitments and schedules, for a
-    /// set reminder only when it links one.
+    /// The entry it is about, when the reminder links one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_path: Option<String>,
+    /// The deadline reminder a notice is about (a fired reminder names its
+    /// own in its kind; earlier builds' commitments had none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_id: Option<String>,
     /// The entry's title, or a set reminder's message.
     pub title: String,
-    /// A commitment's due date.
+    /// A deadline's due date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<NaiveDate>,
     #[serde(flatten)]
@@ -112,8 +116,16 @@ impl ReminderEvent {
         format!("{when}{due}: {}{place}", self.title)
     }
 
-    /// Whether this reminder is about a commitment (it has a due date).
-    pub fn is_commitment(&self) -> bool {
+    /// The reminder this event came from, if any.
+    pub fn reminder_id(&self) -> Option<&str> {
+        match &self.kind {
+            ReminderKind::Manual { reminder_id } => Some(reminder_id),
+            _ => self.deadline_id.as_deref(),
+        }
+    }
+
+    /// Whether this reminder is about a deadline (it has a due date).
+    pub fn is_deadline(&self) -> bool {
         matches!(
             self.kind,
             ReminderKind::Upcoming { .. } | ReminderKind::DueToday | ReminderKind::Overdue { .. }
@@ -121,23 +133,15 @@ impl ReminderEvent {
     }
 }
 
-/// An entry with a `remind` schedule the planner may remind about. The caller
-/// passes only live entries of types that take schedules.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScheduledEntry {
-    pub entry_path: String,
-    pub title: String,
-    pub schedule: CronSchedule,
-    /// No reminders after this local date.
-    pub until: Option<NaiveDate>,
-}
-
-/// When a set reminder fires: once, or on a cron schedule in a time zone.
+/// When a reminder fires: once, on a cron schedule in a time zone, or as a
+/// deadline: notices at the owner's lead days, on the day, and while
+/// overdue, until it is marked done.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "repeat", rename_all = "snake_case")]
 pub enum ReminderSchedule {
     Once { at: DateTime<Utc> },
     Cron { cron: CronSchedule, timezone: Tz },
+    Deadline { due: NaiveDate },
 }
 
 impl ReminderSchedule {
@@ -146,6 +150,9 @@ impl ReminderSchedule {
         match self {
             Self::Once { at } => (*at > after).then_some(*at),
             Self::Cron { cron, timezone } => cron.next_after(after, *timezone),
+            // A deadline's notices follow the owner's preference, planned
+            // on each pass; it has no firing of its own.
+            Self::Deadline { .. } => None,
         }
     }
 }
@@ -156,7 +163,7 @@ impl ReminderSchedule {
 pub enum ManualReminderState {
     /// Waiting for its next firing.
     Active,
-    /// Fired for the last time.
+    /// Fired for the last time, or (a deadline) marked done.
     Finished,
     Cancelled,
 }
@@ -190,13 +197,31 @@ pub struct ManualReminder {
     pub created_at: DateTime<Utc>,
 }
 
-/// An open commitment the planner may remind about. The caller passes only
-/// commitments that are live (not inbox, archived or completed).
+/// An open deadline the planner may remind about: an active reminder with
+/// a due date.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitmentDue {
-    pub entry_path: String,
+pub struct Deadline {
+    pub reminder_id: String,
+    pub entry_path: Option<String>,
     pub title: String,
     pub due: NaiveDate,
+}
+
+impl Deadline {
+    /// The deadline a reminder sets, if it is an active one.
+    pub fn of(reminder: &ManualReminder) -> Option<Self> {
+        match reminder.schedule {
+            ReminderSchedule::Deadline { due } if reminder.state == ManualReminderState::Active => {
+                Some(Self {
+                    reminder_id: reminder.reminder_id.clone(),
+                    entry_path: reminder.entry_path.clone(),
+                    title: reminder.message.clone(),
+                    due,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Local time of day, written `HH:MM`.
@@ -522,6 +547,7 @@ mod tests {
         let event = ReminderEvent {
             event_id: "id".to_owned(),
             entry_path: Some("commitments/taxes.md".to_owned()),
+            deadline_id: None,
             title: "File taxes".to_owned(),
             due: Some(due),
             kind: ReminderKind::Upcoming { days_until_due: 1 },
@@ -551,7 +577,7 @@ mod tests {
             reminder_id: "r1".to_owned(),
         };
         assert_eq!(set.message(), "Reminder: Check the oven");
-        assert!(!set.is_commitment());
+        assert!(!set.is_deadline());
         let json = serde_json::to_value(&set).unwrap();
         assert_eq!(json["kind"], "manual");
         assert_eq!(json["reminder_id"], "r1");

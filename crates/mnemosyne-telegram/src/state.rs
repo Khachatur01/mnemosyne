@@ -65,8 +65,18 @@ pub enum PendingAction {
     Reject {
         inbox_path: String,
     },
+    /// A button from an earlier build (commitments are reminders now); it
+    /// stays readable so saved state loads.
     Complete {
         path: String,
+    },
+    /// Mark a reminder done for good (a deadline is met).
+    Finish {
+        reminder_id: String,
+    },
+    /// Cancel a reminder.
+    Cancel {
+        reminder_id: String,
     },
     /// Bring a sent reminder back in ten minutes.
     Snooze {
@@ -632,8 +642,8 @@ mod tests {
         let id = state
             .remember_action(
                 7,
-                PendingAction::Complete {
-                    path: "commitments/x.md".into(),
+                PendingAction::Finish {
+                    reminder_id: "0123456789abcdef".into(),
                 },
             )
             .unwrap();
@@ -727,7 +737,8 @@ mod tests {
             state.pending_action(7, "ab"),
             Some(PendingAction::Complete {
                 path: "commitments/x.md".into()
-            })
+            }),
+            "a button from an earlier build still loads"
         );
         assert_eq!(state.pending_ingests()[0].job_id, "job-1");
         state.import(Some("123:OLD"), Some("push")).unwrap();

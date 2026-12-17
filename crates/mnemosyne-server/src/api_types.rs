@@ -10,7 +10,7 @@ use mnemosyne_store::EntryPath;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::paging::{Page, PageInfo, PageOffset, PageSize};
+use crate::paging::{PageInfo, PageOffset, PageSize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorResponse {
@@ -103,9 +103,9 @@ pub const SERVICE_KEYS: [&str; 21] = [
     "remind_until",
 ];
 
-/// A proposed entry. `due` needs a type with due dates (checked
-/// against the catalog when the request runs), and
-/// `extra` holds only fields of the caller's own, never the service's.
+/// A proposed entry. `due` is a deadline: accepting the proposal sets a
+/// deadline reminder linked to the entry. `extra` holds only fields of the
+/// caller's own, never the service's.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "WriteInboxFields", into = "WriteInboxFields")]
 pub struct WriteInboxRequest {
@@ -127,16 +127,9 @@ pub struct WriteInboxFields {
     pub target_path: Option<EntryPath>,
     #[serde(default)]
     pub stale_after: Option<NaiveDate>,
-    /// Commitments only.
+    /// A deadline, set as a reminder when the proposal is accepted.
     #[serde(default)]
     pub due: Option<NaiveDate>,
-    /// Types with schedules only: a cron line (`0 9 * * SAT`), read in the
-    /// owner's time zone.
-    #[serde(default)]
-    pub remind: Option<CronSchedule>,
-    /// With `remind`: no reminders after this date.
-    #[serde(default)]
-    pub remind_until: Option<NaiveDate>,
     #[serde(default)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -145,9 +138,6 @@ impl TryFrom<WriteInboxFields> for WriteInboxRequest {
     type Error = String;
 
     fn try_from(fields: WriteInboxFields) -> Result<Self, Self::Error> {
-        if fields.remind_until.is_some() && fields.remind.is_none() {
-            return Err("`remind_until` needs a `remind` schedule".to_owned());
-        }
         for key in fields.extra.keys() {
             check_extra_key(key)?;
         }
@@ -417,128 +407,6 @@ pub struct IngestRequest {
     pub force: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommitmentsQueryParams {
-    #[serde(default)]
-    pub include_inbox: bool,
-    #[serde(default)]
-    pub include_archived: bool,
-    /// Also list commitments marked done.
-    #[serde(default)]
-    pub include_completed: bool,
-    #[serde(default)]
-    pub limit: Option<PageSize>,
-    #[serde(default)]
-    pub offset: Option<PageOffset>,
-}
-
-impl CommitmentsQueryParams {
-    pub fn options(&self) -> ListCommitmentsOptions {
-        ListCommitmentsOptions {
-            include_inbox: self.include_inbox,
-            include_archived: self.include_archived,
-            include_completed: self.include_completed,
-            page: Page::new(self.offset, self.limit, DEFAULT_PAGE_SIZE),
-        }
-    }
-}
-
-/// Which commitments `list_commitments` returns besides open live ones.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ListCommitmentsOptions {
-    pub include_inbox: bool,
-    pub include_archived: bool,
-    pub include_completed: bool,
-    pub page: Page,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommitmentView {
-    pub path: String,
-    pub title: Option<String>,
-    pub status: String,
-    pub due: Option<NaiveDate>,
-    /// The date it was marked done.
-    pub completed: Option<NaiveDate>,
-    pub stale_after: Option<NaiveDate>,
-    pub attribution: Option<ClaimAttribution>,
-    pub sources: Vec<String>,
-    pub body: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListCommitmentsResponse {
-    pub commitments: Vec<CommitmentView>,
-    pub page: PageInfo,
-}
-
-/// Mark a commitment done (on a date, default today) or reopen it; never both.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(
-    try_from = "CompleteCommitmentFields",
-    into = "CompleteCommitmentFields"
-)]
-pub struct CompleteCommitmentRequest {
-    pub path: EntryPath,
-    pub change: CommitmentChange,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommitmentChange {
-    Complete { on: Option<NaiveDate> },
-    Reopen,
-}
-
-/// The wire form of [`CompleteCommitmentRequest`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompleteCommitmentFields {
-    pub path: EntryPath,
-    /// Defaults to today (UTC).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub completed_on: Option<NaiveDate>,
-    /// Clear the completion instead.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reopen: bool,
-}
-
-impl TryFrom<CompleteCommitmentFields> for CompleteCommitmentRequest {
-    type Error = &'static str;
-
-    fn try_from(fields: CompleteCommitmentFields) -> Result<Self, Self::Error> {
-        let change = match (fields.reopen, fields.completed_on) {
-            (true, Some(_)) => return Err("give `completed_on` or `reopen`, not both"),
-            (true, None) => CommitmentChange::Reopen,
-            (false, on) => CommitmentChange::Complete { on },
-        };
-        Ok(Self {
-            path: fields.path,
-            change,
-        })
-    }
-}
-
-impl From<CompleteCommitmentRequest> for CompleteCommitmentFields {
-    fn from(request: CompleteCommitmentRequest) -> Self {
-        let (completed_on, reopen) = match request.change {
-            CommitmentChange::Complete { on } => (on, false),
-            CommitmentChange::Reopen => (None, true),
-        };
-        Self {
-            path: request.path,
-            completed_on,
-            reopen,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompleteCommitmentResponse {
-    pub path: String,
-    pub completed: Option<NaiveDate>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreferenceOrigin {
@@ -686,6 +554,9 @@ pub enum ReminderTime {
         cron: CronSchedule,
         timezone: Option<chrono_tz::Tz>,
     },
+    /// A deadline: notices at the owner's lead days, on the day, and while
+    /// overdue, until it is marked done.
+    Due(NaiveDate),
 }
 
 /// A reminder for the owner.
@@ -700,7 +571,8 @@ pub struct SetReminderRequest {
     pub channels: BTreeSet<ChannelName>,
 }
 
-/// The wire form of [`SetReminderRequest`]: exactly one of `in`, `at`, `cron`.
+/// The wire form of [`SetReminderRequest`]: exactly one of `in`, `at`,
+/// `cron`, `due`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetReminderFields {
@@ -712,6 +584,9 @@ pub struct SetReminderFields {
     pub at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cron: Option<CronSchedule>,
+    /// A deadline (`2026-12-18`), in the owner's time zone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<chrono_tz::Tz>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -725,6 +600,13 @@ impl TryFrom<SetReminderFields> for SetReminderRequest {
 
     fn try_from(fields: SetReminderFields) -> Result<Self, Self::Error> {
         let time = match (fields.in_, fields.at, fields.cron, fields.timezone) {
+            (None, None, None, None) if let Some(due) = fields.due => ReminderTime::Due(due),
+            (None, None, None, Some(_)) if fields.due.is_some() => {
+                return Err("a deadline is read in your time zone; leave out `timezone`".to_owned());
+            }
+            _ if fields.due.is_some() => {
+                return Err("give only one of `in`, `at`, `cron` and `due`".to_owned());
+            }
             (Some(wait), None, None, None) => ReminderTime::In(wait),
             (Some(_), None, None, Some(_)) => {
                 return Err("`timezone` goes with `at` or `cron`, not `in`".to_owned());
@@ -758,10 +640,10 @@ impl TryFrom<SetReminderFields> for SetReminderRequest {
             (None, None, Some(cron), timezone) => ReminderTime::Cron { cron, timezone },
             (None, None, None, _) => {
                 return Err(
-                    "say when: `in` (`10m`), `at` (a time) or `cron` (a schedule)".to_owned(),
+                    "say when: `in` (`10m`), `at` (a time), `cron` (a schedule) or `due` (a deadline)".to_owned(),
                 );
             }
-            _ => return Err("give only one of `in`, `at` and `cron`".to_owned()),
+            _ => return Err("give only one of `in`, `at`, `cron` and `due`".to_owned()),
         };
         Ok(Self {
             message: fields.message,
@@ -779,6 +661,7 @@ impl From<SetReminderRequest> for SetReminderFields {
             in_: None,
             at: None,
             cron: None,
+            due: None,
             timezone: None,
             link: request.link.and_then(|link| Line::new(&link).ok()),
             channels: request.channels,
@@ -803,6 +686,7 @@ impl From<SetReminderRequest> for SetReminderFields {
                 fields.cron = Some(cron);
                 fields.timezone = timezone;
             }
+            ReminderTime::Due(due) => fields.due = Some(due),
         }
         fields
     }
@@ -823,26 +707,47 @@ pub struct SetReminderView {
     pub message: String,
     /// The entry it is about, by path.
     pub link: Option<String>,
-    /// `once`, or the cron line.
+    /// `once`, `deadline`, or the cron line.
     pub repeat: String,
     pub timezone: Option<String>,
+    /// A deadline's date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<NaiveDate>,
     pub next_fire_at: Option<DateTime<Utc>>,
     pub state: String,
     pub channels: Vec<String>,
 }
 
-/// One reminder to come: a set reminder, or an entry's schedule.
+/// One reminder to come: one set for a time, or a deadline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpcomingReminder {
-    /// `set` or `schedule`.
+    /// `set` (a time or a schedule) or `deadline`.
     pub source: String,
-    /// Set reminders only: cancel it with this.
+    /// Cancel it, or mark it done, with this.
     pub reminder_id: Option<String>,
     pub title: String,
     pub link: Option<String>,
-    /// `once`, or the cron line.
+    /// `once`, `deadline`, or the cron line.
     pub repeat: String,
+    /// When it fires next; for a deadline, its date at the owner's delivery
+    /// time (in the past while it is overdue).
     pub next_fire_at: DateTime<Utc>,
+    /// A deadline's date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<NaiveDate>,
+}
+
+/// Reminders to come, optionally only those that link one entry.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpcomingQuery {
+    /// An entry's path: only reminders about it.
+    #[serde(default)]
+    pub link: Option<EntryPath>,
+    #[serde(default)]
+    pub limit: Option<PageSize>,
+    #[serde(default)]
+    pub offset: Option<PageOffset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -985,26 +890,6 @@ pub struct UpdateEntryFields {
         skip_serializing_if = "Option::is_none"
     )]
     pub stale_after: Option<Patch<NaiveDate>>,
-    /// Types with due dates only.
-    #[serde(
-        default,
-        deserialize_with = "patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub due: Option<Patch<NaiveDate>>,
-    /// Types with schedules only.
-    #[serde(
-        default,
-        deserialize_with = "patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub remind: Option<Patch<CronSchedule>>,
-    #[serde(
-        default,
-        deserialize_with = "patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub remind_until: Option<Patch<NaiveDate>>,
     #[serde(
         default,
         deserialize_with = "patch",
@@ -1035,20 +920,12 @@ impl TryFrom<UpdateEntryFields> for UpdateEntryRequest {
             && fields.body.is_none()
             && fields.status.is_none()
             && fields.stale_after.is_none()
-            && fields.due.is_none()
-            && fields.remind.is_none()
-            && fields.remind_until.is_none()
             && fields.attribution.is_none()
             && fields.author.is_none()
             && fields.sources.is_none()
             && fields.extra.is_empty();
         if unchanged {
             return Err("an update needs at least one changed field".to_owned());
-        }
-        if matches!(fields.remind, Some(Patch::Clear))
-            && matches!(fields.remind_until, Some(Patch::Set(_)))
-        {
-            return Err("`remind_until` needs a `remind` schedule".to_owned());
         }
         for key in fields.extra.keys() {
             check_extra_key(key)?;

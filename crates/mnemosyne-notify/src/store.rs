@@ -176,6 +176,7 @@ impl TursoNotifyStore {
                         ],
                     )
                     .await?;
+                moved += 1;
                 continue;
             }
             let mut existing = connection

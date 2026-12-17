@@ -1,13 +1,10 @@
-use chrono::{DateTime, Days, Duration, LocalResult, NaiveDate, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Days, LocalResult, NaiveDate, SecondsFormat, TimeZone, Utc};
 use chrono_tz::Tz;
 use sha2::{Digest, Sha256};
 
-use crate::model::{
-    CommitmentDue, ManualReminder, NotificationPreference, ReminderEvent, ReminderKind,
-    ScheduledEntry,
-};
+use crate::model::{Deadline, ManualReminder, NotificationPreference, ReminderEvent, ReminderKind};
 
-/// Plans the reminder the owner is owed about one commitment at `now`.
+/// Plans the notice the owner is owed about one deadline at `now`.
 ///
 /// Each preference defines reminder slots (lead days before the due date, the
 /// due date, then overdue repeats), and each slot is ready from `deliver_at` on
@@ -15,7 +12,7 @@ use crate::model::{
 /// after downtime only the most recent reminder goes out, not a backlog. The
 /// event id is stable per slot, so the caller's event log makes it fire once.
 pub fn plan_reminder(
-    commitment: &CommitmentDue,
+    deadline: &Deadline,
     preference: &NotificationPreference,
     now: DateTime<Utc>,
 ) -> Option<ReminderEvent> {
@@ -30,7 +27,7 @@ pub fn plan_reminder(
         today.pred_opt()?
     };
 
-    let due = commitment.due;
+    let due = deadline.due;
     let (slot_date, slot) = if latest_ready_date > due {
         overdue_slot(due, latest_ready_date, preference)?
     } else {
@@ -38,9 +35,10 @@ pub fn plan_reminder(
     };
 
     Some(ReminderEvent {
-        event_id: reminder_event_id_for(&commitment.entry_path, due, &slot),
-        entry_path: Some(commitment.entry_path.clone()),
-        title: commitment.title.clone(),
+        event_id: deadline_event_id(&deadline.reminder_id, due, &slot),
+        entry_path: deadline.entry_path.clone(),
+        deadline_id: Some(deadline.reminder_id.clone()),
+        title: deadline.title.clone(),
         due: Some(due),
         kind: ReminderKind::for_dates(due, today),
         slot,
@@ -75,53 +73,6 @@ pub fn next_delivery_time(
     })
 }
 
-/// The reminder an entry's schedule owes `preference`'s owner now: its
-/// latest firing in their time zone within the last `max_age`, if any.
-/// The same firing always plans to the same event, so it is sent once.
-pub fn plan_scheduled(
-    entry: &ScheduledEntry,
-    preference: &NotificationPreference,
-    now: DateTime<Utc>,
-    max_age: Duration,
-) -> Option<ReminderEvent> {
-    if !preference.enabled {
-        return None;
-    }
-    let fired = entry
-        .schedule
-        .last_between(now - max_age, now, preference.timezone)?;
-    let local_date = fired.with_timezone(&preference.timezone).date_naive();
-    if entry.until.is_some_and(|until| local_date > until) {
-        return None;
-    }
-    let mut event = ReminderEvent {
-        event_id: String::new(),
-        entry_path: Some(entry.entry_path.clone()),
-        title: entry.title.clone(),
-        due: None,
-        kind: ReminderKind::Scheduled,
-        slot: fired.to_rfc3339_opts(SecondsFormat::Secs, true),
-        scheduled_for: local_date,
-        fires_at: Some(fired),
-        created_at: now,
-        done_at: None,
-    };
-    event.event_id = event_id(&event);
-    Some(event)
-}
-
-/// The next time an entry's schedule fires for someone in `timezone`, to
-/// know when the scheduler must wake.
-pub fn next_scheduled(
-    entry: &ScheduledEntry,
-    timezone: Tz,
-    now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
-    let next = entry.schedule.next_after(now, timezone)?;
-    let local_date = next.with_timezone(&timezone).date_naive();
-    (!entry.until.is_some_and(|until| local_date > until)).then_some(next)
-}
-
 /// The event a set reminder makes when it fires at `fired`.
 pub fn manual_event(
     reminder: &ManualReminder,
@@ -132,6 +83,7 @@ pub fn manual_event(
     let mut event = ReminderEvent {
         event_id: String::new(),
         entry_path: reminder.entry_path.clone(),
+        deadline_id: None,
         title: reminder.message.clone(),
         due: None,
         kind: ReminderKind::Manual {
@@ -196,12 +148,23 @@ pub fn event_id(event: &ReminderEvent) -> String {
             hash_parts(&["manual", reminder_id, &event.slot])
         }
         (ReminderKind::Scheduled, _) => hash_parts(&[path, "schedule", &event.slot]),
+        (_, Some(due)) if event.deadline_id.is_some() => deadline_event_id(
+            event.deadline_id.as_deref().unwrap_or_default(),
+            due,
+            &event.slot,
+        ),
         (_, Some(due)) => reminder_event_id_for(path, due, &event.slot),
         (_, None) => hash_parts(&[path, &event.slot]),
     }
 }
 
-/// The id of the reminder for one entry, due date and slot. An entry that
+/// The id of one notice of a deadline: it stays when the linked entry
+/// moves, and a new due date starts a fresh series.
+pub fn deadline_event_id(reminder_id: &str, due: NaiveDate, slot: &str) -> String {
+    hash_parts(&["deadline", reminder_id, &due.to_string(), slot])
+}
+
+/// The id of an earlier build's commitment reminder for one entry, due date and slot. An entry that
 /// moves keeps its reminders by having them re-keyed with this.
 pub fn reminder_event_id_for(entry_path: &str, due: NaiveDate, slot: &str) -> String {
     hash_parts(&[entry_path, &due.to_string(), slot])
@@ -227,9 +190,10 @@ mod tests {
     use super::*;
     use crate::model::{DeliveryTime, LeadDays};
 
-    fn commitment(due: NaiveDate) -> CommitmentDue {
-        CommitmentDue {
-            entry_path: "commitments/taxes.md".to_owned(),
+    fn commitment(due: NaiveDate) -> Deadline {
+        Deadline {
+            reminder_id: "r1".to_owned(),
+            entry_path: Some("commitments/taxes.md".to_owned()),
             title: "File taxes".to_owned(),
             due,
         }

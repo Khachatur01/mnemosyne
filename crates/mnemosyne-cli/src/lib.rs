@@ -334,27 +334,6 @@ pub struct CliIngestJobs {
     pub page: Option<CliPageInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliCommitmentView {
-    pub path: String,
-    pub title: Option<String>,
-    pub status: String,
-    pub due: Option<NaiveDate>,
-    #[serde(default)]
-    pub completed: Option<NaiveDate>,
-    pub stale_after: Option<NaiveDate>,
-    pub attribution: Option<ClaimAttribution>,
-    pub sources: Vec<String>,
-    pub body: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliListCommitmentsResponse {
-    pub commitments: Vec<CliCommitmentView>,
-    #[serde(default)]
-    pub page: Option<CliPageInfo>,
-}
-
 /// Which page of a list to ask for; the server's defaults when empty.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CliPage {
@@ -379,30 +358,6 @@ pub struct CliPageInfo {
     pub offset: usize,
     pub limit: usize,
     pub next_offset: Option<usize>,
-}
-
-/// Which commitments to list besides open live ones.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CliCommitmentsFilter {
-    pub include_inbox: bool,
-    pub include_archived: bool,
-    pub include_completed: bool,
-    pub page: CliPage,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliCompleteCommitmentRequest {
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub completed_on: Option<NaiveDate>,
-    #[serde(default)]
-    pub reopen: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliCompleteCommitmentResponse {
-    pub path: String,
-    pub completed: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,11 +429,15 @@ pub struct CliReminder {
     #[serde(default)]
     pub entry_path: Option<String>,
     pub title: String,
-    /// A commitment's due date.
+    /// A deadline's date.
     #[serde(default)]
     pub due: Option<NaiveDate>,
-    /// `upcoming`, `due_today`, `overdue`, `scheduled` or `manual`.
+    /// `upcoming`, `due_today`, `overdue` (a deadline), `manual`, or
+    /// `scheduled` (earlier builds).
     pub kind: String,
+    /// The deadline reminder a notice is about.
+    #[serde(default)]
+    pub deadline_id: Option<String>,
     #[serde(default)]
     pub done_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -625,48 +584,6 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    pub async fn list_commitments(
-        &self,
-        filter: CliCommitmentsFilter,
-    ) -> Result<CliListCommitmentsResponse, CliError> {
-        let endpoint = format!("{}/v1/commitments", self.base_url);
-        let mut query_pairs: Vec<(&str, String)> = Vec::new();
-        if filter.include_inbox {
-            query_pairs.push(("include_inbox", "true".to_owned()));
-        }
-        if filter.include_archived {
-            query_pairs.push(("include_archived", "true".to_owned()));
-        }
-        if filter.include_completed {
-            query_pairs.push(("include_completed", "true".to_owned()));
-        }
-        filter.page.add_to(&mut query_pairs);
-
-        let response = self
-            .http
-            .get(endpoint)
-            .bearer_auth(&self.bearer_token)
-            .query(&query_pairs)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    pub async fn complete_commitment(
-        &self,
-        request: &CliCompleteCommitmentRequest,
-    ) -> Result<CliCompleteCommitmentResponse, CliError> {
-        let endpoint = format!("{}/v1/commitments/complete", self.base_url);
-        let response = self
-            .http
-            .post(endpoint)
-            .bearer_auth(&self.bearer_token)
-            .json(request)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
     pub async fn session(&self) -> Result<CliSessionView, CliError> {
         let endpoint = format!("{}/v1/session", self.base_url);
         let response = self
@@ -747,7 +664,7 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    /// Sets a reminder: `{"message", "in" | "at" | "cron", "timezone"?, "link"?, "channels"?}`.
+    /// Sets a reminder: `{"message", "in" | "at" | "cron" | "due", "timezone"?, "link"?, "channels"?}`.
     pub async fn set_reminder(
         &self,
         request: &serde_json::Value,
@@ -762,9 +679,17 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    /// Set reminders waiting to fire and entries' schedules, soonest first.
-    pub async fn upcoming_reminders(&self, page: CliPage) -> Result<serde_json::Value, CliError> {
+    /// Reminders to come and open deadlines, soonest first; with `link`,
+    /// only those about that entry.
+    pub async fn upcoming_reminders(
+        &self,
+        link: Option<&str>,
+        page: CliPage,
+    ) -> Result<serde_json::Value, CliError> {
         let mut query_pairs = Vec::new();
+        if let Some(link) = link {
+            query_pairs.push(("link", link.to_owned()));
+        }
         page.add_to(&mut query_pairs);
         let response = self
             .http
@@ -784,6 +709,21 @@ impl MnemosyneRestClient {
                 self.base_url
             ))
             .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Marks a reminder done for good: a deadline sends no more notices.
+    pub async fn finish_reminder(&self, reminder_id: &str) -> Result<serde_json::Value, CliError> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/reminders/upcoming/{reminder_id}/done",
+                self.base_url
+            ))
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({}))
             .send()
             .await?;
         decode_json_response(response).await

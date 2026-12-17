@@ -74,7 +74,6 @@ impl MnemosyneService {
             .map(|entry_type| mnemosyne_llm::prompts::ExtractableType {
                 name: entry_type.name.as_str(),
                 description: entry_type.description.as_str(),
-                due_dates: entry_type.due_dates,
             })
             .collect();
         crate::admin::BuiltinPrompts {
@@ -110,8 +109,6 @@ impl MnemosyneService {
                     name: entry_type.name.to_string(),
                     folder: entry_type.folder.to_string(),
                     description: entry_type.description.to_string(),
-                    due_dates: entry_type.due_dates,
-                    schedules: entry_type.schedules,
                 })
                 .collect(),
         }

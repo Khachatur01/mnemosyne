@@ -8,15 +8,17 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use chrono::{NaiveDate, TimeZone, Utc};
 use mnemosyne_notify::{
-    ChannelConfig, CommitmentDue, DeliveryChannel, DeliverySettings, DeliveryState,
+    ChannelConfig, Deadline, DeliveryChannel, DeliverySettings, DeliveryState,
     NotificationPreference, NotifyConfig, NotifyStorage, PreferenceSource, RecordingChannel,
     TursoNotifyStore, WebhookChannel, build_channels, deliver_pending, plan_reminder,
+    reminder_event_id_for,
 };
 use serde_json::Value;
 
-fn commitment(path: &str, due: NaiveDate) -> CommitmentDue {
-    CommitmentDue {
-        entry_path: path.to_owned(),
+fn commitment(path: &str, due: NaiveDate) -> Deadline {
+    Deadline {
+        reminder_id: format!("deadline of {path}"),
+        entry_path: Some(path.to_owned()),
         title: format!("Title of {path}"),
         due,
     }
@@ -337,7 +339,15 @@ async fn moved_entries_keep_their_reminders() {
         .await
         .unwrap();
     assert_eq!(moved, 1);
-    let again = plan_reminder(&commitment("money/taxes.md", due), &preference, now).unwrap();
+    let again = plan_reminder(
+        &Deadline {
+            entry_path: Some("money/taxes.md".to_owned()),
+            ..commitment("commitments/taxes.md", due)
+        },
+        &preference,
+        now,
+    )
+    .unwrap();
     assert!(
         !store
             .record_event(&again, &["log".to_owned()])
@@ -423,18 +433,14 @@ async fn reminders_of_several_users_become_the_owner_s() {
     );
     assert_eq!(stored.preference.lead_days.days(), [2]);
 
-    // The reminder already sent keeps its delivery and is not sent again.
-    let now = Utc.with_ymd_and_hms(2027, 3, 9, 10, 0, 0).unwrap();
-    let planned = plan_reminder(
-        &commitment("commitments/taxes.md", due),
-        &NotificationPreference::default(),
-        now,
-    )
-    .unwrap();
-    assert!(!store.record_event(&planned, &[]).await.unwrap());
+    // The reminder already sent keeps its delivery, under the id for what
+    // it is about.
     let records = store.list_reminders(10).await.unwrap();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].event.event_id, planned.event_id);
+    assert_eq!(
+        records[0].event.event_id,
+        reminder_event_id_for("commitments/taxes.md", due, "before-1")
+    );
     assert_eq!(records[0].deliveries[0].state, DeliveryState::Delivered);
 
     let reminders = store.list_set_reminders(false).await.unwrap();
