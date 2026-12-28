@@ -20,15 +20,19 @@ use serde_json::json;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
-const ADMIN_JS: &str = include_str!("../assets/admin.js");
-const GRAPH_JS: &str = include_str!("../assets/graph.js");
-const V2_JS: &str = include_str!("../assets/v2.js");
+const CORE_JS: &str = include_str!("../assets/core.js");
+const TODAY_JS: &str = include_str!("../assets/views/today.js");
+const ASK_JS: &str = include_str!("../assets/views/ask.js");
+const KNOWLEDGE_JS: &str = include_str!("../assets/views/knowledge.js");
+const GRAPH_JS: &str = include_str!("../assets/views/graph.js");
+const TABLES_JS: &str = include_str!("../assets/views/tables.js");
+const SETTINGS_JS: &str = include_str!("../assets/views/settings.js");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
 const ICON_SVG: &str = include_str!("../assets/icon.svg");
 
 /// Scripts and styles come only from this origin; nothing may frame the page.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; \
-     style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; \
+     style-src 'self'; img-src 'self' blob:; connect-src 'self'; form-action 'none'; \
      frame-ancestors 'none'; base-uri 'none'";
 
 /// Request headers passed to `mnemosyne-server`; all others are dropped.
@@ -102,9 +106,13 @@ pub fn build_router(config: WebConfig) -> Result<Router, WebError> {
     Ok(Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_script))
-        .route("/admin.js", get(admin_script))
-        .route("/graph.js", get(graph_script))
-        .route("/v2.js", get(v2_script))
+        .route("/core.js", get(core_script))
+        .route("/views/today.js", get(today_script))
+        .route("/views/ask.js", get(ask_script))
+        .route("/views/knowledge.js", get(knowledge_script))
+        .route("/views/graph.js", get(graph_script))
+        .route("/views/tables.js", get(tables_script))
+        .route("/views/settings.js", get(settings_script))
         .route("/style.css", get(stylesheet))
         .route("/icon.svg", get(icon))
         .route("/healthz", get(health_check))
@@ -122,16 +130,32 @@ async fn app_script() -> Response {
     asset("text/javascript; charset=utf-8", APP_JS)
 }
 
-async fn admin_script() -> Response {
-    asset("text/javascript; charset=utf-8", ADMIN_JS)
+async fn core_script() -> Response {
+    asset("text/javascript; charset=utf-8", CORE_JS)
+}
+
+async fn today_script() -> Response {
+    asset("text/javascript; charset=utf-8", TODAY_JS)
+}
+
+async fn ask_script() -> Response {
+    asset("text/javascript; charset=utf-8", ASK_JS)
+}
+
+async fn knowledge_script() -> Response {
+    asset("text/javascript; charset=utf-8", KNOWLEDGE_JS)
 }
 
 async fn graph_script() -> Response {
     asset("text/javascript; charset=utf-8", GRAPH_JS)
 }
 
-async fn v2_script() -> Response {
-    asset("text/javascript; charset=utf-8", V2_JS)
+async fn tables_script() -> Response {
+    asset("text/javascript; charset=utf-8", TABLES_JS)
+}
+
+async fn settings_script() -> Response {
+    asset("text/javascript; charset=utf-8", SETTINGS_JS)
 }
 
 async fn stylesheet() -> Response {

@@ -10,6 +10,7 @@ const OWNER_TOKEN: &str = "mnem_owner_secret_for_m3_tests";
 
 struct RunningServer {
     base_url: String,
+    service: Arc<MnemosyneService>,
     _temp_dir: tempfile::TempDir,
 }
 
@@ -28,7 +29,7 @@ async fn start_server_with_chat(chat: Arc<ScriptedChatModel>) -> RunningServer {
             .await
             .unwrap(),
     );
-    let router = build_router(service);
+    let router = build_router(service.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -37,6 +38,7 @@ async fn start_server_with_chat(chat: Arc<ScriptedChatModel>) -> RunningServer {
 
     RunningServer {
         base_url: format!("http://{addr}"),
+        service,
         _temp_dir: temp_dir,
     }
 }
@@ -994,4 +996,192 @@ async fn transcribe_respects_sensitive_flag_and_allow_sensitive() {
         .await
         .unwrap();
     assert_eq!(sensitive["text"], "sensitive audio");
+}
+
+#[tokio::test]
+async fn multipart_bulk_ingest_creates_changesets_and_never_auto_applies() {
+    let part1_llm = json!({
+        "summary": "Tile selection decision",
+        "operations": [{
+            "op": "create_note",
+            "entry_type": "decision",
+            "title": "Kitchen tile choice",
+            "body": "Selected matte porcelain tiles for the kitchen floor.",
+            "attribution": "stated-by-owner",
+            "quotes": ["Selected matte porcelain tiles for the kitchen floor"]
+        }]
+    })
+    .to_string();
+
+    // Part 2 is boilerplate: 0 operations extracted; should not fail or emit an empty ChangeSet.
+    let part2_llm = json!({
+        "summary": "Nothing to capture",
+        "operations": []
+    })
+    .to_string();
+
+    // Part 3 writes to an auto_apply table from an owner-direct source (`web`);
+    // bulk ingest must still force `pending_review` (`auto_apply_hint: Some(false)`).
+    let part3_llm = json!({
+        "summary": "Paid tile supplier",
+        "operations": [{
+            "op": "insert_row",
+            "table": "renovation-payments",
+            "cells": {
+                "vendor": "TileWorks",
+                "amount": 1850,
+                "paid_on": "2026-08-12"
+            },
+            "quotes": ["Paid TileWorks $1850 on 2026-08-12 for kitchen tiles"]
+        }]
+    })
+    .to_string();
+
+    // Second job submitted via POST /v1/ingest (single part).
+    let ingest_post_llm = json!({
+        "summary": "Painter scheduled",
+        "operations": [{
+            "op": "create_note",
+            "entry_type": "event",
+            "title": "Painter arrival",
+            "body": "Painter starts Monday morning.",
+            "attribution": "stated-by-owner",
+            "quotes": ["Painter starts Monday morning."]
+        }]
+    })
+    .to_string();
+
+    let chat = Arc::new(ScriptedChatModel::new(
+        "scripted/bulk-ingest",
+        [part1_llm, part2_llm, part3_llm, ingest_post_llm],
+    ));
+    let server = start_server_with_chat(chat).await;
+    let http = Client::new();
+    let base = &server.base_url;
+    let _ = seed_two_arams_and_tables(&http, base).await;
+
+    // Lower `max_part_chars` via admin API so our short Markdown file splits into 3 parts.
+    let admin_resp = http
+        .post(format!("{base}/v1/admin/actions"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "action": "set_ingest_settings",
+            "settings": { "max_part_chars": 110 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_resp.status(), StatusCode::OK);
+
+    let markdown_doc = concat!(
+        "# Kitchen Renovation Log\n\n",
+        "Selected matte porcelain tiles for the kitchen floor after reviewing samples.\n\n",
+        "---- Table of Contents / Boilerplate Footer / End of Section ----\n\n",
+        "Paid TileWorks $1850 on 2026-08-12 for kitchen tiles delivery and grout."
+    );
+
+    // 1. Queue multi-part Markdown file via POST /v1/ingest/file.
+    let file_resp = http
+        .post(format!(
+            "{base}/v1/ingest/file?file_name=renovation-log.md&source_kind=web"
+        ))
+        .bearer_auth(OWNER_TOKEN)
+        .header("content-type", "text/markdown")
+        .body(markdown_doc.as_bytes().to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file_resp.status(), StatusCode::ACCEPTED);
+    let file_body: Value = file_resp.json().await.unwrap();
+    let file_job_id = file_body["job"]["job_id"].as_str().unwrap().to_owned();
+    assert_eq!(file_body["job"]["parts_total"], 3);
+
+    // 2. Queue single-part note via POST /v1/ingest.
+    let ingest_resp = http
+        .post(format!("{base}/v1/ingest"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "note",
+            "source_reference": "schedule-memo",
+            "format": "markdown",
+            "content": "Painter starts Monday morning."
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ingest_resp.status(), StatusCode::ACCEPTED);
+    let ingest_body: Value = ingest_resp.json().await.unwrap();
+    let note_job_id = ingest_body["job_id"].as_str().unwrap().to_owned();
+
+    // 3. Process queued jobs.
+    let processed = server.service.process_ingest_queue().await.unwrap();
+    assert_eq!(processed, 2);
+
+    // 4. Inspect finished file job.
+    let job_1: Value = http
+        .get(format!("{base}/v1/ingest/jobs/{file_job_id}"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(job_1["state"], "done", "job_1={job_1}");
+    assert_eq!(job_1["parts_done"], 3);
+    assert_eq!(job_1["parts_total"], 3);
+    let cs_ids_1 = job_1["report"]["changeset_ids"].as_array().unwrap();
+    assert_eq!(cs_ids_1.len(), 2, "only non-empty parts create ChangeSets");
+    assert_eq!(job_1["report"]["proposed"].as_array().unwrap().len(), 2);
+
+    let job_2: Value = http
+        .get(format!("{base}/v1/ingest/jobs/{note_job_id}"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(job_2["state"], "done");
+    assert_eq!(job_2["parts_done"], 1);
+    assert_eq!(job_2["parts_total"], 1);
+    let cs_ids_2 = job_2["report"]["changeset_ids"].as_array().unwrap();
+    assert_eq!(cs_ids_2.len(), 1);
+
+    // 5. Verify GET /v1/changesets returns all extracted ChangeSets and none were auto-applied.
+    let cs_list: Value = http
+        .get(format!("{base}/v1/changesets"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let changesets = cs_list["changesets"].as_array().unwrap();
+    assert_eq!(changesets.len(), 3);
+    for cs_id_val in cs_ids_1.iter().chain(cs_ids_2.iter()) {
+        let cs_id = cs_id_val.as_str().unwrap();
+        let found = changesets
+            .iter()
+            .find(|cs| cs["id"] == cs_id)
+            .expect("changeset listed in /v1/changesets");
+        assert_eq!(found["status"], "pending_review");
+    }
+    assert!(
+        changesets
+            .iter()
+            .any(|cs| cs["source_reference"] == "renovation-log.md#part-1/3")
+    );
+    assert!(
+        changesets
+            .iter()
+            .any(|cs| cs["source_reference"] == "renovation-log.md#part-3/3")
+    );
+    assert!(
+        changesets
+            .iter()
+            .any(|cs| cs["source_reference"] == "schedule-memo")
+    );
 }

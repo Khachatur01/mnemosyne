@@ -1,18 +1,50 @@
-// Mnemosyne web UI: the knowledge graph. Entries are nodes and wikilinks are
-// edges, laid out by a small force simulation (Barnes-Hut repulsion, springs
-// along links, a pull to the centre) and drawn on a canvas. Loaded after
-// app.js, whose helpers it uses; registers itself as the `graph` view.
+// Interactive knowledge graph canvas (Barnes-Hut quadtree force layout,
+// zoom/pan/drag, hover neighbor highlighting, and click-to-open entry).
 
-/** Colours for entry types, in the order the server lists the types. */
-const GRAPH_PALETTE = ["#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f", "#edc948", "#b07aa1", "#ff9da7", "#9c755f", "#86bcb6"];
-/** Beyond this many links from the focused entry, nodes are left out of a local graph. */
-const LOCAL_DEPTHS = [["1", "1 link away"], ["2", "2 links away"], ["3", "3 links away"], ["all", "Whole graph"]];
+import { api, checkbox, el, entryHref, entryLink, entryTypes, emptyState, navigate, notice, select, setChildren } from "../core.js";
 
-/** The colour of an entry type: by its place in the server's list, else by its name. */
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function swatchDot(color) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 10 10");
+  svg.setAttribute("width", "10");
+  svg.setAttribute("height", "10");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("graph-swatch-svg");
+  const circle = document.createElementNS(SVG_NS, "circle");
+  circle.setAttribute("cx", "5");
+  circle.setAttribute("cy", "5");
+  circle.setAttribute("r", "4.5");
+  circle.setAttribute("fill", color);
+  svg.appendChild(circle);
+  return svg;
+}
+
+const GRAPH_PALETTE = [
+  "#4353a8",
+  "#e07a2f",
+  "#c94a4a",
+  "#2d8a7e",
+  "#4a9043",
+  "#c29827",
+  "#8e5ea2",
+  "#d96b8c",
+  "#8c654d",
+  "#5a8fb8",
+];
+
+const LOCAL_DEPTHS = [
+  ["1", "1 link away"],
+  ["2", "2 links away"],
+  ["3", "3 links away"],
+  ["all", "Whole graph"],
+];
+
 function typeColor(name, typeOrder) {
   let index = typeOrder.indexOf(name);
   if (index < 0) {
-    index = [...name].reduce((sum, character) => sum + character.charCodeAt(0), 0);
+    index = [...String(name || "")].reduce((sum, ch) => sum + ch.charCodeAt(0), 0);
   }
   return GRAPH_PALETTE[index % GRAPH_PALETTE.length];
 }
@@ -22,7 +54,6 @@ function themeColor(name, fallback) {
   return value || fallback;
 }
 
-/** A Barnes-Hut quadtree over the nodes, for repulsion in O(n log n). */
 function buildQuadtree(nodes) {
   let minX = Infinity;
   let minY = Infinity;
@@ -36,6 +67,12 @@ function buildQuadtree(nodes) {
   }
   const size = Math.max(maxX - minX, maxY - minY, 1) + 1;
   const root = { x: minX, y: minY, size, mass: 0, centerX: 0, centerY: 0, node: null, children: null };
+  const insertIntoChild = (cell, node, depth) => {
+    const half = cell.size / 2;
+    const column = node.x >= cell.x + half ? 1 : 0;
+    const row = node.y >= cell.y + half ? 1 : 0;
+    insert(cell.children[row * 2 + column], node, depth + 1);
+  };
   const insert = (cell, node, depth) => {
     cell.centerX = (cell.centerX * cell.mass + node.x) / (cell.mass + 1);
     cell.centerY = (cell.centerY * cell.mass + node.y) / (cell.mass + 1);
@@ -44,9 +81,7 @@ function buildQuadtree(nodes) {
       cell.node = node;
       return;
     }
-    if (depth > 40) {
-      return;
-    }
+    if (depth > 40) return;
     if (!cell.children) {
       const half = cell.size / 2;
       cell.children = [0, 1, 2, 3].map((index) => ({
@@ -65,31 +100,22 @@ function buildQuadtree(nodes) {
     }
     insertIntoChild(cell, node, depth);
   };
-  const insertIntoChild = (cell, node, depth) => {
-    const half = cell.size / 2;
-    const column = node.x >= cell.x + half ? 1 : 0;
-    const row = node.y >= cell.y + half ? 1 : 0;
-    insert(cell.children[row * 2 + column], node, depth + 1);
-  };
   for (const node of nodes) {
     insert(root, node, 0);
   }
   return root;
 }
 
-/** The simulation: positions settle as `alpha` cools; dragging reheats it. */
 function createSimulation(nodes, edges) {
   const simulation = { alpha: 1, nodes, edges };
   const repulsion = 260;
-  const springLength = 40;
+  const springLength = 44;
   const springStrength = 0.06;
   const gravity = 0.035;
   const theta = 0.8;
 
   const repel = (cell, node) => {
-    if (!cell || cell.mass === 0 || cell.node === node) {
-      return;
-    }
+    if (!cell || cell.mass === 0 || cell.node === node) return;
     const dx = cell.centerX - node.x;
     const dy = cell.centerY - node.y;
     const distanceSquared = dx * dx + dy * dy + 0.01;
@@ -105,9 +131,7 @@ function createSimulation(nodes, edges) {
   };
 
   simulation.tick = () => {
-    if (simulation.alpha < 0.005) {
-      return false;
-    }
+    if (simulation.alpha < 0.005) return false;
     const tree = buildQuadtree(nodes);
     for (const node of nodes) {
       repel(tree, node);
@@ -144,17 +168,14 @@ function createSimulation(nodes, edges) {
   return simulation;
 }
 
-/** Nodes within `depth` links of `focusId` (links count both ways). */
-function neighbourhood(focusId, edges, depth) {
+export function neighbourhood(focusId, edges, depth) {
   const adjacent = new Map();
   for (const edge of edges) {
     for (const [from, to] of [
       [edge.source, edge.target],
       [edge.target, edge.source],
     ]) {
-      if (!adjacent.has(from)) {
-        adjacent.set(from, new Set());
-      }
+      if (!adjacent.has(from)) adjacent.set(from, new Set());
       adjacent.get(from).add(to);
     }
   }
@@ -175,20 +196,31 @@ function neighbourhood(focusId, edges, depth) {
   return reached;
 }
 
-/** Draws and animates one graph on a canvas; returns the canvas and controls. */
-function graphCanvas(graph, options) {
-  const canvas = element("canvas", { class: "graph-canvas", role: "img", "aria-label": `Knowledge graph: ${graph.nodes.length} entries, ${graph.edges.length} links` });
-  const tooltip = element("div", { class: "graph-tooltip", hidden: true });
-  const frame = element("div", { class: "graph-frame" }, canvas, tooltip);
+export function graphCanvas(graph, options = {}) {
+  const canvas = el("canvas", {
+    class: "graph-canvas",
+    role: "img",
+    "aria-label": `Knowledge graph: ${graph.nodes.length} entries, ${graph.edges.length} links`,
+  });
+  const tooltip = el("div", { class: "graph-tooltip", hidden: true });
+  const frame = el("div", { class: options.compact ? "graph-frame compact" : "graph-frame" }, canvas, tooltip);
+  const filterFn = options.filter || (() => "");
 
-  const colorOf = (node) => (node.missing ? null : typeColor(node.entry_type, options.typeOrder));
+  const colorOf = (node) => (node.missing ? null : typeColor(node.entry_type, options.typeOrder || []));
 
-  // Simulation nodes start on a spiral so the layout unfolds evenly.
   const byId = new Map();
   const nodes = graph.nodes.map((node, index) => {
     const angle = index * 2.399963;
     const radius = 12 * Math.sqrt(index + 1);
-    const simulated = { ...node, x: Math.cos(angle) * radius, y: Math.sin(angle) * radius, vx: 0, vy: 0, degree: 0, neighbours: new Set() };
+    const simulated = {
+      ...node,
+      x: Math.cos(angle) * radius,
+      y: Math.sin(angle) * radius,
+      vx: 0,
+      vy: 0,
+      degree: 0,
+      neighbours: new Set(),
+    };
     byId.set(node.id, simulated);
     return simulated;
   });
@@ -204,7 +236,7 @@ function graphCanvas(graph, options) {
       target.neighbours.add(source);
     }
   }
-  const radiusOf = (node) => 3.5 + Math.sqrt(node.degree) * 1.8;
+  const radiusOf = (node) => 4 + Math.sqrt(node.degree) * 1.9;
   const simulation = createSimulation(nodes, edges);
 
   const view = { scale: 1, x: 0, y: 0 };
@@ -249,19 +281,17 @@ function graphCanvas(graph, options) {
     return best;
   };
   const isMatch = (node) => {
-    const filter = options.filter();
-    if (!filter) {
-      return true;
-    }
+    const filter = filterFn();
+    if (!filter) return true;
     return `${node.title || ""} ${node.id}`.toLowerCase().includes(filter);
   };
 
   const draw = () => {
     const context = canvas.getContext("2d");
-    const text = themeColor("--text", "#222");
-    const muted = themeColor("--text-muted", "#777");
+    const text = themeColor("--text", "#1e1d1a");
+    const muted = themeColor("--text-muted", "#656056");
     const border = themeColor("--border", "#ccc");
-    const accent = themeColor("--accent", "#2f5d50");
+    const accent = themeColor("--accent", "#4353a8");
     const background = themeColor("--surface", "#fff");
     context.clearRect(0, 0, width, height);
     context.save();
@@ -269,7 +299,7 @@ function graphCanvas(graph, options) {
     context.scale(view.scale, view.scale);
 
     const lit = hovered ? new Set([hovered, ...hovered.neighbours]) : null;
-    const filtered = Boolean(options.filter());
+    const filtered = Boolean(filterFn());
     const dimmed = (node) => (lit && !lit.has(node)) || (filtered && !isMatch(node));
 
     context.lineWidth = 1 / view.scale;
@@ -308,31 +338,24 @@ function graphCanvas(graph, options) {
       }
     }
 
-    // Labels appear as you zoom in, and always for what you point at.
     const fontSize = 11 / view.scale;
     context.font = `${fontSize}px ${themeColor("--font-body", "sans-serif")}`;
     context.textAlign = "center";
     context.textBaseline = "top";
     for (const node of nodes) {
       const always = lit ? lit.has(node) : filtered ? isMatch(node) : node.id === options.focusId;
-      if (!always && view.scale < 1.3 && node.degree < 6) {
-        continue;
-      }
-      if (dimmed(node) && !always) {
-        continue;
-      }
-      const label = node.title || node.id.replace(/\.md$/, "").split("/").pop();
+      if (!always && view.scale < 1.25 && node.degree < 5) continue;
+      if (dimmed(node) && !always) continue;
+      const label = node.title || node.id;
       context.globalAlpha = node.missing ? 0.7 : 1;
       context.fillStyle = node.missing ? muted : text;
-      context.fillText(label.length > 40 ? `${label.slice(0, 39)}…` : label, node.x, node.y + radiusOf(node) + 2 / view.scale);
+      context.fillText(label.length > 38 ? `${label.slice(0, 37)}…` : label, node.x, node.y + radiusOf(node) + 2 / view.scale);
     }
     context.restore();
   };
 
   const fit = () => {
-    if (!nodes.length || !width) {
-      return;
-    }
+    if (!nodes.length || !width) return;
     const shown = options.focusId && byId.has(options.focusId) ? [byId.get(options.focusId), ...byId.get(options.focusId).neighbours] : nodes;
     let minX = Infinity;
     let minY = Infinity;
@@ -346,33 +369,27 @@ function graphCanvas(graph, options) {
     }
     const spanX = Math.max(maxX - minX, 60);
     const spanY = Math.max(maxY - minY, 60);
-    view.scale = Math.max(0.1, Math.min(3, Math.min(width / spanX, height / spanY) * 0.85));
+    view.scale = Math.max(0.1, Math.min(3, Math.min(width / spanX, height / spanY) * 0.82));
     view.x = (-(minX + maxX) / 2) * view.scale;
     view.y = (-(minY + maxY) / 2) * view.scale;
     needsDraw = true;
   };
 
-  // Let the layout settle a little before the first picture, then fit it.
   for (let step = 0; step < 120 && simulation.tick(); step++) {
     // warm-up
   }
   let fitted = false;
   let framesUnplaced = 0;
-  // Runs until the view leaves the page (or never reaches it).
   const frameLoop = () => {
     if (!canvas.isConnected) {
       framesUnplaced += 1;
-      if (fitted || framesUnplaced > 300) {
-        return;
-      }
+      if (fitted || framesUnplaced > 300) return;
     } else if (!fitted && frame.clientWidth) {
       resize();
       fit();
       fitted = true;
     }
-    if (simulation.tick()) {
-      needsDraw = true;
-    }
+    if (simulation.tick()) needsDraw = true;
     if (needsDraw && width) {
       draw();
       needsDraw = false;
@@ -382,9 +399,7 @@ function graphCanvas(graph, options) {
   requestAnimationFrame(frameLoop);
   new ResizeObserver(() => {
     resize();
-    if (!fitted) {
-      fit();
-    }
+    if (!fitted) fit();
   }).observe(frame);
 
   const showTooltip = (node, clientX, clientY) => {
@@ -393,13 +408,12 @@ function graphCanvas(graph, options) {
       return;
     }
     const bounds = frame.getBoundingClientRect();
-    tooltip.replaceChildren(
-      element("strong", null, node.title || node.id),
-      element("div", { class: "hint" }, node.missing ? "Not written yet" : `${node.entry_type} · ${node.id}`),
-      element("div", { class: "hint" }, `${node.degree} link${node.degree === 1 ? "" : "s"}`),
+    setChildren(
+      tooltip,
+      el("strong", null, node.title || node.id),
+      el("div", { class: "hint" }, node.missing ? "Not written yet" : `${node.entry_type} · ${node.degree} link${node.degree === 1 ? "" : "s"}`),
     );
     tooltip.hidden = false;
-    // Placed through CSS custom properties (the CSP forbids style attributes).
     tooltip.style.setProperty("--x", `${Math.round(clientX - bounds.left + 12)}px`);
     tooltip.style.setProperty("--y", `${Math.round(clientY - bounds.top + 12)}px`);
   };
@@ -449,7 +463,11 @@ function graphCanvas(graph, options) {
     }
     panning = null;
     if (!moved && node && !node.missing) {
-      navigate(entryHref(node.id));
+      if (options.onOpen) {
+        options.onOpen(node.id);
+      } else {
+        navigate(entryHref(node.id));
+      }
     }
     if (!moved && !node) {
       hovered = nodeAt(event.clientX, event.clientY);
@@ -461,6 +479,7 @@ function graphCanvas(graph, options) {
     tooltip.hidden = true;
     needsDraw = true;
   });
+
   const zoomAt = (factor, clientX, clientY) => {
     const bounds = canvas.getBoundingClientRect();
     const anchorX = clientX - bounds.left - width / 2;
@@ -485,13 +504,13 @@ function graphCanvas(graph, options) {
     const bounds = canvas.getBoundingClientRect();
     return [bounds.left + bounds.width / 2, bounds.top + bounds.height / 2];
   };
-  const controls = element(
+  const controls = el(
     "div",
     { class: "graph-controls" },
-    element("button", { type: "button", class: "small", title: "Zoom in", onclick: () => zoomAt(1.3, ...centre()) }, "+"),
-    element("button", { type: "button", class: "small", title: "Zoom out", onclick: () => zoomAt(1 / 1.3, ...centre()) }, "−"),
-    element("button", { type: "button", class: "small", onclick: fit }, "Fit"),
-    element(
+    el("button", { type: "button", class: "small", title: "Zoom in", onclick: () => zoomAt(1.3, ...centre()) }, "+"),
+    el("button", { type: "button", class: "small", title: "Zoom out", onclick: () => zoomAt(1 / 1.3, ...centre()) }, "−"),
+    el("button", { type: "button", class: "small", onclick: fit }, "Fit"),
+    el(
       "button",
       {
         type: "button",
@@ -504,6 +523,7 @@ function graphCanvas(graph, options) {
       "Shake",
     ),
   );
+
   return {
     frame,
     controls,
@@ -513,132 +533,108 @@ function graphCanvas(graph, options) {
   };
 }
 
-async function graphView(route) {
-  const focusId = route.query.get("focus") || "";
-  const depth = route.query.get("depth") || "1";
-  const showInbox = route.query.has("inbox");
-  const showArchived = route.query.has("archived");
-  const hideOrphans = route.query.has("no_orphans");
-  const hideMissing = route.query.has("no_missing");
-  const hiddenTypes = new Set((route.query.get("hide") || "").split(",").filter(Boolean));
+export async function graphBrowserPanel({ searchText = "", includeArchived = false, focusId = "" } = {}) {
+  let depth = "1";
+  let hideOrphans = false;
+  let hideMissing = false;
+  const hiddenTypes = new Set();
 
-  const depthSelect = select(LOCAL_DEPTHS, depth, { "aria-label": "Depth" });
-  const filterInput = element("input", { type: "search", placeholder: "Highlight titles…", "aria-label": "Highlight" });
-  const inbox = checkbox("Inbox", showInbox);
-  const archived = checkbox("Archived", showArchived);
-  const orphans = checkbox("Orphans", !hideOrphans);
-  const missing = checkbox("Missing links", !hideMissing);
-  const apply = (changes) => {
-    const parameters = {
-      focus: focusId,
-      depth: focusId && depthSelect.value !== "1" ? depthSelect.value : "",
-      inbox: inbox.input.checked,
-      archived: archived.input.checked,
-      no_orphans: !orphans.input.checked,
-      no_missing: !missing.input.checked,
-      hide: [...hiddenTypes].join(","),
-      ...changes,
-    };
-    navigate(routeHref("graph", parameters));
-  };
-  for (const control of [depthSelect, inbox.input, archived.input, orphans.input, missing.input]) {
-    control.addEventListener("change", () => apply({}));
-  }
+  const graph = await api("GET", `/v1/graph${includeArchived ? "?include_archived=true" : ""}`);
+  const typeOrder = entryTypes().map((d) => d.name);
+  const host = el("div", { class: "stack-sm" });
 
-  const query = new URLSearchParams();
-  if (showInbox) {
-    query.set("include_inbox", "true");
-  }
-  if (showArchived) {
-    query.set("include_archived", "true");
-  }
-  const graph = await api("GET", `/v1/graph?${query}`);
+  const renderCanvas = () => {
+    let nodes = graph.nodes.filter((n) => (n.missing ? !hideMissing : !hiddenTypes.has(n.entry_type)));
+    let kept = new Set(nodes.map((n) => n.id));
+    let edges = graph.edges.filter((e) => kept.has(e.source) && kept.has(e.target));
+    const focusDepth = focusId && depth !== "all" ? Number(depth) || 1 : null;
+    if (focusDepth) {
+      const near = neighbourhood(focusId, edges, focusDepth);
+      nodes = nodes.filter((n) => near.has(n.id));
+      kept = new Set(nodes.map((n) => n.id));
+      edges = edges.filter((e) => kept.has(e.source) && kept.has(e.target));
+    }
+    if (hideOrphans) {
+      const linked = new Set(edges.flatMap((e) => [e.source, e.target]));
+      nodes = nodes.filter((n) => linked.has(n.id) || n.id === focusId);
+    }
 
-  // Narrow what is drawn: types switched off, missing links, a local graph, orphans.
-  let nodes = graph.nodes.filter((node) => (node.missing ? !hideMissing : !hiddenTypes.has(node.entry_type)));
-  let kept = new Set(nodes.map((node) => node.id));
-  let edges = graph.edges.filter((edge) => kept.has(edge.source) && kept.has(edge.target));
-  const focusDepth = focusId && depth !== "all" ? Number(depth) || 1 : null;
-  if (focusDepth) {
-    const near = neighbourhood(focusId, edges, focusDepth);
-    nodes = nodes.filter((node) => near.has(node.id));
-    kept = new Set(nodes.map((node) => node.id));
-    edges = edges.filter((edge) => kept.has(edge.source) && kept.has(edge.target));
-  }
-  if (hideOrphans) {
-    const linked = new Set(edges.flatMap((edge) => [edge.source, edge.target]));
-    nodes = nodes.filter((node) => linked.has(node.id) || node.id === focusId);
-  }
+    const drawn = nodes.length
+      ? graphCanvas({ nodes, edges }, { typeOrder, focusId, filter: () => searchText.trim().toLowerCase() })
+      : null;
 
-  const typeOrder = entryTypes().map((definition) => definition.name);
-  const drawn = nodes.length
-    ? graphCanvas({ nodes, edges }, { typeOrder, focusId, filter: () => filterInput.value.trim().toLowerCase() })
-    : null;
-  if (drawn) {
-    filterInput.addEventListener("input", drawn.redraw);
-  }
-
-  const presentTypes = [...new Set(graph.nodes.filter((node) => !node.missing).map((node) => node.entry_type))];
-  const legend = element(
-    "div",
-    { class: "graph-legend", "aria-label": "Entry types" },
-    presentTypes.map((name) => {
-      const hidden = hiddenTypes.has(name);
-      const swatch = element("span", { class: "graph-swatch" });
-      swatch.style.setProperty("--swatch", typeColor(name, typeOrder));
-      return element(
-        "button",
-        {
-          type: "button",
-          class: hidden ? "small legend-off" : "small",
-          "aria-pressed": String(!hidden),
-          title: hidden ? `Show ${name}` : `Hide ${name}`,
-          onclick: () => {
-            const next = new Set(hiddenTypes);
-            if (hidden) {
-              next.delete(name);
-            } else {
-              next.add(name);
-            }
-            apply({ hide: [...next].join(",") });
-          },
-        },
-        swatch,
-        name,
-      );
-    }),
-  );
-
-  const focusNode = focusId ? graph.nodes.find((node) => node.id === focusId) : null;
-  const summary = `${nodes.length} of ${graph.nodes.length} entries, ${edges.length} links`;
-  return element(
-    "div",
-    { class: "graph-view" },
-    viewHeader("Graph", "Entries and the wikilinks between them. Drag to move, scroll to zoom, click an entry to open it."),
-    element(
+    const presentTypes = [...new Set(graph.nodes.filter((n) => !n.missing).map((n) => n.entry_type))];
+    const legend = el(
       "div",
-      { class: "filters" },
-      element("div", { class: "grow" }, filterInput),
-      inbox.label,
-      archived.label,
-      orphans.label,
-      missing.label,
-    ),
-    focusNode
-      ? element(
-          "div",
-          { class: "filters" },
-          element("span", null, "Around ", entryLink(focusNode.id, focusNode.title || focusNode.id), ":"),
-          depthSelect,
-          element("a", { href: routeHref("graph") }, "Show the whole graph"),
-        )
-      : null,
-    graph.truncated ? notice("warning", "The graph is too large to draw whole; some entries are left out.") : null,
-    legend,
-    drawn
-      ? element("div", { class: "graph-panel" }, drawn.frame, element("div", { class: "graph-toolbar" }, element("span", { class: "hint" }, summary), drawn.controls))
-      : emptyState(graph.nodes.length ? "Nothing to draw with these filters." : "No entries yet. Accepted entries and their [[wikilinks]] appear here."),
-  );
-}
+      { class: "graph-legend", "aria-label": "Entry types" },
+      presentTypes.map((name) => {
+        const hidden = hiddenTypes.has(name);
+        const swatch = swatchDot(typeColor(name, typeOrder));
+        return el(
+          "button",
+          {
+            type: "button",
+            class: hidden ? "small legend-off" : "small",
+            "aria-pressed": String(!hidden),
+            onclick: () => {
+              if (hidden) hiddenTypes.delete(name);
+              else hiddenTypes.add(name);
+              renderCanvas();
+            },
+          },
+          swatch,
+          name,
+        );
+      }),
+    );
 
-VIEWS.graph = graphView;
+    const summary = `${nodes.length} of ${graph.nodes.length} entries · ${edges.length} links`;
+    const focusNode = focusId ? graph.nodes.find((n) => n.id === focusId) : null;
+    const depthSel = select(LOCAL_DEPTHS, depth, { "aria-label": "Local depth" });
+    depthSel.addEventListener("change", () => {
+      depth = depthSel.value;
+      renderCanvas();
+    });
+    const orphansBox = checkbox("Show orphans", !hideOrphans);
+    orphansBox.input.addEventListener("change", () => {
+      hideOrphans = !orphansBox.input.checked;
+      renderCanvas();
+    });
+    const missingBox = checkbox("Show missing links", !hideMissing);
+    missingBox.input.addEventListener("change", () => {
+      hideMissing = !missingBox.input.checked;
+      renderCanvas();
+    });
+
+    setChildren(
+      host,
+      graph.truncated ? notice("warning", "Graph truncated for size; some entries are omitted.") : null,
+      el(
+        "div",
+        { class: "row-inline between" },
+        legend,
+        el("div", { class: "actions" }, orphansBox.label, missingBox.label),
+      ),
+      focusNode
+        ? el("div", { class: "row-inline" }, el("span", null, "Around ", entryLink(focusNode.id, focusNode.title || focusNode.id), ":"), depthSel)
+        : null,
+      drawn
+        ? el(
+            "div",
+            { class: "graph-panel" },
+            drawn.frame,
+            el("div", { class: "graph-toolbar" }, el("span", { class: "hint" }, summary), drawn.controls),
+          )
+        : emptyState("Nothing to draw", "No entries match the current graph filters."),
+    );
+  };
+
+  renderCanvas();
+  return {
+    element: host,
+    updateSearch: (text) => {
+      searchText = text;
+      renderCanvas();
+    },
+  };
+}

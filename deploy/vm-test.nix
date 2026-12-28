@@ -186,9 +186,10 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the web UI serves the v2 app and passes API calls through"):
         index = machine.succeed("curl -fsS -D - http://127.0.0.1:8081/")
-        assert "admin.js" in index
-        assert "v2.js" in index
+        assert "app.js" in index
         assert "content-security-policy" in index.lower()
+        for asset in ["/core.js", "/views/today.js", "/views/ask.js", "/views/knowledge.js", "/views/graph.js", "/views/tables.js", "/views/settings.js"]:
+            machine.succeed(f"curl -fsS http://127.0.0.1:8081{asset} > /dev/null")
         owner = machine.succeed("cat /var/lib/mnemosyne/admin.token").strip()
         session = json.loads(machine.succeed(
             f"curl -fsS -H 'Authorization: Bearer {owner}' http://127.0.0.1:8081/api/v1/session"

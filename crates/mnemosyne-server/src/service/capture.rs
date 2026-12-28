@@ -35,6 +35,7 @@ impl MnemosyneService {
             owner_names,
             instructions: runtime.settings.instructions.extraction.clone(),
             sensitive: request.sensitive.unwrap_or(false),
+            auto_apply_hint: None,
         };
         Ok(self.capture_pipeline.capture(input).await?)
     }

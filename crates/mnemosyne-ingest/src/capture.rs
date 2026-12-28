@@ -64,6 +64,10 @@ pub struct CaptureInput {
     pub owner_names: Vec<String>,
     pub instructions: Option<String>,
     pub sensitive: bool,
+    /// Optional hint overriding table auto-apply eligibility (`Some(false)`
+    /// forces `PendingReview` even for owner-direct sources on `auto_apply`
+    /// tables, e.g. for bulk background ingest).
+    pub auto_apply_hint: Option<bool>,
 }
 
 pub struct CapturePipeline {
@@ -121,6 +125,23 @@ impl CapturePipeline {
     }
 
     pub async fn capture(&self, input: CaptureInput) -> Result<ChangeSet, IngestError> {
+        self.capture_inner(input, true)
+            .await?
+            .ok_or_else(|| IngestError::InvalidProposal("empty capture".to_owned()))
+    }
+
+    pub async fn capture_non_empty(
+        &self,
+        input: CaptureInput,
+    ) -> Result<Option<ChangeSet>, IngestError> {
+        self.capture_inner(input, false).await
+    }
+
+    async fn capture_inner(
+        &self,
+        input: CaptureInput,
+        persist_empty: bool,
+    ) -> Result<Option<ChangeSet>, IngestError> {
         let settings = self.settings();
         if input.payload.len() > settings.max_source_bytes.get() {
             return Err(IngestError::InvalidSource(format!(
@@ -716,20 +737,26 @@ impl CapturePipeline {
             updated_at: now,
         };
 
+        if !persist_empty && changeset.operations.is_empty() && changeset.clarifications.is_empty()
+        {
+            return Ok(None);
+        }
+
         if !changeset.clarifications.is_empty() {
             changeset.status = ChangeSetStatus::NeedsClarification;
-            return Ok(self.memory.insert_changeset(&changeset).await?);
+            return Ok(Some(self.memory.insert_changeset(&changeset).await?));
         }
 
-        if is_auto_apply_eligible(&changeset, &table_map) {
+        if input.auto_apply_hint != Some(false) && is_auto_apply_eligible(&changeset, &table_map) {
             let embeddings = self.compute_op_embeddings(&changeset.operations).await;
-            return Ok(self
-                .memory
-                .create_and_commit_changeset(changeset, &catalog, &embeddings)
-                .await?);
+            return Ok(Some(
+                self.memory
+                    .create_and_commit_changeset(changeset, &catalog, &embeddings)
+                    .await?,
+            ));
         }
 
-        Ok(self.memory.insert_changeset(&changeset).await?)
+        Ok(Some(self.memory.insert_changeset(&changeset).await?))
     }
 
     pub async fn resolve_changeset(
@@ -1864,6 +1891,7 @@ mod tests {
                 owner_names: Vec::new(),
                 instructions: None,
                 sensitive: false,
+                auto_apply_hint: None,
             })
             .await
             .unwrap_err();
@@ -1963,6 +1991,7 @@ mod tests {
                 owner_names: Vec::new(),
                 instructions: None,
                 sensitive: false,
+                auto_apply_hint: None,
             })
             .await
             .unwrap();
@@ -2053,6 +2082,7 @@ mod tests {
                 owner_names: Vec::new(),
                 instructions: None,
                 sensitive: true,
+                auto_apply_hint: None,
             })
             .await
             .unwrap_err();
@@ -2084,6 +2114,7 @@ mod tests {
                 owner_names: Vec::new(),
                 instructions: None,
                 sensitive: true,
+                auto_apply_hint: None,
             })
             .await
             .unwrap();

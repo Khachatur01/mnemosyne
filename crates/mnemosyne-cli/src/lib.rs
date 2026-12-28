@@ -288,6 +288,8 @@ pub struct CliIngestReport {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub commits: Vec<String>,
+    #[serde(default)]
+    pub changeset_ids: Vec<String>,
     /// How many parts were read when the job was stopped early.
     #[serde(default)]
     pub stopped_after: Option<usize>,

@@ -61,15 +61,20 @@ async fn serves_the_app_and_passes_api_calls_through() {
     );
     let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
     assert!(policy.contains("script-src 'self'"));
+    assert!(policy.contains("img-src 'self' blob:"));
     assert!(policy.contains("frame-ancestors 'none'"));
     assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert!(index.text().await.unwrap().contains("app.js"));
 
     for (path, content_type) in [
         ("/app.js", "text/javascript"),
-        ("/admin.js", "text/javascript"),
-        ("/graph.js", "text/javascript"),
-        ("/v2.js", "text/javascript"),
+        ("/core.js", "text/javascript"),
+        ("/views/today.js", "text/javascript"),
+        ("/views/ask.js", "text/javascript"),
+        ("/views/knowledge.js", "text/javascript"),
+        ("/views/graph.js", "text/javascript"),
+        ("/views/tables.js", "text/javascript"),
+        ("/views/settings.js", "text/javascript"),
         ("/style.css", "text/css"),
         ("/icon.svg", "image/svg+xml"),
     ] {
@@ -83,11 +88,27 @@ async fn serves_the_app_and_passes_api_calls_through() {
         );
         if path.ends_with(".js") {
             let js_body = asset.text().await.unwrap();
-            assert!(
-                !js_body.contains(".innerHTML") && !js_body.contains("outerHTML"),
-                "{path} must never assign to innerHTML/outerHTML"
-            );
+            for forbidden in [
+                "innerHTML",
+                "outerHTML",
+                "insertAdjacentHTML",
+                "document.write",
+                "style:",
+            ] {
+                assert!(
+                    !js_body.contains(forbidden),
+                    "{path} must never use {forbidden}"
+                );
+            }
         }
+    }
+    for removed in ["/admin.js", "/v2.js", "/graph.js"] {
+        let gone = client
+            .get(format!("{web_url}{removed}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND, "{removed}");
     }
     let missing = client
         .get(format!("{web_url}/secrets.txt"))
@@ -292,4 +313,245 @@ async fn reports_an_unreachable_server_and_rejects_bad_upstreams() {
 
     assert!(build_router(web_config("ftp://example.org".to_owned())).is_err());
     assert!(build_router(web_config("localhost:8080".to_owned())).is_err());
+}
+
+fn collect_core_exports(core_js: &str) -> Vec<String> {
+    let prefixes = [
+        "export async function ",
+        "export function ",
+        "export const ",
+        "export let ",
+        "export class ",
+    ];
+    let mut exports = Vec::new();
+    for line in core_js.lines() {
+        let trimmed = line.trim_start();
+        if let Some(after_kw) = prefixes
+            .iter()
+            .find_map(|prefix| trimmed.strip_prefix(prefix))
+        {
+            let name: String = after_kw
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '$')
+                .collect();
+            if !name.is_empty() {
+                exports.push(name);
+            }
+        }
+    }
+    exports
+}
+
+fn parse_core_imports(js_src: &str) -> (std::collections::HashSet<String>, usize) {
+    let mut imported = std::collections::HashSet::new();
+    for spec in ["\"./core.js\";", "\"../core.js\";"] {
+        if let Some(from_pos) = js_src.find(spec) {
+            let prefix = &js_src[..from_pos];
+            if let Some(import_pos) = prefix.rfind("import") {
+                let block = &prefix[import_pos..];
+                if let (Some(open), Some(close)) = (block.find('{'), block.rfind('}')) {
+                    for item in block[open + 1..close].split(',') {
+                        let name = item.split(" as ").next().unwrap_or("").trim();
+                        if !name.is_empty() {
+                            imported.insert(name.to_owned());
+                        }
+                    }
+                    return (imported, from_pos + spec.len());
+                }
+            }
+        }
+    }
+    (imported, 0)
+}
+
+fn scan_non_string_identifiers(
+    src: &str,
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    use std::collections::HashSet;
+
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut idents = HashSet::new();
+    let mut locals = HashSet::new();
+    let mut template_brace_depths: Vec<usize> = Vec::new();
+    let mut brace_depth: usize = 0;
+    let mut prev_non_ws = b'\0';
+    let mut prev_word = String::new();
+    let mut idx = 0;
+
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
+    let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+
+    let skip_template_chunk =
+        |bytes: &[u8], mut pos: usize, depths: &mut Vec<usize>, brace_depth: &mut usize| -> usize {
+            while pos < bytes.len() {
+                if bytes[pos] == b'\\' {
+                    pos += 2;
+                    continue;
+                }
+                if bytes[pos] == b'`' {
+                    pos += 1;
+                    break;
+                }
+                if bytes[pos] == b'$' && pos + 1 < bytes.len() && bytes[pos + 1] == b'{' {
+                    depths.push(*brace_depth);
+                    *brace_depth += 1;
+                    pos += 2;
+                    break;
+                }
+                pos += 1;
+            }
+            pos
+        };
+
+    while idx < len {
+        let b = bytes[idx];
+        let next = bytes.get(idx + 1).copied().unwrap_or(b'\0');
+        if b.is_ascii_whitespace() {
+            idx += 1;
+            continue;
+        }
+        if b == b'/' && next == b'/' {
+            idx += 2;
+            while idx < len && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        if b == b'/' && next == b'*' {
+            idx += 2;
+            while idx + 1 < len && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
+                idx += 1;
+            }
+            idx = (idx + 2).min(len);
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            idx += 1;
+            while idx < len && bytes[idx] != quote {
+                idx += if bytes[idx] == b'\\' { 2 } else { 1 };
+            }
+            idx = (idx + 1).min(len);
+            prev_non_ws = quote;
+            prev_word.clear();
+            continue;
+        }
+        if b == b'`' {
+            idx = skip_template_chunk(bytes, idx + 1, &mut template_brace_depths, &mut brace_depth);
+            prev_non_ws = b'`';
+            prev_word.clear();
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            idx += 1;
+            prev_non_ws = b'{';
+            prev_word.clear();
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            if template_brace_depths.last().copied() == Some(brace_depth) {
+                template_brace_depths.pop();
+                idx = skip_template_chunk(
+                    bytes,
+                    idx + 1,
+                    &mut template_brace_depths,
+                    &mut brace_depth,
+                );
+                prev_non_ws = b'`';
+                prev_word.clear();
+                continue;
+            }
+            idx += 1;
+            prev_non_ws = b'}';
+            prev_word.clear();
+            continue;
+        }
+        if is_ident_start(b) {
+            let mut end = idx + 1;
+            while end < len && is_ident_cont(bytes[end]) {
+                end += 1;
+            }
+            let word = &src[idx..end];
+            let mut lookahead = end;
+            while lookahead < len && bytes[lookahead].is_ascii_whitespace() {
+                lookahead += 1;
+            }
+            let after = bytes.get(lookahead).copied().unwrap_or(b'\0');
+            if prev_non_ws != b'.' && after != b':' {
+                if matches!(
+                    prev_word.as_str(),
+                    "function" | "const" | "let" | "var" | "class"
+                ) {
+                    locals.insert(word.to_owned());
+                } else {
+                    idents.insert(word.to_owned());
+                }
+            }
+            prev_word = word.to_owned();
+            prev_non_ws = bytes[end - 1];
+            idx = end;
+            continue;
+        }
+        prev_non_ws = b;
+        prev_word.clear();
+        idx += 1;
+    }
+
+    (idents, locals)
+}
+
+#[test]
+fn js_assets_avoid_inline_styles_raw_replace_children_and_missing_core_imports() {
+    let assets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let core_js = std::fs::read_to_string(assets_dir.join("core.js")).unwrap();
+    let core_exports = collect_core_exports(&core_js);
+    assert!(!core_exports.is_empty(), "expected exports in core.js");
+    assert!(
+        !core_js.contains("style:"),
+        "core.js must not use inline style: attributes (blocked by CSP style-src 'self')"
+    );
+
+    let js_files = [
+        "app.js",
+        "views/today.js",
+        "views/ask.js",
+        "views/knowledge.js",
+        "views/graph.js",
+        "views/tables.js",
+        "views/settings.js",
+    ];
+
+    for rel in js_files {
+        let content = std::fs::read_to_string(assets_dir.join(rel)).unwrap();
+        assert!(
+            !content.contains("style:"),
+            "{rel} must not use inline style: attributes (blocked by CSP style-src 'self')"
+        );
+        assert!(
+            !content.contains(".replaceChildren("),
+            "{rel} must use core.js setChildren() instead of raw .replaceChildren()"
+        );
+
+        let (imported, body_start) = parse_core_imports(&content);
+        let (idents, locals) = scan_non_string_identifiers(&content[body_start..]);
+        let missing: Vec<&str> = core_exports
+            .iter()
+            .filter(|sym| {
+                idents.contains(sym.as_str())
+                    && !locals.contains(sym.as_str())
+                    && !imported.contains(sym.as_str())
+            })
+            .map(String::as_str)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{rel} references core.js export(s) without importing them: {missing:?}"
+        );
+    }
 }

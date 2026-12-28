@@ -78,9 +78,9 @@ The server prints where it wrote `admin.token`.
 
 ### Setup checklist
 
-Open the web UI, sign in with the owner token, and go to **Admin**:
+Open the web UI, sign in with the owner token, and go to **Settings**:
 
-1. **Models → Add a provider.** Add an `openai-compatible` provider (e.g. local Ollama at `http://127.0.0.1:11434/v1` or llama.cpp) or an `anthropic` provider, and enable **Allow sensitive data** (`allow_sensitive: true`) only on providers you trust with sensitive entries, tables, captures, or audio. Configure ordered fallback lists for whichever of the 8 explicit routes you use (there are no implicit cross-route fallbacks):
+1. **Models & Routes → Add Provider.** Add an `openai-compatible` provider (e.g. local Ollama at `http://127.0.0.1:11434/v1` or llama.cpp) or an `anthropic` provider, and enable **Allow sensitive data** (`allow_sensitive: true`) only on providers you trust with sensitive entries, tables, captures, or audio. Configure ordered fallback lists for whichever of the 8 explicit routes you use (there are no implicit cross-route fallbacks):
    - `capture` for `POST /v1/capture` extraction into `ChangeSet`s.
    - `plan` for planning deterministic retrieval in `POST /v1/ask`.
    - `ask` for synthesizing cited answers in `POST /v1/ask`.
@@ -89,35 +89,27 @@ Open the web UI, sign in with the owner token, and go to **Admin**:
    - `vision` for visual/image tasks.
    - `transcribe` for audio/voice transcription (`POST /v1/transcribe`, audio `ingest_file`).
    - `embed` for vector embeddings (search and indexing; skipped for sensitive items if no `allow_sensitive` embedder is listed).
-2. **General → Owner names.** Set the names you go by in notes and transcripts so capture/ingest attributes your statements as `stated-by-owner`.
-3. **Reminders → Add a channel.** Add a `log` channel (e.g. `journal`) or a `webhook` channel, and configure reminder/trigger tick intervals.
+2. **General & History → Owner Names.** Set the names you go by in notes and transcripts so capture/ingest attributes your statements as `stated-by-owner`.
+3. **Notifications → Add Channel.** Add a `log` channel (e.g. `journal`) or a `webhook` channel, and configure reminder/trigger tick intervals.
 4. Optionally connect AI agents ([MCP](#11-connecting-ai-agents-mcp)) and the [Telegram bot](#telegram-bot).
 
-Every admin change takes effect immediately without a restart.
+Every settings change takes effect immediately without a restart.
 
 ---
 
 ## 3. The web UI
 
-Sign in with the owner token (`admin.token`). Tick **Keep me signed in on this device** to persist it in `localStorage`; otherwise it stays in `sessionStorage` until the tab closes.
+Sign in with the owner token (`admin.token`). Tick **Keep me signed in on this device** to persist it in `localStorage`; otherwise it stays in `sessionStorage` until the tab closes. Press `Cmd/Ctrl + K` anywhere to open **Quick Jump** across entries, entities, and tables, and switch between light, dark, and system theme in the rail footer.
 
 | View | What you do there |
 |---|---|
-| **Search** | Hybrid BM25 + vector search over entries and entities; filter by type, entity-only, archived, or `as_of` date |
-| *Entry / Entity Dossier* | View rendered Markdown, wikilinks, backlinks, aliases, arbitrary `fields`, temporal field history, and (for entities) all referencing relational table slices; edit or archive/hard-forget |
-| **Tables** | Browse relational tables, inspect schemas, filter/sort/inline-edit rows, view column totals, export RFC-4180 CSV, create tables, and insert/archive rows |
-| **Graph** | Interactive knowledge graph (`memory.turso` links + derived entity/table links), colored by type with local neighborhood zoom |
-| **ChangeSets** | Review captured `ChangeSet`s: answer inline clarification questions (`needs_clarification`), commit or reject (`pending_review`), or 1-click **Revert** (`applied`) |
-| **Briefing** | Pull-only attention view (`today`, `week`, `context`) showing due triggers, context reminders, drift warnings, and stale entries |
-| **Ask** | Natural-language Q&A backed by deterministic SQL queries, dossiers, briefings, and hybrid search with inline citations and sensitive-data status |
-| **Assistant** | Multi-turn tool-calling assistant (`POST /v1/converse`) that searches, reads entries/history, checks reminders, and queues ingest |
-| **Capture** | Create an entry/entity directly or submit text through the capture/extraction pipeline |
-| **Ingest** | Paste text or upload files (`.txt`, `.md`, `.json`, `.pdf`, `.docx`, audio) to queue background ingest jobs |
-| **Reminders** | Manage legacy reminders & deadlines (`upcoming`, `sent`, `snooze`, `done`) |
-| **Settings** | Your notification preferences (enabled, channels, lead days, delivery time, timezone) |
-| **Admin** | Entry types (including `identifiable` & `tracked_fields`), providers (`allow_sensitive`), ordered routes for 8 tasks (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`), channels & schedule, instructions, general settings, and revision history |
+| **Today** | Quick Capture hero card (text, drag-and-drop receipts/files, voice audio transcription, and `Sensitive` lock toggle) with inline 3-state `ChangeSet` results (`applied` 1-click Undo, `needs_clarification` buttons, `pending_review` Confirm/Discard), auto-hidden review queue, and **Today / This Week / By Context** briefings with guided `+ New Trigger` modal |
+| **Ask** | Unified segmented workspace: **Ask** (natural-language Q&A with clickable `[entry:...]` and `[row:...]` citations + collapsible retrieval proof), **Analyze** (guided presets for 1:1 Entity Brief, Budget vs Actual, and Self-Patterns), and **Chat** (multi-turn tool-calling assistant) |
+| **Knowledge** | Instant search + type filter pills + **List \| Graph** toggle + `+ New` entry/entity modal; opening any entry shows a two-column **Entity Dossier / Note** view with Markdown, related table slices, context reminders, profile fields, aliases, temporal field history, backlinks, local graph, Edit, Merge, and Archive / Hard Forget |
+| **Tables** | Table sidebar with row counts, `Sensitive` lock, and `auto` badge; visual **+ New Table** column builder (all 12 column types); clean spreadsheet grid with filter, column sort, clickable resolved entity chips, tabular money formatting, attachment preview/download, numeric totals footer, CSV export, row editor modal, and schema manager |
+| **Settings** | Five sub-tabs: **Models & Routes** (`allow_sensitive` providers + 8 explicit ordered routes with live model fetch), **Notifications** (owner prefs, channels, scheduler timing), **Entry Types** (`identifiable` & `tracked_fields`), **Export & Jobs** (Obsidian `.tar`/`.json`, JSON backup, bulk file ingest, job queue), and **General & History** (owner names, custom instructions, config revision log) |
 
-The web UI sets a strict Content Security Policy (`default-src 'none'`; scripts/styles `'self'`) and renders all untrusted text via DOM text nodes rather than `innerHTML`.
+The web UI sets a strict Content Security Policy (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'`) and renders all untrusted text and Markdown exclusively via DOM text nodes with zero `innerHTML` or `outerHTML` assignments.
 
 ---
 

@@ -102,12 +102,16 @@ fn print_ingest_job(job: &CliIngestJob) {
         return;
     }
     println!(
-        "Extracted with {}: {} proposed, {} duplicate(s), {} rejected",
+        "Extracted with {}: {} changeset(s), {} proposed, {} duplicate(s), {} rejected",
         report.extracted_by.as_deref().unwrap_or("no model"),
+        report.changeset_ids.len(),
         report.proposed.len(),
         report.duplicates.len(),
         report.rejected.len()
     );
+    if !report.changeset_ids.is_empty() {
+        println!("ChangeSets: {}", report.changeset_ids.join(", "));
+    }
     for entry in &report.proposed {
         println!(
             "- `{}` ({}): {}",
