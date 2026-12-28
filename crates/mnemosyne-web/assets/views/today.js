@@ -16,6 +16,8 @@ import {
   emptyState,
   entityPicker,
   entryLink,
+  entryTypeSelect,
+  entryTypes,
   errorNotice,
   formatFileSize,
   formatTimestamp,
@@ -115,8 +117,21 @@ function renderClarificationSection(cs, openQuestions, onUpdated) {
     }
 
     if (kind.kind === "confirm_new_entity") {
+      const types = entryTypes();
+      const firstIdentifiable = types.find((t) => t.identifiable);
+      const defaultType =
+        kind.proposed_type ||
+        (firstIdentifiable && firstIdentifiable.name) ||
+        (types.some((t) => t.name === "concept") ? "concept" : types[0] && types[0].name) ||
+        "concept";
+      const typeSelect = entryTypeSelect(defaultType, null, {
+        "aria-label": `Entry type for ${kind.mention}`,
+      });
+      if (!typeSelect.options.length) {
+        typeSelect.append(el("option", { value: defaultType, selected: true }, defaultType));
+      }
       const btnRow = el("div", { class: "actions" });
-      const createBtn = el("button", { type: "button", class: "small primary" }, `Create ${kind.proposed_type} “${kind.mention}”`);
+      const createBtn = el("button", { type: "button", class: "small primary" }, `Create “${kind.mention}”`);
       const skipBtn = el("button", { type: "button", class: "small" }, "Skip");
       const pick = (btn, answer) => {
         if (singleQuestion) {
@@ -127,9 +142,25 @@ function renderClarificationSection(cs, openQuestions, onUpdated) {
           skipBtn.classList.toggle("primary", btn === skipBtn);
         }
       };
-      createBtn.addEventListener("click", () => pick(createBtn, { kind: "create_new_entity" }));
+      typeSelect.addEventListener("change", () => {
+        const current = answers.get(q.question_id);
+        if (current && current.kind === "create_new_entity") {
+          answers.set(q.question_id, {
+            kind: "create_new_entity",
+            entry_type: typeSelect.value,
+            title: kind.mention,
+          });
+        }
+      });
+      createBtn.addEventListener("click", () =>
+        pick(createBtn, {
+          kind: "create_new_entity",
+          entry_type: typeSelect.value,
+          title: kind.mention,
+        }),
+      );
       skipBtn.addEventListener("click", () => pick(skipBtn, { kind: "skip_operation" }));
-      btnRow.append(createBtn, skipBtn);
+      btnRow.append(typeSelect, createBtn, skipBtn);
       return el("div", { class: "clarify-box stack-sm" }, el("strong", null, q.prompt), btnRow);
     }
 

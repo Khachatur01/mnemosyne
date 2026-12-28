@@ -7,6 +7,7 @@ import {
   badge,
   busy,
   checkbox,
+  details,
   el,
   emptyState,
   errorNotice,
@@ -199,6 +200,24 @@ export async function jobsView(route) {
                 `Created ${csCount} ${csCount === 1 ? "ChangeSet" : "ChangeSets"} → Review in Today`,
               )
             : null;
+          const rejected = job.report?.rejected || [];
+          const rejectedBadge = rejected.length
+            ? badge(`${rejected.length} rejected`, "warning")
+            : null;
+          const rejectedDetails = rejected.length
+            ? details(
+                `Rejected parts (${rejected.length})`,
+                false,
+                el(
+                  "ul",
+                  { class: "op-list" },
+                  ...rejected.map((item) => {
+                    const title = item.title ? ` (${item.title})` : "";
+                    return el("li", { class: "op-item" }, `Part ${item.part}${title}: ${item.reason}`);
+                  }),
+                ),
+              )
+            : null;
           return el(
             "article",
             { class: "card stack-sm" },
@@ -206,7 +225,7 @@ export async function jobsView(route) {
               "div",
               { class: "row-inline between" },
               el("strong", null, job.source_reference),
-              el("div", { class: "row-inline" }, badge(job.state, tone), cancelBtn, retryBtn, retryHint),
+              el("div", { class: "row-inline" }, badge(job.state, tone), rejectedBadge, cancelBtn, retryBtn, retryHint),
             ),
             el(
               "div",
@@ -216,6 +235,7 @@ export async function jobsView(route) {
               el("span", null, formatTimestamp(job.created_at)),
             ),
             changesetLink ? el("div", { class: "row-inline" }, changesetLink) : null,
+            rejectedDetails,
             job.error ? errorNotice(new Error(job.error)) : null,
           );
         }),

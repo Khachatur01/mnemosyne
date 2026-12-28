@@ -725,6 +725,13 @@ button:disabled {
   gap: 0.45rem;
 }
 
+.actions select {
+  font-size: 0.82rem;
+  min-height: 1.9rem;
+  padding: 0.2rem 0.6rem;
+  width: auto;
+}
+
 .segmented {
   background: var(--surface-muted);
   border: 1px solid var(--border-subtle);

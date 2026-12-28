@@ -13,6 +13,7 @@ use mnemosyne_cli::{
 };
 use mnemosyne_core::{
     ChangeSet, ChangeSetStatus, ClarificationAnswer, ClarificationKind, ClarificationResponse,
+    EntryTypeName,
 };
 
 use mnemosyne_llm::agent::{
@@ -968,21 +969,69 @@ impl Bot {
                         mention,
                         proposed_type,
                     } => {
-                        if let Some(id) = self.remember(
-                            chat_id,
-                            PendingAction::ChangeSetResolve {
-                                changeset_id: cs_id.clone(),
-                                question_id: question.question_id.clone(),
-                                answer: ClarificationAnswer::CreateNewEntity {
-                                    title: None,
-                                    entry_type: None,
+                        if let Some(ty) = proposed_type {
+                            if let Some(id) = self.remember(
+                                chat_id,
+                                PendingAction::ChangeSetResolve {
+                                    changeset_id: cs_id.clone(),
+                                    question_id: question.question_id.clone(),
+                                    answer: ClarificationAnswer::CreateNewEntity {
+                                        title: None,
+                                        entry_type: Some(ty.clone()),
+                                    },
                                 },
-                            },
-                        ) {
-                            buttons.push(Button {
-                                label: clip(&format!("Create {proposed_type} {mention}"), 32),
-                                data: format!("{CALLBACK_PREFIX}{id}"),
-                            });
+                            ) {
+                                buttons.push(Button {
+                                    label: clip(&format!("Create {ty} {mention}"), 32),
+                                    data: format!("{CALLBACK_PREFIX}{id}"),
+                                });
+                            }
+                        } else {
+                            let mut candidate_types: Vec<EntryTypeName> = Vec::new();
+                            if let Ok(client) = self.client()
+                                && let Ok(session) = client.session().await
+                            {
+                                for entry_type in &session.entry_types {
+                                    if entry_type["identifiable"].as_bool() == Some(true)
+                                        && let Some(name) = entry_type["name"].as_str()
+                                        && let Ok(parsed) = EntryTypeName::new(name)
+                                    {
+                                        candidate_types.push(parsed);
+                                    }
+                                }
+                            }
+                            if candidate_types.is_empty() {
+                                for fallback in
+                                    ["person", "organization", "project", "place", "asset"]
+                                {
+                                    if let Ok(parsed) = EntryTypeName::new(fallback) {
+                                        candidate_types.push(parsed);
+                                    }
+                                }
+                            }
+                            if let Ok(concept) = EntryTypeName::new("concept")
+                                && !candidate_types.contains(&concept)
+                            {
+                                candidate_types.push(concept);
+                            }
+                            for ty in candidate_types.into_iter().take(6) {
+                                if let Some(id) = self.remember(
+                                    chat_id,
+                                    PendingAction::ChangeSetResolve {
+                                        changeset_id: cs_id.clone(),
+                                        question_id: question.question_id.clone(),
+                                        answer: ClarificationAnswer::CreateNewEntity {
+                                            title: None,
+                                            entry_type: Some(ty.clone()),
+                                        },
+                                    },
+                                ) {
+                                    buttons.push(Button {
+                                        label: clip(&format!("Create {ty} {mention}"), 32),
+                                        data: format!("{CALLBACK_PREFIX}{id}"),
+                                    });
+                                }
+                            }
                         }
                         if let Some(id) = self.remember(
                             chat_id,

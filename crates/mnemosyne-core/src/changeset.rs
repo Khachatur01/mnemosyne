@@ -338,7 +338,8 @@ pub enum ClarificationKind {
     },
     ConfirmNewEntity {
         mention: String,
-        proposed_type: EntryTypeName,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposed_type: Option<EntryTypeName>,
     },
 }
 

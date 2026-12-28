@@ -170,7 +170,7 @@ impl JsonTransport {
         }
         LlmError::Transport {
             provider: self.provider_name.clone(),
-            message: error.to_string(),
+            message: format_error_chain(&error),
         }
     }
 
@@ -202,4 +202,64 @@ pub(crate) fn join_url(base_url: &str, path: &str) -> String {
         base_url.trim_end_matches('/'),
         path.trim_start_matches('/')
     )
+}
+
+fn format_error_chain(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut current = error.source();
+    while let Some(source) = current {
+        let part = source.to_string();
+        if !part.is_empty() && !message.contains(&part) {
+            message.push_str(": ");
+            message.push_str(&part);
+        }
+        current = source.source();
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestError {
+        msg: &'static str,
+        source: Option<Box<TestError>>,
+    }
+
+    impl fmt::Display for TestError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.msg)
+        }
+    }
+
+    impl std::error::Error for TestError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source
+                .as_deref()
+                .map(|err| err as &dyn std::error::Error)
+        }
+    }
+
+    #[test]
+    fn format_error_chain_includes_nested_sources() {
+        let err = TestError {
+            msg: "error sending request for url (http://127.0.0.1:8080/v1/chat/completions)",
+            source: Some(Box::new(TestError {
+                msg: "client error (Connect)",
+                source: Some(Box::new(TestError {
+                    msg: "connection refused (os error 111)",
+                    source: None,
+                })),
+            })),
+        };
+        let formatted = format_error_chain(&err);
+        assert_eq!(
+            formatted,
+            "error sending request for url (http://127.0.0.1:8080/v1/chat/completions): client error (Connect): connection refused (os error 111)"
+        );
+    }
 }

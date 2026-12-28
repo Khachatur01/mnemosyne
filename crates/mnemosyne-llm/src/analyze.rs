@@ -226,16 +226,86 @@ pub fn parse_retrieval_plan(raw_output: &str) -> Result<RetrievalPlan, LlmError>
     Err(invalid(last_error))
 }
 
+fn entity_lookup_schema() -> Value {
+    json!({
+        "oneOf": [
+            { "type": "string" },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mention"],
+                "properties": {
+                    "mention": { "type": "string" },
+                    "entry_type": { "type": ["string", "null"] }
+                }
+            }
+        ]
+    })
+}
+
 fn planner_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["table_queries", "entity_dossiers", "briefings", "searches"],
         "properties": {
-            "table_queries": { "type": "array", "items": { "type": "object" } },
-            "entity_dossiers": { "type": "array" },
-            "briefings": { "type": "array", "items": { "type": "object" } },
-            "searches": { "type": "array", "items": { "type": "object" } }
+            "table_queries": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                }
+            },
+            "entity_dossiers": {
+                "type": "array",
+                "items": entity_lookup_schema()
+            },
+            "briefings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["scope"],
+                    "properties": {
+                        "entity": {
+                            "oneOf": [
+                                { "type": "null" },
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["mention"],
+                                    "properties": {
+                                        "mention": { "type": "string" },
+                                        "entry_type": { "type": ["string", "null"] }
+                                    }
+                                }
+                            ]
+                        },
+                        "scope": {
+                            "type": "string",
+                            "enum": ["today", "week", "context"]
+                        }
+                    }
+                }
+            },
+            "searches": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["query"],
+                    "properties": {
+                        "query": { "type": "string" },
+                        "entry_types": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "is_entity": { "type": ["boolean", "null"] },
+                        "limit": { "type": ["integer", "null"] }
+                    }
+                }
+            }
         }
     })
 }
@@ -382,5 +452,36 @@ mod tests {
         assert_eq!(parsed.answer, "Total is $1,200 [row:row_01].");
         assert_eq!(parsed.cited_ids, Some(vec!["row:row_01".to_owned()]));
         assert!(parse_synthesis_answer(r#"{"answer": "  "}"#).is_err());
+    }
+
+    #[test]
+    fn planner_schema_declares_all_lookup_shapes_and_open_table_queries() {
+        let schema = planner_schema();
+        assert_eq!(
+            schema["properties"]["table_queries"]["items"]["additionalProperties"],
+            true
+        );
+        let dossier_variants = schema["properties"]["entity_dossiers"]["items"]["oneOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(dossier_variants.len(), 2);
+        assert!(dossier_variants[1]["properties"].get("mention").is_some());
+        assert!(
+            dossier_variants[1]["properties"]
+                .get("entry_type")
+                .is_some()
+        );
+
+        let briefing_props = &schema["properties"]["briefings"]["items"]["properties"];
+        assert!(briefing_props.get("entity").is_some());
+        assert!(briefing_props.get("scope").is_some());
+
+        let search_props = &schema["properties"]["searches"]["items"]["properties"];
+        for field in ["query", "entry_types", "is_entity", "limit"] {
+            assert!(
+                search_props.get(field).is_some(),
+                "searches missing property {field}"
+            );
+        }
     }
 }

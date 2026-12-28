@@ -1567,3 +1567,39 @@ async fn attention_event_webhooks_render_trigger_done_and_snooze_buttons() {
     let after_done = harness.owner().get_trigger(&trigger_id).await.unwrap();
     assert_eq!(after_done["state"], "done", "{after_done}");
 }
+
+#[tokio::test]
+async fn confirm_new_entity_without_proposed_type_offers_type_buttons() {
+    let harness = Harness::start().await;
+    harness.link(OWNER_CHAT).await;
+
+    harness.extractor.push_answer(
+        json!({
+            "summary": "Note about Ephen",
+            "operations": [{
+                "op": "create_note",
+                "entry_type": "concept",
+                "title": "Ephen robotics",
+                "body": "Notes about [[Ephen]].",
+                "entity_mentions": ["Ephen"],
+                "quotes": ["Notes about Ephen."]
+            }]
+        })
+        .to_string(),
+    );
+
+    let answers = harness.say(OWNER_CHAT, "/capture Notes about Ephen.").await;
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(answers[0].text.starts_with("Needs clarification ("));
+    let org_btn = answers[0]
+        .buttons
+        .iter()
+        .find(|b| b.label.contains("organization"))
+        .unwrap_or_else(|| panic!("no organization button in {:?}", answers[0].buttons));
+    assert!(answers[0].buttons.iter().any(|b| b.label == "Skip"));
+
+    assert_eq!(harness.press(OWNER_CHAT, org_btn).await, "Resolved.");
+    let follow_up = harness.telegram.take_sent();
+    assert_eq!(follow_up.len(), 1, "{follow_up:?}");
+    assert!(follow_up[0].text.starts_with("Pending review ("));
+}

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::error::LlmError;
 use crate::model::ChatRequest;
-use crate::prompts::{fresh_nonce, parse_json_answer, with_owner_instructions};
+use crate::prompts::{fresh_nonce, with_owner_instructions};
 
 const ATTRIBUTIONS: [&str; 3] = ["stated-by-owner", "stated-by-other", "ai-inferred"];
 
@@ -25,8 +25,8 @@ TABLES
 Each operation in `operations` must be one of:
 - `create_entity`: create a new identifiable entity (person, organization, project, place, asset). May set `temp_ref` (e.g. `"$new_person_1"`) so later operations in the same bundle can reference it.
 - `update_entity`: update an existing entity named by `mention` (plus optional `expected_type` and `context_hints`), appending to its body or updating `fields` / `add_aliases`.
-- `create_note`: create a knowledge note (decision, preference, concept, event, reference). May list `entity_mentions` (names or `{mention, expected_type, context_hints}`) to link to entities or `$temp_ref`s.
-- `insert_row`: insert a row into a relational table (`table`, `cells`). For `entity_ref` columns, pass either a `$temp_ref` (e.g. `"$new_person_1"`), an `ent_...` ID if known, or the entity's name/mention (plus `context_hints` or `entity_mentions`). For `money`, pass a number or `{"amount": ..., "currency": "USD"}`. For `date`, pass `YYYY-MM-DD`.
+- `create_note`: create a knowledge note (decision, preference, concept, event, reference). May list `entity_mentions` as `{mention, expected_type, context_hints}` objects (never bare strings) to link to entities or `$temp_ref`s.
+- `insert_row`: insert a row into a relational table (`table`, `cells`). For `entity_ref` columns, pass either a `$temp_ref` (e.g. `"$new_person_1"`), an `ent_...` ID if known, or the entity's name/mention (plus `{mention, expected_type, context_hints}` in `entity_mentions` or `context_hints`). For `money`, pass a number or `{"amount": ..., "currency": "USD"}`. For `date`, pass `YYYY-MM-DD`.
 - `update_row`: update an existing table row by `row_id`.
 - `create_trigger`: create a unified trigger (`once`, `cron`, `deadline`, `data_date_relative`, `data_threshold`, `drift`, or `context`) with `title`, `condition`, optional `body`, `delivery_mode`, `linked_entities`, `linked_row`, and `context_entity`.
 
@@ -219,12 +219,19 @@ pub enum CaptureCandidateOp {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedCandidateOp {
+    pub index: usize,
+    pub title: Option<String>,
+    pub reason: String,
+    pub raw_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct CaptureRouterAnswer {
-    #[serde(default)]
     pub summary: Option<String>,
-    #[serde(default)]
     pub operations: Vec<CaptureCandidateOp>,
+    pub rejected_operations: Vec<RejectedCandidateOp>,
 }
 
 pub fn capture_system_prompt(
@@ -313,35 +320,269 @@ pub fn capture_request(context: &CaptureContext<'_>) -> ChatRequest {
             context.instructions,
         ),
         user,
-        json_schema: Some(capture_schema()),
+        json_schema: Some(capture_schema(context.entity_types)),
         max_tokens: None,
     }
 }
 
 pub fn parse_capture_routing(raw_output: &str) -> Result<CaptureRouterAnswer, LlmError> {
-    parse_json_answer(raw_output, "operations")
+    let invalid = |reason: String| LlmError::InvalidOutput {
+        reason,
+        raw_output: raw_output.to_owned(),
+    };
+    let mut last_error = "no JSON object with `operations` found".to_owned();
+    for (offset, _) in raw_output.match_indices('{') {
+        let mut stream =
+            serde_json::Deserializer::from_str(&raw_output[offset..]).into_iter::<Value>();
+        let Some(Ok(value)) = stream.next() else {
+            continue;
+        };
+        let Some(ops_value) = value.get("operations") else {
+            continue;
+        };
+        let Some(ops_array) = ops_value.as_array() else {
+            last_error =
+                "answer does not match the contract: `operations` must be an array".to_owned();
+            continue;
+        };
+        let summary = match value.get("summary") {
+            None | Some(Value::Null) => None,
+            Some(raw_summary) => match serde_json::from_value::<String>(raw_summary.clone()) {
+                Ok(parsed) => Some(parsed),
+                Err(error) => {
+                    last_error = format!("answer does not match the contract: `summary` {error}");
+                    continue;
+                }
+            },
+        };
+
+        let mut operations = Vec::with_capacity(ops_array.len());
+        let mut rejected_operations = Vec::new();
+        for (index, item) in ops_array.iter().enumerate() {
+            match serde_json::from_value::<CaptureCandidateOp>(item.clone()) {
+                Ok(op) => operations.push(op),
+                Err(error) => {
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("mention").and_then(Value::as_str))
+                        .or_else(|| item.get("table").and_then(Value::as_str))
+                        .or_else(|| item.get("op").and_then(Value::as_str))
+                        .map(str::to_owned);
+                    rejected_operations.push(RejectedCandidateOp {
+                        index,
+                        title,
+                        reason: error.to_string(),
+                        raw_json: item.to_string(),
+                    });
+                }
+            }
+        }
+
+        if !ops_array.is_empty() && operations.is_empty() && !rejected_operations.is_empty() {
+            last_error = format!(
+                "answer does not match the contract: {}",
+                rejected_operations[0].reason
+            );
+            continue;
+        }
+
+        return Ok(CaptureRouterAnswer {
+            summary,
+            operations,
+            rejected_operations,
+        });
+    }
+    Err(invalid(last_error))
 }
 
-fn capture_schema() -> Value {
+fn string_enum_schema(values: &[&str]) -> Value {
+    if values.is_empty() {
+        json!({ "type": "string" })
+    } else {
+        json!({ "type": "string", "enum": values })
+    }
+}
+
+fn nullable_string_enum_schema(values: &[&str]) -> Value {
+    if values.is_empty() {
+        json!({ "type": ["string", "null"] })
+    } else {
+        json!({
+            "oneOf": [
+                { "type": "null" },
+                { "type": "string", "enum": values }
+            ]
+        })
+    }
+}
+
+fn entity_mention_schema(entity_type_names: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mention", "expected_type"],
+        "properties": {
+            "mention": { "type": "string" },
+            "expected_type": string_enum_schema(entity_type_names),
+            "context_hints": { "type": "array", "items": { "type": "string" } }
+        }
+    })
+}
+
+fn nullable_entity_mention_schema(entity_type_names: &[&str]) -> Value {
+    json!({
+        "oneOf": [
+            { "type": "null" },
+            entity_mention_schema(entity_type_names)
+        ]
+    })
+}
+
+pub fn capture_schema(entity_types: &[CaptureEntityType<'_>]) -> Value {
+    let extractable_type_names: Vec<&str> = entity_types.iter().map(|t| t.name).collect();
+    let identifiable_type_names: Vec<&str> = entity_types
+        .iter()
+        .filter(|t| t.identifiable)
+        .map(|t| t.name)
+        .collect();
+    let entity_mention = entity_mention_schema(&extractable_type_names);
+    let nullable_entity_mention = nullable_entity_mention_schema(&extractable_type_names);
+    let create_entity_type_schema = string_enum_schema(&identifiable_type_names);
+    let create_note_type_schema = string_enum_schema(&extractable_type_names);
+    let update_expected_type_schema = nullable_string_enum_schema(&extractable_type_names);
+    let quotes_schema = json!({ "type": "array", "items": { "type": "string" } });
+    let string_array_schema = json!({ "type": "array", "items": { "type": "string" } });
+    let open_map_schema = json!({ "type": "object", "additionalProperties": true });
+    let attribution_schema = json!({ "type": "string", "enum": ATTRIBUTIONS });
+    let confidence_schema = json!({ "type": ["number", "null"] });
+    let nullable_string_schema = json!({ "type": ["string", "null"] });
+
     json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["summary", "operations"],
         "properties": {
-            "summary": { "type": ["string", "null"] },
+            "summary": nullable_string_schema,
             "operations": {
                 "type": "array",
                 "items": {
-                    "type": "object",
-                    "required": ["op", "quotes"],
-                    "properties": {
-                        "op": {
-                            "type": "string",
-                            "enum": ["create_entity", "update_entity", "create_note", "insert_row", "update_row", "create_trigger"]
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "entry_type", "title", "body", "quotes"],
+                            "properties": {
+                                "op": { "type": "string", "enum": ["create_entity"] },
+                                "temp_ref": nullable_string_schema,
+                                "entry_type": create_entity_type_schema,
+                                "title": { "type": "string" },
+                                "body": { "type": "string" },
+                                "fields": open_map_schema,
+                                "aliases": string_array_schema,
+                                "attribution": attribution_schema,
+                                "speaker": nullable_string_schema,
+                                "quotes": quotes_schema,
+                                "confidence": confidence_schema
+                            }
                         },
-                        "attribution": { "type": "string", "enum": ATTRIBUTIONS },
-                        "quotes": { "type": "array", "items": { "type": "string" } }
-                    }
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "mention", "quotes"],
+                            "properties": {
+                                "op": { "type": "string", "enum": ["update_entity"] },
+                                "mention": { "type": "string" },
+                                "expected_type": update_expected_type_schema,
+                                "context_hints": string_array_schema,
+                                "body_append": nullable_string_schema,
+                                "fields": open_map_schema,
+                                "add_aliases": string_array_schema,
+                                "quotes": quotes_schema,
+                                "confidence": confidence_schema
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "entry_type", "title", "body", "quotes"],
+                            "properties": {
+                                "op": { "type": "string", "enum": ["create_note"] },
+                                "temp_ref": nullable_string_schema,
+                                "entry_type": create_note_type_schema,
+                                "title": { "type": "string" },
+                                "body": { "type": "string" },
+                                "fields": open_map_schema,
+                                "entity_mentions": { "type": "array", "items": entity_mention },
+                                "attribution": attribution_schema,
+                                "speaker": nullable_string_schema,
+                                "stale_after": nullable_string_schema,
+                                "quotes": quotes_schema,
+                                "confidence": confidence_schema
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "table", "cells", "quotes"],
+                            "properties": {
+                                "op": { "type": "string", "enum": ["insert_row"] },
+                                "temp_ref": nullable_string_schema,
+                                "table": { "type": "string" },
+                                "cells": open_map_schema,
+                                "entity_mentions": { "type": "object", "additionalProperties": entity_mention },
+                                "context_hints": string_array_schema,
+                                "quotes": quotes_schema,
+                                "confidence": confidence_schema
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "table", "row_id", "cells", "quotes"],
+                            "properties": {
+                                "op": { "type": "string", "enum": ["update_row"] },
+                                "table": { "type": "string" },
+                                "row_id": { "type": "string" },
+                                "cells": open_map_schema,
+                                "entity_mentions": { "type": "object", "additionalProperties": entity_mention },
+                                "context_hints": string_array_schema,
+                                "quotes": quotes_schema,
+                                "confidence": confidence_schema
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "title", "condition", "quotes"],
+                            "properties": {
+                                "op": { "type": "string", "enum": ["create_trigger"] },
+                                "title": { "type": "string" },
+                                "body": nullable_string_schema,
+                                "condition": open_map_schema,
+                                "delivery_mode": nullable_string_schema,
+                                "linked_entities": { "type": "array", "items": entity_mention },
+                                "linked_row": {
+                                    "oneOf": [
+                                        { "type": "null" },
+                                        {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "required": ["table", "row_id"],
+                                            "properties": {
+                                                "table": { "type": "string" },
+                                                "row_id": { "type": "string" }
+                                            }
+                                        }
+                                    ]
+                                },
+                                "context_entity": nullable_entity_mention,
+                                "context_hints": string_array_schema,
+                                "quotes": quotes_schema,
+                                "confidence": confidence_schema
+                            }
+                        }
+                    ]
                 }
             }
         }
@@ -423,9 +664,236 @@ mod tests {
         let parsed = parse_capture_routing(raw).unwrap();
         assert_eq!(parsed.summary.as_deref(), Some("Aram raise"));
         assert_eq!(parsed.operations.len(), 1);
+        assert!(parsed.rejected_operations.is_empty());
         assert!(matches!(
             parsed.operations[0],
             CaptureCandidateOp::InsertRow { .. }
+        ));
+    }
+
+    #[test]
+    fn capture_schema_declares_all_operation_variants_and_fields() {
+        let entity_types = [
+            CaptureEntityType {
+                name: "person",
+                description: "A person",
+                identifiable: true,
+                tracked_fields: &["phone"],
+            },
+            CaptureEntityType {
+                name: "organization",
+                description: "An org",
+                identifiable: true,
+                tracked_fields: &[],
+            },
+            CaptureEntityType {
+                name: "concept",
+                description: "A concept",
+                identifiable: false,
+                tracked_fields: &[],
+            },
+        ];
+        let schema = capture_schema(&entity_types);
+        let variants = schema["properties"]["operations"]["items"]["oneOf"]
+            .as_array()
+            .expect("operations.items.oneOf array");
+        assert_eq!(variants.len(), 6);
+
+        let by_op: std::collections::BTreeMap<&str, &Value> = variants
+            .iter()
+            .map(|variant| {
+                let op_enum = variant["properties"]["op"]["enum"]
+                    .as_array()
+                    .expect("1-element enum on op");
+                assert_eq!(op_enum.len(), 1);
+                (op_enum[0].as_str().unwrap(), variant)
+            })
+            .collect();
+
+        let create_entity = by_op["create_entity"];
+        for field in ["entry_type", "title", "body", "fields", "aliases", "quotes"] {
+            assert!(
+                create_entity["properties"].get(field).is_some(),
+                "create_entity missing property {field}"
+            );
+        }
+        assert_eq!(
+            create_entity["properties"]["entry_type"]["enum"],
+            json!(["person", "organization"])
+        );
+        assert_eq!(
+            create_entity["properties"]["fields"]["additionalProperties"],
+            true
+        );
+
+        let update_entity = by_op["update_entity"];
+        for field in [
+            "mention",
+            "expected_type",
+            "context_hints",
+            "body_append",
+            "fields",
+            "add_aliases",
+            "quotes",
+        ] {
+            assert!(
+                update_entity["properties"].get(field).is_some(),
+                "update_entity missing property {field}"
+            );
+        }
+        assert_eq!(
+            update_entity["properties"]["expected_type"]["oneOf"][1]["enum"],
+            json!(["person", "organization", "concept"])
+        );
+
+        let create_note = by_op["create_note"];
+        for field in [
+            "entry_type",
+            "title",
+            "body",
+            "fields",
+            "entity_mentions",
+            "quotes",
+        ] {
+            assert!(
+                create_note["properties"].get(field).is_some(),
+                "create_note missing property {field}"
+            );
+        }
+        assert_eq!(
+            create_note["properties"]["entry_type"]["enum"],
+            json!(["person", "organization", "concept"])
+        );
+        let mention_schema = &create_note["properties"]["entity_mentions"]["items"];
+        assert_eq!(mention_schema["type"], "object");
+        assert_eq!(
+            mention_schema["required"],
+            json!(["mention", "expected_type"])
+        );
+        assert_eq!(
+            mention_schema["properties"]["expected_type"]["enum"],
+            json!(["person", "organization", "concept"])
+        );
+
+        let insert_row = by_op["insert_row"];
+        for field in [
+            "table",
+            "cells",
+            "entity_mentions",
+            "context_hints",
+            "quotes",
+        ] {
+            assert!(
+                insert_row["properties"].get(field).is_some(),
+                "insert_row missing property {field}"
+            );
+        }
+        assert_eq!(
+            insert_row["properties"]["cells"]["additionalProperties"],
+            true
+        );
+
+        let update_row = by_op["update_row"];
+        for field in ["table", "row_id", "cells", "quotes"] {
+            assert!(
+                update_row["properties"].get(field).is_some(),
+                "update_row missing property {field}"
+            );
+        }
+
+        let create_trigger = by_op["create_trigger"];
+        for field in [
+            "title",
+            "body",
+            "condition",
+            "delivery_mode",
+            "linked_entities",
+            "linked_row",
+            "context_entity",
+            "quotes",
+        ] {
+            assert!(
+                create_trigger["properties"].get(field).is_some(),
+                "create_trigger missing property {field}"
+            );
+        }
+        assert_eq!(
+            create_trigger["properties"]["linked_entities"]["items"]["required"],
+            json!(["mention", "expected_type"])
+        );
+        assert_eq!(
+            create_trigger["properties"]["context_entity"]["oneOf"][1]["properties"]["expected_type"]
+                ["enum"],
+            json!(["person", "organization", "concept"])
+        );
+        assert_eq!(
+            create_trigger["properties"]["condition"]["additionalProperties"],
+            true
+        );
+    }
+
+    #[test]
+    fn entity_mention_deserializer_accepts_both_string_and_object() {
+        let bare: CaptureEntityMention = serde_json::from_value(json!("Ephen")).unwrap();
+        assert_eq!(bare.parts(), ("Ephen", None, &[][..]));
+
+        let detailed: CaptureEntityMention = serde_json::from_value(json!({
+            "mention": "Ephen",
+            "expected_type": "organization",
+            "context_hints": ["robotics"]
+        }))
+        .unwrap();
+        assert_eq!(
+            detailed.parts(),
+            ("Ephen", Some("organization"), &["robotics".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn parse_capture_routing_keeps_valid_ops_when_one_is_malformed() {
+        let raw = json!({
+            "summary": "Mixed batch",
+            "operations": [
+                {
+                    "op": "create_entity",
+                    "entry_type": "person",
+                    "title": "Aram",
+                    "body": "Engineer at ATG",
+                    "quotes": ["Aram works at ATG"]
+                },
+                {
+                    "op": "create_note",
+                    "title": "Missing entry_type",
+                    "body": "Oops",
+                    "quotes": ["Oops"]
+                }
+            ]
+        })
+        .to_string();
+
+        let parsed = parse_capture_routing(&raw).unwrap();
+        assert_eq!(parsed.operations.len(), 1);
+        assert_eq!(parsed.rejected_operations.len(), 1);
+        assert_eq!(parsed.rejected_operations[0].index, 1);
+        assert_eq!(
+            parsed.rejected_operations[0].title.as_deref(),
+            Some("Missing entry_type")
+        );
+        assert!(parsed.rejected_operations[0].reason.contains("entry_type"));
+
+        // If every non-empty operation is malformed, return InvalidOutput error.
+        let all_bad = json!({
+            "summary": "All bad",
+            "operations": [{
+                "op": "create_note",
+                "title": "Broken",
+                "quotes": ["Broken"]
+            }]
+        })
+        .to_string();
+        assert!(matches!(
+            parse_capture_routing(&all_bad),
+            Err(LlmError::InvalidOutput { .. })
         ));
     }
 }

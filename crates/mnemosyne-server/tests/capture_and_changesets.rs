@@ -1459,3 +1459,198 @@ async fn capture_job_cancel_and_mcp_retry_work_identically() {
     assert_eq!(done2["parts_total"], 1);
     assert_eq!(done2["retryable"], false);
 }
+
+#[tokio::test]
+async fn confirm_new_entity_omits_default_person_and_resolves_any_entry_type() {
+    let bare_mention_llm = json!({
+        "summary": "Note about Ephen",
+        "operations": [{
+            "op": "create_note",
+            "entry_type": "decision",
+            "title": "Ephen partnership",
+            "body": "Discussed robotics work with [[Ephen]].",
+            "entity_mentions": ["Ephen"],
+            "quotes": ["Discussed robotics work with Ephen."]
+        }]
+    })
+    .to_string();
+
+    let typed_mention_llm = json!({
+        "summary": "Visit Armenia",
+        "operations": [{
+            "op": "create_note",
+            "entry_type": "event",
+            "title": "Trip to Yerevan",
+            "body": "Flying to [[Armenia]].",
+            "entity_mentions": [{
+                "mention": "Armenia",
+                "expected_type": "person",
+                "context_hints": []
+            }],
+            "quotes": ["Flying to Armenia."]
+        }]
+    })
+    .to_string();
+
+    let chat = Arc::new(ScriptedChatModel::new(
+        "scripted/confirm-new-entity",
+        [bare_mention_llm, typed_mention_llm],
+    ));
+    let server = start_server_with_chat(chat.clone()).await;
+    let http = Client::new();
+    let base = &server.base_url;
+
+    // 1. Bare unknown entity mention -> ConfirmNewEntity { proposed_type: None }, NOT "person".
+    let cs1: Value = http
+        .post(format!("{base}/v1/capture"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "cli",
+            "source_reference": "bare-1",
+            "content": "Discussed robotics work with Ephen."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cs1["status"], "needs_clarification");
+    assert_eq!(cs1["clarifications"].as_array().unwrap().len(), 1);
+    let q1 = &cs1["clarifications"][0];
+    assert_eq!(q1["kind"]["kind"], "confirm_new_entity");
+    assert_eq!(q1["kind"]["mention"], "Ephen");
+    assert!(q1["kind"].get("proposed_type").is_none());
+    assert_eq!(
+        q1["prompt"],
+        "No existing entity named `Ephen` found; pick a type to create it, or skip?"
+    );
+
+    // Check the request's json_schema sent to the LLM enforces {mention, expected_type} and enum from catalog.
+    let recorded_reqs = chat.requests();
+    let schema = recorded_reqs[0].json_schema.as_ref().unwrap();
+    let variants = schema["properties"]["operations"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    let create_entity = variants
+        .iter()
+        .find(|v| v["properties"]["op"]["enum"][0] == "create_entity")
+        .unwrap();
+    let create_entity_types = create_entity["properties"]["entry_type"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(create_entity_types.contains(&json!("organization")));
+    assert!(!create_entity_types.contains(&json!("decision")));
+    let create_note = variants
+        .iter()
+        .find(|v| v["properties"]["op"]["enum"][0] == "create_note")
+        .unwrap();
+    let mention_schema = &create_note["properties"]["entity_mentions"]["items"];
+    assert_eq!(
+        mention_schema["required"],
+        json!(["mention", "expected_type"])
+    );
+    let expected_type_enum = mention_schema["properties"]["expected_type"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(expected_type_enum.contains(&json!("organization")));
+    assert!(expected_type_enum.contains(&json!("concept")));
+
+    let cs1_id = cs1["id"].as_str().unwrap();
+    let q1_id = q1["question_id"].as_str().unwrap();
+
+    // Resolving with entry_type: "organization" creates an organization entity.
+    let resolved1: Value = http
+        .post(format!("{base}/v1/changesets/{cs1_id}/resolve"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "answers": [{
+                "question_id": q1_id,
+                "answer": {
+                    "kind": "create_new_entity",
+                    "entry_type": "organization",
+                    "title": "Ephen"
+                }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resolved1["status"], "pending_review");
+
+    let committed1: Value = http
+        .post(format!("{base}/v1/changesets/{cs1_id}/commit"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(committed1["status"], "applied");
+    let created_ephen = &committed1["undo_log"]["records"][0]["after"];
+    assert_eq!(created_ephen["entry_type"], "organization");
+    assert_eq!(created_ephen["title"], "Ephen");
+
+    // 2. Proposed type ("person") can still be overridden by the user to "place".
+    let cs2: Value = http
+        .post(format!("{base}/v1/capture"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "cli",
+            "source_reference": "override-1",
+            "content": "Flying to Armenia."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cs2["status"], "needs_clarification");
+    let q2 = &cs2["clarifications"][0];
+    assert_eq!(q2["kind"]["proposed_type"], "person");
+    assert_eq!(
+        q2["prompt"],
+        "No existing `person` named `Armenia` found; create a new entity, pick another type, or skip?"
+    );
+
+    let cs2_id = cs2["id"].as_str().unwrap();
+    let q2_id = q2["question_id"].as_str().unwrap();
+    let resolved2: Value = http
+        .post(format!("{base}/v1/changesets/{cs2_id}/resolve"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "answers": [{
+                "question_id": q2_id,
+                "answer": {
+                    "kind": "create_new_entity",
+                    "entry_type": "place",
+                    "title": "Armenia"
+                }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resolved2["status"], "pending_review");
+    let committed2: Value = http
+        .post(format!("{base}/v1/changesets/{cs2_id}/commit"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(committed2["status"], "applied");
+    let created_armenia = &committed2["undo_log"]["records"][0]["after"];
+    assert_eq!(created_armenia["entry_type"], "place");
+    assert_eq!(created_armenia["title"], "Armenia");
+}

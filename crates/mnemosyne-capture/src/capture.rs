@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use crate::error::CaptureError;
 use crate::normalize::{normalize_for_matching, normalize_payload, split_into_parts};
-use crate::pipeline::CaptureSettings;
+use crate::pipeline::{CaptureSettings, RejectedItem};
 use crate::secrets::find_secret;
 use crate::source::SourceFormat;
 
@@ -39,7 +39,7 @@ type DeclaredTempRefs = (
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ClarificationKey {
     Ambiguous(String, Vec<EntryId>),
-    NewEntity(String, String),
+    NewEntity(String, Option<String>),
 }
 
 const MAX_QUOTES: usize = 5;
@@ -141,6 +141,7 @@ impl CapturePipeline {
     pub async fn capture(&self, input: CaptureInput) -> Result<ChangeSet, CaptureError> {
         self.capture_inner(input, true)
             .await?
+            .0
             .ok_or_else(|| CaptureError::InvalidProposal("empty capture".to_owned()))
     }
 
@@ -148,6 +149,13 @@ impl CapturePipeline {
         &self,
         input: CaptureInput,
     ) -> Result<Option<ChangeSet>, CaptureError> {
+        Ok(self.capture_inner(input, false).await?.0)
+    }
+
+    pub(crate) async fn capture_non_empty_with_rejected(
+        &self,
+        input: CaptureInput,
+    ) -> Result<(Option<ChangeSet>, Vec<RejectedItem>), CaptureError> {
         self.capture_inner(input, false).await
     }
 
@@ -155,7 +163,7 @@ impl CapturePipeline {
         &self,
         input: CaptureInput,
         persist_empty: bool,
-    ) -> Result<Option<ChangeSet>, CaptureError> {
+    ) -> Result<(Option<ChangeSet>, Vec<RejectedItem>), CaptureError> {
         let settings = self.settings();
         if input.payload.len() > settings.max_source_bytes.get() {
             return Err(CaptureError::InvalidSource(format!(
@@ -273,11 +281,12 @@ impl CapturePipeline {
             .collect();
 
         let mut verified_candidates: Vec<(CaptureCandidateOp, Vec<String>)> = Vec::new();
+        let mut rejected_items: Vec<RejectedItem> = Vec::new();
         let mut total_proposed = 0usize;
         let mut dropped_for_quotes = 0usize;
         let mut summary: Option<String> = None;
 
-        for part_text in &parts {
+        for (part_index, part_text) in parts.iter().enumerate() {
             let request = capture_request(&CaptureContext {
                 entity_types: &prompt_types,
                 tables: &prompt_tables,
@@ -290,6 +299,14 @@ impl CapturePipeline {
             });
             let response = chat_model.complete(&request).await?;
             let answer = parse_capture_routing(&response.text)?;
+            for rejected_op in answer.rejected_operations {
+                rejected_items.push(RejectedItem {
+                    part: part_index + 1,
+                    title: rejected_op.title,
+                    reason: rejected_op.reason,
+                    raw_output: Some(rejected_op.raw_json),
+                });
+            }
             if summary.is_none()
                 && let Some(raw_summary) = answer.summary.as_deref()
             {
@@ -526,6 +543,7 @@ impl CapturePipeline {
                         }
                         let next_val = self
                             .resolve_row_cell_value(
+                                &catalog,
                                 col_def,
                                 raw_val,
                                 entity_mentions.get(col_name.as_str()),
@@ -607,6 +625,7 @@ impl CapturePipeline {
                             Some(val) if !val.is_null() => {
                                 let next_val = self
                                     .resolve_row_cell_value(
+                                        &catalog,
                                         col_def,
                                         val,
                                         entity_mentions.get(col_name.as_str()),
@@ -753,24 +772,33 @@ impl CapturePipeline {
 
         if !persist_empty && changeset.operations.is_empty() && changeset.clarifications.is_empty()
         {
-            return Ok(None);
+            return Ok((None, rejected_items));
         }
 
         if !changeset.clarifications.is_empty() {
             changeset.status = ChangeSetStatus::NeedsClarification;
-            return Ok(Some(self.memory.insert_changeset(&changeset).await?));
+            return Ok((
+                Some(self.memory.insert_changeset(&changeset).await?),
+                rejected_items,
+            ));
         }
 
         if input.auto_apply_hint != Some(false) && is_auto_apply_eligible(&changeset, &table_map) {
             let embeddings = self.compute_op_embeddings(&changeset.operations).await;
-            return Ok(Some(
-                self.memory
-                    .create_and_commit_changeset(changeset, &catalog, &embeddings)
-                    .await?,
+            return Ok((
+                Some(
+                    self.memory
+                        .create_and_commit_changeset(changeset, &catalog, &embeddings)
+                        .await?,
+                ),
+                rejected_items,
             ));
         }
 
-        Ok(Some(self.memory.insert_changeset(&changeset).await?))
+        Ok((
+            Some(self.memory.insert_changeset(&changeset).await?),
+            rejected_items,
+        ))
     }
 
     pub async fn resolve_changeset(
@@ -863,20 +891,32 @@ impl CapturePipeline {
                             mention,
                             expected_type,
                             ..
-                        } => (
-                            mention.clone(),
-                            expected_type
-                                .clone()
-                                .unwrap_or_else(|| EntryTypeName::new("person").expect("valid")),
-                        ),
+                        } => {
+                            let fallback = expected_type.clone().or_else(|| {
+                                catalog
+                                    .extractable()
+                                    .find(|t| t.identifiable)
+                                    .or_else(|| catalog.types().first())
+                                    .map(|t| t.name.clone())
+                            });
+                            (mention.clone(), fallback)
+                        }
                         ClarificationKind::MissingField { .. } => {
                             return Err(CaptureError::InvalidProposal(
                                 "cannot answer `missing_field` with `create_new_entity`".to_owned(),
                             ));
                         }
                     };
-                    let entity_type = entry_type.clone().unwrap_or(default_type);
-                    let _ = parse_extractable_type(&catalog, entity_type.as_str())?;
+                    let entity_type = match entry_type.clone().or(default_type) {
+                        Some(ty) => ty,
+                        None => {
+                            return Err(CaptureError::InvalidProposal(
+                                "`entry_type` is required when no `proposed_type` is set"
+                                    .to_owned(),
+                            ));
+                        }
+                    };
+                    let _ = parse_known_type(&catalog, entity_type.as_str())?;
                     let entity_title = match title {
                         Some(t) => t.clone(),
                         None => Line::new(&mention)?,
@@ -1189,24 +1229,29 @@ impl CapturePipeline {
                 Ok(EntityTarget::Unresolved(Line::new(trimmed)?))
             }
             ResolveEntityOutcome::NotFound => {
-                let proposed_type = expected_type
-                    .cloned()
-                    .unwrap_or_else(|| EntryTypeName::new("person").expect("valid"));
-                let key =
-                    ClarificationKey::NewEntity(norm_mention, proposed_type.as_str().to_owned());
+                let proposed_type = expected_type.cloned();
+                let key = ClarificationKey::NewEntity(
+                    norm_mention,
+                    proposed_type.as_ref().map(|ty| ty.as_str().to_owned()),
+                );
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     entity_question_index.entry(key)
                 {
                     let q_idx = clarifications.len();
                     entry.insert(q_idx);
+                    let prompt = match &proposed_type {
+                        Some(ty) => format!(
+                            "No existing `{ty}` named `{trimmed}` found; create a new entity, pick another type, or skip?"
+                        ),
+                        None => format!(
+                            "No existing entity named `{trimmed}` found; pick a type to create it, or skip?"
+                        ),
+                    };
                     clarifications.push(ClarificationQuestion {
                         question_id: format!("q_{q_idx}"),
                         op_index,
                         field,
-                        prompt: format!(
-                            "No existing `{}` named `{trimmed}` found; create a new entity or select an existing one?",
-                            proposed_type
-                        ),
+                        prompt,
                         kind: ClarificationKind::ConfirmNewEntity {
                             mention: trimmed.to_owned(),
                             proposed_type,
@@ -1222,6 +1267,7 @@ impl CapturePipeline {
     #[allow(clippy::too_many_arguments)]
     async fn resolve_row_cell_value(
         &self,
+        catalog: &EntryTypeCatalog,
         col_def: &mnemosyne_tables::ColumnDef,
         raw_val: Value,
         col_mention: Option<&CaptureEntityMention>,
@@ -1241,21 +1287,38 @@ impl CapturePipeline {
                         col_def.name
                     ))
                 })?;
-                let (mention_str, extra_hints) = match col_mention {
+                let (mention_str, col_expected_raw, extra_hints) = match col_mention {
                     Some(m) => {
-                        let (m_name, _, m_hints) = m.parts();
-                        (if text.trim().is_empty() { m_name } else { text }, m_hints)
+                        let (m_name, m_type, m_hints) = m.parts();
+                        (
+                            if text.trim().is_empty() { m_name } else { text },
+                            m_type,
+                            m_hints,
+                        )
                     }
-                    None => (text, &[][..]),
+                    None => (text, None, &[][..]),
                 };
-                let expected_type = (target_types.len() == 1).then(|| &target_types[0]);
+                let expected_type = if target_types.len() == 1 {
+                    Some(target_types[0].clone())
+                } else if let Some(raw_type) = col_expected_raw {
+                    let parsed = parse_known_type(catalog, raw_type)?;
+                    if !target_types.is_empty() && !target_types.contains(&parsed) {
+                        return Err(CaptureError::InvalidProposal(format!(
+                            "column `{}` cannot target entity type `{parsed}`",
+                            col_def.name
+                        )));
+                    }
+                    Some(parsed)
+                } else {
+                    None
+                };
                 let mut combined = merge_hints(op_hints, known_text_hints, mention_str);
                 combined.extend(extra_hints.iter().cloned());
 
                 let resolved = self
                     .resolve_mention_for_op(
                         mention_str,
-                        expected_type,
+                        expected_type.as_ref(),
                         &combined,
                         declared_entity_temps,
                         op_index,
@@ -2149,5 +2212,94 @@ mod tests {
             untrusted_embed.0.lock().unwrap().is_empty(),
             "untrusted embedder must not receive sensitive capture text"
         );
+    }
+
+    #[tokio::test]
+    async fn bare_unknown_entity_mention_yields_none_proposed_type_and_resolves_any_type() {
+        let answer = json!({
+            "summary": "Note referencing Ephen",
+            "operations": [{
+                "op": "create_note",
+                "entry_type": "concept",
+                "title": "Ephen note",
+                "body": "Working with [[Ephen]].",
+                "entity_mentions": ["Ephen"],
+                "quotes": ["Working with Ephen."]
+            }]
+        })
+        .to_string();
+        let (_dir, store, pipeline) = test_env(vec![answer]).await;
+
+        let cs = pipeline
+            .capture(CaptureInput {
+                source_kind: "cli".to_owned(),
+                source_reference: "bare-mention".to_owned(),
+                format: SourceFormat::Text,
+                payload: b"Working with Ephen.".to_vec(),
+                attachment_refs: Vec::new(),
+                captured_at: Utc::now(),
+                owner_names: Vec::new(),
+                instructions: None,
+                sensitive: false,
+                auto_apply_hint: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cs.status, ChangeSetStatus::NeedsClarification);
+        assert_eq!(cs.clarifications.len(), 1);
+        assert_eq!(
+            cs.clarifications[0].prompt,
+            "No existing entity named `Ephen` found; pick a type to create it, or skip?"
+        );
+        assert_eq!(
+            cs.clarifications[0].kind,
+            ClarificationKind::ConfirmNewEntity {
+                mention: "Ephen".to_owned(),
+                proposed_type: None,
+            }
+        );
+
+        // Resolving without an entry_type when proposed_type is None fails cleanly.
+        let missing_type_err = pipeline
+            .resolve_changeset(
+                &cs.id,
+                vec![ClarificationResponse {
+                    question_id: cs.clarifications[0].question_id.clone(),
+                    answer: ClarificationAnswer::CreateNewEntity {
+                        title: None,
+                        entry_type: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(missing_type_err, CaptureError::InvalidProposal(_)));
+
+        // Resolving with entry_type: "organization" creates an organization entity.
+        let resolved = pipeline
+            .resolve_changeset(
+                &cs.id,
+                vec![ClarificationResponse {
+                    question_id: cs.clarifications[0].question_id.clone(),
+                    answer: ClarificationAnswer::CreateNewEntity {
+                        title: Some(Line::new("Ephen").unwrap()),
+                        entry_type: Some(EntryTypeName::new("organization").unwrap()),
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, ChangeSetStatus::PendingReview);
+        let committed = pipeline.commit_changeset(&cs.id, None).await.unwrap();
+        assert_eq!(committed.status, ChangeSetStatus::Applied);
+
+        let ephen = store.resolve_entity("Ephen", None).await.unwrap();
+        match ephen {
+            ResolveEntityOutcome::Exact { entity } => {
+                assert_eq!(entity.entry_type.as_str(), "organization");
+                assert_eq!(entity.title, "Ephen");
+            }
+            other => panic!("expected Exact organization entity, got {other:?}"),
+        }
     }
 }

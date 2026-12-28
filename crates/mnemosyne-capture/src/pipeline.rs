@@ -235,12 +235,17 @@ impl CapturePipeline {
                     auto_apply_hint: Some(false),
                 };
 
-                match self.capture_non_empty(input).await {
-                    Ok(Some(changeset)) => {
-                        report.operations_total += changeset.operations.len();
-                        report.changeset_ids.push(changeset.id.as_str().to_owned());
+                match self.capture_non_empty_with_rejected(input).await {
+                    Ok((maybe_cs, mut partial_rejected)) => {
+                        for item in &mut partial_rejected {
+                            item.part = part_number;
+                        }
+                        report.rejected.extend(partial_rejected);
+                        if let Some(changeset) = maybe_cs {
+                            report.operations_total += changeset.operations.len();
+                            report.changeset_ids.push(changeset.id.as_str().to_owned());
+                        }
                     }
-                    Ok(None) => {}
                     Err(CaptureError::InvalidProposal(reason)) => {
                         report.rejected.push(RejectedItem {
                             part: part_number,
@@ -490,5 +495,65 @@ mod tests {
             3,
             "part 1 must not be re-sent on resume"
         );
+    }
+
+    #[tokio::test]
+    async fn capture_batch_keeps_valid_ops_and_records_malformed_ops_as_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryStore::open_in_memory().await.unwrap());
+        store.migrate().await.unwrap();
+        let raw = Arc::new(RawArchive::open(&dir.path().join("raw")).unwrap());
+
+        let mixed = json!({
+            "summary": "Mixed part",
+            "operations": [
+                {
+                    "op": "create_note",
+                    "entry_type": "event",
+                    "title": "Valid event",
+                    "body": "Meeting confirmed for Friday.",
+                    "attribution": "stated-by-owner",
+                    "quotes": ["Meeting confirmed for Friday."]
+                },
+                {
+                    "op": "create_note",
+                    "title": "Malformed op",
+                    "body": "Missing entry_type",
+                    "quotes": ["Meeting confirmed for Friday."]
+                }
+            ]
+        })
+        .to_string();
+
+        let chat: Arc<dyn ChatModel> = Arc::new(ScriptedChatModel::new("scripted/mixed", [mixed]));
+        let router = ModelRouter::default().with_chat_model(LlmTask::Capture, chat, true);
+        let pipeline = CapturePipeline::new(
+            Some(raw),
+            router,
+            store,
+            CaptureSettings::default(),
+            EntryTypeCatalog::new(seed_types()),
+        );
+
+        let report = pipeline
+            .capture_batch(
+                SourceInput {
+                    source_kind: "note".to_owned(),
+                    source_reference: "mixed.md".to_owned(),
+                    format: SourceFormat::Markdown,
+                    payload: b"Meeting confirmed for Friday.".to_vec(),
+                    captured_at: Utc::now(),
+                },
+                &CaptureBatchOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.changeset_ids.len(), 1);
+        assert_eq!(report.operations_total, 1);
+        assert_eq!(report.rejected.len(), 1);
+        assert_eq!(report.rejected[0].part, 1);
+        assert_eq!(report.rejected[0].title.as_deref(), Some("Malformed op"));
+        assert!(report.rejected[0].reason.contains("entry_type"));
     }
 }
