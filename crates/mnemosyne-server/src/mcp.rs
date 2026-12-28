@@ -18,14 +18,14 @@ use serde_json::{Value, json};
 
 use crate::admin::{AdminAction, HistoryQueryParams};
 use crate::api_types::{
-    AlterTableRequest, ArchiveRowQuery, AttachmentParams, AttachmentUploadResponse, BriefingQuery,
-    CaptureRequest, CommitChangeSetRequest, ConverseRequest, CreateEntryRequest,
-    CreateTableRequest, CreateTriggerRequest, DeleteEntryQuery, EntityHistoryQuery, IngestRequest,
-    InsertRowRequest, ListChangeSetsQuery, ListTablesQuery, ListTriggersQuery,
-    MergeEntitiesRequest, NotificationPreferenceUpdate, Patch, RejectChangeSetRequest,
-    RemindersQueryParams, ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest,
-    SetReminderRequest, SnoozeRequest, SnoozeTriggerFields, SnoozeTriggerRequest, UpcomingQuery,
-    UpdateEntryRequest, UpdateRowRequest,
+    AlterTableRequest, AnalyzeRequest, ArchiveRowQuery, AskRequest, AttachmentParams,
+    AttachmentUploadResponse, BriefingQuery, CaptureRequest, CommitChangeSetRequest,
+    ConverseRequest, CreateEntryRequest, CreateTableRequest, CreateTriggerRequest,
+    DeleteEntryQuery, EntityHistoryQuery, IngestRequest, InsertRowRequest, ListChangeSetsQuery,
+    ListTablesQuery, ListTriggersQuery, MergeEntitiesRequest, NotificationPreferenceUpdate, Patch,
+    RejectChangeSetRequest, RemindersQueryParams, ResolveChangeSetRequest, ResolveEntityQuery,
+    SearchRequest, SetReminderRequest, SnoozeRequest, SnoozeTriggerFields, SnoozeTriggerRequest,
+    UpcomingQuery, UpdateEntryRequest, UpdateRowRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
@@ -940,6 +940,16 @@ async fn handle_tool_call(
             let report = service.get_briefing(raw_token, query).await?;
             Ok(serde_json::to_value(report).expect("serializable BriefingReport"))
         }
+        "ask_world" => {
+            let request: AskRequest = body("ask_world", parsed.arguments)?;
+            let response = service.ask_world(raw_token, request).await?;
+            Ok(serde_json::to_value(response).expect("serializable WorldAnalysisResponse"))
+        }
+        "analyze_world" => {
+            let request: AnalyzeRequest = body("analyze_world", parsed.arguments)?;
+            let response = service.analyze_world(raw_token, request).await?;
+            Ok(serde_json::to_value(response).expect("serializable WorldAnalysisResponse"))
+        }
         "admin_overview" => {
             let overview = service.admin_overview(raw_token).await?;
             Ok(serde_json::to_value(overview).expect("serializable AdminOverview"))
@@ -1632,6 +1642,35 @@ pub(crate) fn tool_definitions() -> Value {
                     "entity_id": { "type": "string" },
                     "scope": { "type": "string", "enum": ["today", "week", "context"], "default": "today" }
                 }
+            }
+        }),
+        json!({
+            "name": "ask_world",
+            "description": "Ask a natural-language question over relational tables, entity dossiers, briefings, and hybrid search with cited results and strict local-only privacy routing for sensitive data.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string" },
+                    "allow_raw_fallback": { "type": "boolean", "default": false },
+                    "as_of": { "type": "string", "format": "date" }
+                },
+                "required": ["question"]
+            }
+        }),
+        json!({
+            "name": "analyze_world",
+            "description": "Run a deterministic analysis preset (`entity_dossier_brief`, `budget_vs_actual`, or `self_patterns`) with cited synthesis and strict local-only privacy routing for sensitive data.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["entity_dossier_brief", "budget_vs_actual", "self_patterns"]
+                    },
+                    "allow_raw_fallback": { "type": "boolean", "default": false }
+                },
+                "required": ["preset"],
+                "additionalProperties": true
             }
         }),
         json!({

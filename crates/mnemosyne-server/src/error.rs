@@ -49,6 +49,9 @@ pub enum ServerError {
     #[error("not configured: {0}")]
     NotConfigured(String),
 
+    #[error("sensitive model required: {0}")]
+    SensitiveModelRequired(String),
+
     #[error("{0}")]
     Llm(LlmError),
 
@@ -142,6 +145,7 @@ impl ServerError {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
             }
             Self::NotConfigured(_) => (StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
+            Self::SensitiveModelRequired(_) => (StatusCode::FORBIDDEN, "sensitive_model_required"),
             Self::Llm(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
             Self::Unsupported(_) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported"),
             Self::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
@@ -151,6 +155,7 @@ impl ServerError {
     pub fn json_rpc_error_code(&self) -> i32 {
         match self {
             Self::Unauthenticated(_) => -32001,
+            Self::SensitiveModelRequired(_) => -32003,
             Self::Store(StoreError::NotFound(_)) | Self::NotFound(_) => -32004,
             Self::Store(
                 StoreError::AlreadyExists(_) | StoreError::Conflict(_) | StoreError::Lifecycle(_),

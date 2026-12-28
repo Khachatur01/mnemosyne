@@ -10,7 +10,9 @@ use crate::error::LlmError;
 pub type LlmFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, LlmError>> + Send + 'a>>;
 
 /// A model route. Chat models read text (extraction, duplicate and conflict
-/// checks, merge drafts); the agent model holds conversations and uses tools;
+/// checks, merge drafts, query planning and synthesis); `sensitive_chat`
+/// serves reads that touch sensitive data (local/self-hosted only, never falls
+/// back to `chat`); the agent model holds conversations and uses tools;
 /// embedding models turn text into vectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,6 +20,8 @@ pub enum LlmTask {
     /// Reads text. (Was `extract`.)
     #[serde(alias = "extract")]
     Chat,
+    /// Local/self-hosted chat model for sensitive data; never falls back to `chat`.
+    SensitiveChat,
     /// Conversations with tools (the chat bot); unrouted, it uses `chat`.
     Agent,
     /// Vectors: search by meaning, near duplicates.
@@ -27,7 +31,13 @@ pub enum LlmTask {
 }
 
 impl LlmTask {
-    pub const ALL: [Self; 4] = [Self::Chat, Self::Agent, Self::Embed, Self::Transcribe];
+    pub const ALL: [Self; 5] = [
+        Self::Chat,
+        Self::SensitiveChat,
+        Self::Agent,
+        Self::Embed,
+        Self::Transcribe,
+    ];
 
     pub fn is_embed(self) -> bool {
         self == Self::Embed
@@ -35,12 +45,13 @@ impl LlmTask {
 
     /// Whether chat models (with answer length and reasoning) serve it.
     pub fn is_chat(self) -> bool {
-        matches!(self, Self::Chat | Self::Agent)
+        matches!(self, Self::Chat | Self::SensitiveChat | Self::Agent)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
+            Self::SensitiveChat => "sensitive_chat",
             Self::Agent => "agent",
             Self::Embed => "embed",
             Self::Transcribe => "transcribe",

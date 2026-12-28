@@ -8,7 +8,7 @@ use mnemosyne_core::{
 };
 use mnemosyne_ingest::{IngestReport, SourceFormat};
 use mnemosyne_notify::{
-    AttentionEventRecord, BriefingScope, CronSchedule, DeliveryTime, LeadDays,
+    AttentionEventRecord, BriefingReport, BriefingScope, CronSchedule, DeliveryTime, LeadDays,
     NotificationPreference, ReminderRecord, Trigger, TriggerCondition,
 };
 use mnemosyne_store::{
@@ -16,7 +16,7 @@ use mnemosyne_store::{
     QueryColumnInfo, TableRecord, TableRefLocation,
 };
 use mnemosyne_tables::{
-    AlterTableOp, ColumnDef, ColumnName, RowId, RowStatus, TableReviewPolicy, TableRow,
+    AlterTableOp, ColumnDef, ColumnName, QuerySpec, RowId, RowStatus, TableReviewPolicy, TableRow,
     TableSchema, TableSchemaFields, TableSlug, TableStatus,
 };
 use serde::{Deserialize, Serialize};
@@ -1431,4 +1431,150 @@ pub struct BriefingQuery {
     pub entity_id: Option<EntryId>,
     #[serde(default)]
     pub scope: BriefingScope,
+}
+
+// ---------------------------------------------------------------------------
+// Unified Query, Analysis & Privacy-Aware Read Routing (M5)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskRequest {
+    pub question: Text,
+    #[serde(default)]
+    pub allow_raw_fallback: bool,
+    #[serde(default)]
+    pub as_of: Option<NaiveDate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "AnalyzeFields", into = "AnalyzeFields")]
+pub struct AnalyzeRequest {
+    fields: AnalyzeFields,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "preset", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AnalyzeFields {
+    EntityDossierBrief {
+        entity_id: EntryId,
+        #[serde(default)]
+        allow_raw_fallback: bool,
+    },
+    BudgetVsActual {
+        payments_table: TableSlug,
+        budget_table: TableSlug,
+        group_by_column: ColumnName,
+        amount_column: ColumnName,
+        budget_column: ColumnName,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_date: Option<NaiveDate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_date: Option<NaiveDate>,
+        #[serde(default)]
+        allow_raw_fallback: bool,
+    },
+    SelfPatterns {
+        from_date: NaiveDate,
+        to_date: NaiveDate,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        include_tables: Vec<TableSlug>,
+        #[serde(default)]
+        allow_raw_fallback: bool,
+    },
+}
+
+impl TryFrom<AnalyzeFields> for AnalyzeRequest {
+    type Error = String;
+
+    fn try_from(fields: AnalyzeFields) -> Result<Self, Self::Error> {
+        match &fields {
+            AnalyzeFields::BudgetVsActual {
+                from_date: Some(from),
+                to_date: Some(to),
+                ..
+            } if from > to => {
+                return Err("`from_date` must be on or before `to_date`".to_owned());
+            }
+            AnalyzeFields::SelfPatterns {
+                from_date, to_date, ..
+            } if from_date > to_date => {
+                return Err("`from_date` must be on or before `to_date`".to_owned());
+            }
+            _ => {}
+        }
+        Ok(Self { fields })
+    }
+}
+
+impl From<AnalyzeRequest> for AnalyzeFields {
+    fn from(request: AnalyzeRequest) -> Self {
+        request.fields
+    }
+}
+
+impl AnalyzeRequest {
+    pub fn into_fields(self) -> AnalyzeFields {
+        self.fields
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Citation {
+    Row {
+        id: RowId,
+        table: TableSlug,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    Entry {
+        id: EntryId,
+        title: String,
+        entry_type: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetrievalSummary {
+    pub table_queries_run: usize,
+    pub table_rows_returned: usize,
+    pub dossiers_loaded: usize,
+    pub briefings_loaded: usize,
+    pub searches_run: usize,
+    pub search_hits_returned: usize,
+    pub entries_loaded: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawTableQueryResult {
+    pub spec: QuerySpec,
+    pub sensitive: bool,
+    pub result: TableQueryResponse,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RawRetrievalResults {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_results: Vec<RawTableQueryResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dossiers: Vec<EntityDossierResponse>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub briefings: Vec<BriefingReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searches: Vec<Vec<SearchHitView>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<EntryView>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldAnalysisResponse {
+    pub answer: Option<String>,
+    pub citations: Vec<Citation>,
+    pub retrieval_summary: RetrievalSummary,
+    pub sensitive_data_touched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesis_skipped_reason: Option<String>,
+    pub raw_results: RawRetrievalResults,
 }

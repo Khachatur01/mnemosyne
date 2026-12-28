@@ -49,6 +49,8 @@ pub struct AdapterDescriptor {
     pub api_key: Requirement,
     /// Talks over the network, so timeouts and retries apply.
     pub networked: bool,
+    /// Can point to a local or self-hosted endpoint (eligible for `sensitive_chat`).
+    pub self_hosted_capable: bool,
     /// Generic route options it understands.
     pub max_output_tokens: bool,
     pub reasoning_effort: bool,
@@ -162,11 +164,19 @@ pub fn check_route(
     let (served, what) = match task {
         LlmTask::Embed => (descriptor.serves_embeddings, "serve embeddings"),
         LlmTask::Transcribe => (descriptor.serves_transcription, "transcribe speech"),
-        LlmTask::Chat | LlmTask::Agent => (descriptor.serves_chat, "serve chat tasks"),
+        LlmTask::Chat | LlmTask::SensitiveChat | LlmTask::Agent => {
+            (descriptor.serves_chat, "serve chat tasks")
+        }
     };
     if !served {
         return Err(format!(
             "task `{task}`: provider `{}` ({}) cannot {what}",
+            route.provider, descriptor.label
+        ));
+    }
+    if task == LlmTask::SensitiveChat && !descriptor.self_hosted_capable {
+        return Err(format!(
+            "task `{task}`: provider `{}` ({}) is a cloud API and cannot serve sensitive data",
             route.provider, descriptor.label
         ));
     }

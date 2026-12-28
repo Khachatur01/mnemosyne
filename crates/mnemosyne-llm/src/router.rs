@@ -105,6 +105,7 @@ impl FallbackChain {
 #[derive(Default, Clone)]
 pub struct ModelRouter {
     chat_model: Option<Arc<dyn ChatModel>>,
+    sensitive_chat_model: Option<Arc<dyn ChatModel>>,
     agent_model: Option<Arc<dyn ChatModel>>,
     embedder: Option<Arc<dyn EmbeddingModel>>,
     transcriber: Option<Arc<dyn TranscriptionModel>>,
@@ -136,6 +137,7 @@ impl ModelRouter {
             })
         };
         router.chat_model = chat_models(LlmTask::Chat)?;
+        router.sensitive_chat_model = chat_models(LlmTask::SensitiveChat)?;
         router.agent_model = chat_models(LlmTask::Agent)?;
         if let Some(route) = config.tasks.routes(LlmTask::Embed).first() {
             let provider = provider_for(LlmTask::Embed, &route.provider)?;
@@ -181,6 +183,11 @@ impl ModelRouter {
         self
     }
 
+    pub fn with_sensitive_chat_model(mut self, model: Arc<dyn ChatModel>) -> Self {
+        self.sensitive_chat_model = Some(model);
+        self
+    }
+
     pub fn with_agent_model(mut self, model: Arc<dyn ChatModel>) -> Self {
         self.agent_model = Some(model);
         self
@@ -196,6 +203,13 @@ impl ModelRouter {
         self.chat_model
             .clone()
             .ok_or(LlmError::Unrouted(LlmTask::Chat))
+    }
+
+    /// The local/self-hosted chat models for sensitive data; NEVER falls back to `chat`.
+    pub fn sensitive_chat_model(&self) -> Result<Arc<dyn ChatModel>, LlmError> {
+        self.sensitive_chat_model
+            .clone()
+            .ok_or(LlmError::Unrouted(LlmTask::SensitiveChat))
     }
 
     /// The models that hold conversations: the `agent` route, else `chat`.
@@ -323,5 +337,38 @@ mod tests {
             ModelRouter::from_config(&config),
             Err(LlmError::Config(_))
         ));
+    }
+
+    #[test]
+    fn sensitive_chat_never_falls_back_to_chat() {
+        let router =
+            ModelRouter::default().with_chat_model(Arc::new(ScriptedChatModel::new("cloud", [])));
+        assert!(matches!(
+            router.sensitive_chat_model(),
+            Err(LlmError::Unrouted(LlmTask::SensitiveChat))
+        ));
+
+        let router = router
+            .with_sensitive_chat_model(Arc::new(ScriptedChatModel::new("local-sensitive", [])));
+        assert_eq!(
+            router.sensitive_chat_model().unwrap().describe(),
+            "local-sensitive"
+        );
+        assert_eq!(router.chat_model().unwrap().describe(), "cloud");
+
+        // Cloud-only anthropic adapter cannot be routed to sensitive_chat.
+        let mut config = LlmConfig::default();
+        let mut cloud = ProviderConfig::new(crate::config::AdapterId::new("anthropic").unwrap());
+        cloud.api_key = Some("key".to_owned());
+        config.providers.insert("cloud".to_owned(), cloud);
+        let route = TaskRoute::new("cloud", "claude-opus-5-5");
+        assert!(
+            crate::check_route(
+                LlmTask::SensitiveChat,
+                &route,
+                config.providers.get("cloud").unwrap()
+            )
+            .is_err()
+        );
     }
 }

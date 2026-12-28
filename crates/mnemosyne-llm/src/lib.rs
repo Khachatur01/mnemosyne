@@ -9,6 +9,7 @@
 
 mod adapter;
 pub mod agent;
+pub mod analyze;
 mod anthropic;
 pub mod capture;
 mod config;

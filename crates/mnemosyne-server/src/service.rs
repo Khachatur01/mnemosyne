@@ -27,6 +27,8 @@ use crate::error::ServerError;
 use crate::paging::Page;
 use crate::settings::{ServiceSettings, StatePaths};
 
+mod analyze;
+pub use analyze::is_sensitive_data_present;
 mod capture;
 mod converse;
 mod entries;

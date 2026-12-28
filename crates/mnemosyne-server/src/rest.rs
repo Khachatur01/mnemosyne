@@ -18,12 +18,12 @@ use crate::admin::{
     AdminAction, AdminOutcome, AdminOverview, HistoryPage, HistoryQueryParams, ProviderModels,
 };
 use crate::api_types::{
-    AlterTableRequest, ArchiveRowQuery, ArchiveRowResponse, AttachmentParams,
-    AttachmentUploadResponse, BriefingQuery, CaptureRequest, CommitChangeSetRequest,
-    ConverseRequest, ConverseResponse, CreateEntryRequest, CreateTableRequest,
-    CreateTriggerRequest, DeleteEntryQuery, DeleteEntryResponse, EntityDossierResponse,
-    EntityHistoryQuery, EntityHistoryResponse, EntryView, IngestJobView, IngestJobsQuery,
-    IngestJobsResponse, IngestRequest, InsertRowRequest, ListChangeSetsQuery,
+    AlterTableRequest, AnalyzeRequest, ArchiveRowQuery, ArchiveRowResponse, AskRequest,
+    AttachmentParams, AttachmentUploadResponse, BriefingQuery, CaptureRequest,
+    CommitChangeSetRequest, ConverseRequest, ConverseResponse, CreateEntryRequest,
+    CreateTableRequest, CreateTriggerRequest, DeleteEntryQuery, DeleteEntryResponse,
+    EntityDossierResponse, EntityHistoryQuery, EntityHistoryResponse, EntryView, IngestJobView,
+    IngestJobsQuery, IngestJobsResponse, IngestRequest, InsertRowRequest, ListChangeSetsQuery,
     ListChangeSetsResponse, ListRemindersResponse, ListTablesQuery, ListTablesResponse,
     ListTriggersQuery, ListTriggersResponse, MergeEntitiesRequest, MergeEntitiesResponse,
     NotificationPreferenceUpdate, NotificationPreferenceView, RejectChangeSetRequest,
@@ -31,6 +31,7 @@ use crate::api_types::{
     SearchResponse, SessionView, SetReminderRequest, SetReminderView, SnoozeRequest,
     SnoozeTriggerRequest, TableQueryResponse, TableRowView, TableView, TriggerDetailView,
     UpcomingQuery, UpcomingRemindersResponse, UpdateEntryRequest, UpdateRowRequest,
+    WorldAnalysisResponse,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphOptions, GraphView};
@@ -206,6 +207,8 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
             post(handle_dismiss_trigger),
         )
         .route("/v1/briefing", get(handle_get_briefing))
+        .route("/v1/ask", post(handle_ask))
+        .route("/v1/analyze", post(handle_analyze))
         .route("/v1/admin", get(handle_admin_overview))
         .route("/v1/admin/actions", post(handle_admin_action))
         .route("/v1/admin/history", get(handle_admin_history))
@@ -849,4 +852,22 @@ async fn handle_get_briefing(
 ) -> Result<Json<BriefingReport>, ServerError> {
     let token = extract_bearer_token(&headers);
     Ok(Json(service.get_briefing(token, query).await?))
+}
+
+async fn handle_ask(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<AskRequest>,
+) -> Result<Json<WorldAnalysisResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.ask_world(token, request).await?))
+}
+
+async fn handle_analyze(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<AnalyzeRequest>,
+) -> Result<Json<WorldAnalysisResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.analyze_world(token, request).await?))
 }

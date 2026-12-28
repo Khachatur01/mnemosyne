@@ -22,7 +22,7 @@ pub use model::{
     EntryUpdate, FieldHistoryRecord, FieldPatch, GraphQueryOptions, HardForgetReport, MemoryGraph,
     MemoryGraphEdge, MemoryGraphNode, MergeEntitiesReport, NewEntry, QueryColumnInfo,
     ResolveEntityOutcome, SearchHit, SearchQuery, TableQueryResult, TableRecord, TableRefLocation,
-    TextEmbedder,
+    TextEmbedder, TriggerPatternStats,
 };
 pub use ranking::{ScoreBreakdown, cosine_similarity};
 pub use raw_archive::{RawArchive, RawContentId, RawMetadata, RawStoreOutcome};

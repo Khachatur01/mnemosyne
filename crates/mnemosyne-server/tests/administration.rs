@@ -184,7 +184,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     assert_eq!(overview["settings"]["owner_names"], json!([]));
     assert_eq!(
         overview["catalog"]["tasks"],
-        json!(["chat", "agent", "embed", "transcribe"])
+        json!(["chat", "sensitive_chat", "agent", "embed", "transcribe"])
     );
 
     let outcome = server

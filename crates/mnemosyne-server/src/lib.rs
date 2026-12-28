@@ -29,7 +29,7 @@ pub use scheduler::run_reminder_scheduler;
 pub use service::{
     FileUpload, IngestFileParams, IngestFileResponse, MAX_FILE_BYTES, MnemosyneService,
     ReminderTickReport, ServiceOptions, TranscribeParams, TranscribeResponse, TriggerTickReport,
-    run_ingest_worker,
+    is_sensitive_data_present, run_ingest_worker,
 };
 pub use settings::{ReminderSettings, ServiceSettings, StatePaths};
 

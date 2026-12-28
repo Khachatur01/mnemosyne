@@ -213,6 +213,7 @@ pub struct SearchHit {
     pub is_entity: bool,
     pub title: String,
     pub status: String,
+    pub sensitive: bool,
     pub stale_after: Option<NaiveDate>,
     pub snippet: String,
     pub score: f64,
@@ -311,4 +312,17 @@ pub struct EntityDossier {
     pub field_history: Vec<FieldHistoryRecord>,
     pub backlinked_notes: Vec<DossierBacklinkedNote>,
     pub table_slices: Vec<DossierTableSlice>,
+}
+
+/// Longitudinal trigger completion/dismissal statistics over a date window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TriggerPatternStats {
+    pub total: usize,
+    pub done: usize,
+    pub dismissed: usize,
+    pub armed: usize,
+    pub fired: usize,
+    pub snoozed: usize,
+    pub by_condition_kind: BTreeMap<String, usize>,
+    pub triggers: Vec<mnemosyne_notify::Trigger>,
 }

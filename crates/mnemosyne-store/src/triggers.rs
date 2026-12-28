@@ -23,6 +23,7 @@ use turso::{Connection, Row, Value};
 
 use crate::error::StoreError;
 use crate::memory::{MemoryStore, optional_text, truncate_to_seconds};
+use crate::model::TriggerPatternStats;
 use crate::tables::parse_rfc3339_utc;
 
 /// Generates a new canonical `trg_<26-char-ulid>` identifier.
@@ -1317,6 +1318,50 @@ impl MemoryStore {
             drift_warnings,
             stale_entries,
         })
+    }
+
+    /// Gathers triggers active or updated within `[from_date, to_date]` and
+    /// computes completion/dismissal statistics for longitudinal pattern analysis.
+    pub async fn trigger_stats_in_range(
+        &self,
+        from_date: NaiveDate,
+        to_date: NaiveDate,
+    ) -> Result<TriggerPatternStats, StoreError> {
+        if from_date > to_date {
+            return Ok(TriggerPatternStats::default());
+        }
+        let from_str = from_date.format("%Y-%m-%d").to_string();
+        let to_str = to_date.format("%Y-%m-%d").to_string();
+        let connection = self.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT trigger_json
+                 FROM triggers
+                 WHERE substr(updated_at, 1, 10) BETWEEN ?1 AND ?2
+                    OR substr(created_at, 1, 10) BETWEEN ?1 AND ?2
+                 ORDER BY updated_at DESC, trigger_id DESC",
+                [Value::Text(from_str), Value::Text(to_str)],
+            )
+            .await?;
+
+        let mut stats = TriggerPatternStats::default();
+        while let Some(row) = rows.next().await? {
+            let trigger: Trigger = serde_json::from_str(&row.get::<String>(0)?)?;
+            stats.total += 1;
+            match trigger.state {
+                TriggerState::Done => stats.done += 1,
+                TriggerState::Dismissed => stats.dismissed += 1,
+                TriggerState::Armed => stats.armed += 1,
+                TriggerState::Fired => stats.fired += 1,
+                TriggerState::Snoozed { .. } => stats.snoozed += 1,
+            }
+            *stats
+                .by_condition_kind
+                .entry(trigger.condition.kind().as_str().to_owned())
+                .or_insert(0) += 1;
+            stats.triggers.push(trigger);
+        }
+        Ok(stats)
     }
 
     // -----------------------------------------------------------------------

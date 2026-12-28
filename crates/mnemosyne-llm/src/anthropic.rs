@@ -29,6 +29,7 @@ static DESCRIPTOR: AdapterDescriptor = AdapterDescriptor {
     default_base_url: Some(DEFAULT_ANTHROPIC_BASE_URL),
     api_key: Requirement::Required,
     networked: true,
+    self_hosted_capable: false,
     max_output_tokens: true,
     reasoning_effort: true,
     dimensions: false,

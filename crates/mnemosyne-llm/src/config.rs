@@ -190,6 +190,9 @@ impl ProviderConfig {
 pub struct TaskRoutes {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub chat: Vec<TaskRoute>,
+    /// Local/self-hosted chat models for sensitive data; never falls back to `chat`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sensitive_chat: Vec<TaskRoute>,
     /// Conversations with tools; empty means they use `chat`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub agent: Vec<TaskRoute>,
@@ -209,6 +212,8 @@ pub struct TaskRoutes {
 struct StoredTaskRoutes {
     #[serde(default, deserialize_with = "one_or_many")]
     chat: Vec<TaskRoute>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    sensitive_chat: Vec<TaskRoute>,
     #[serde(default, deserialize_with = "one_or_many")]
     private_chat: Vec<TaskRoute>,
     #[serde(default)]
@@ -240,6 +245,7 @@ impl From<StoredTaskRoutes> for TaskRoutes {
         let ordinary_chat = first_set([stored.chat, stored.extract, stored.conflict_check]);
         Self {
             chat: first_set([stored.private_chat, stored.sensitive, ordinary_chat]),
+            sensitive_chat: stored.sensitive_chat,
             agent: stored.agent,
             embed: stored.private_embed.or(stored.embed),
             transcribe: stored.transcribe,
@@ -270,6 +276,7 @@ impl TaskRoutes {
     pub fn routes(&self, task: LlmTask) -> &[TaskRoute] {
         match task {
             LlmTask::Chat => &self.chat,
+            LlmTask::SensitiveChat => &self.sensitive_chat,
             LlmTask::Agent => &self.agent,
             LlmTask::Embed => self.embed.as_slice(),
             LlmTask::Transcribe => &self.transcribe,
@@ -289,6 +296,7 @@ impl TaskRoutes {
                 self.embed = routes.into_iter().next();
             }
             LlmTask::Chat => self.chat = routes,
+            LlmTask::SensitiveChat => self.sensitive_chat = routes,
             LlmTask::Agent => self.agent = routes,
             LlmTask::Transcribe => self.transcribe = routes,
         }

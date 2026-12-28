@@ -1478,7 +1478,7 @@ impl MemoryStore {
         let mut stored_entries: BTreeMap<String, StoredSearchRow> = BTreeMap::new();
         let mut rows = connection
             .query(
-                "SELECT entry_id, slug, entry_type, is_entity, title, status, stale_after, body, token_count
+                "SELECT entry_id, slug, entry_type, is_entity, title, status, sensitive, stale_after, body, token_count
                  FROM entries",
                 (),
             )
@@ -1489,8 +1489,8 @@ impl MemoryStore {
                 .get::<Option<String>>(1)?
                 .map(|raw| EntrySlug::new(&raw))
                 .transpose()?;
-            let stale_after_raw: Option<String> = row.get(6)?;
-            let token_count: i64 = row.get(8)?;
+            let stale_after_raw: Option<String> = row.get(7)?;
+            let token_count: i64 = row.get(9)?;
             stored_entries.insert(
                 id_text,
                 StoredSearchRow {
@@ -1499,10 +1499,11 @@ impl MemoryStore {
                     is_entity: row.get::<i64>(3)? != 0,
                     title: row.get(4)?,
                     status: row.get(5)?,
+                    sensitive: row.get::<i64>(6)? != 0,
                     stale_after: stale_after_raw
                         .as_deref()
                         .and_then(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()),
-                    body: row.get(7)?,
+                    body: row.get(8)?,
                     token_count: token_count.max(1) as usize,
                 },
             );
@@ -1574,6 +1575,7 @@ impl MemoryStore {
                 is_entity: entry_row.is_entity,
                 title: entry_row.title,
                 status: entry_row.status,
+                sensitive: entry_row.sensitive,
                 stale_after: entry_row.stale_after,
                 snippet: build_snippet(&entry_row.body, SNIPPET_MAX_CHARS),
                 score: breakdown.final_score,
@@ -1589,6 +1591,62 @@ impl MemoryStore {
         });
         hits.truncate(query.limit);
         Ok(hits)
+    }
+
+    /// Lists non-archived entries whose effective date (`fields.date` if present,
+    /// otherwise `created_at` date) falls within `[from_date, to_date]`.
+    pub async fn list_entries_in_date_range(
+        &self,
+        from_date: NaiveDate,
+        to_date: NaiveDate,
+        limit: usize,
+    ) -> Result<Vec<EntryRecord>, StoreError> {
+        if limit == 0 || from_date > to_date {
+            return Ok(Vec::new());
+        }
+        let from_str = from_date.format("%Y-%m-%d").to_string();
+        let to_str = to_date.format("%Y-%m-%d").to_string();
+        let connection = self.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT entry_id
+                 FROM entries
+                 WHERE status != 'archived'
+                   AND COALESCE(
+                       CASE
+                           WHEN json_valid(fields_json) AND json_type(fields_json, '$.date') = 'text'
+                           THEN substr(json_extract(fields_json, '$.date'), 1, 10)
+                           ELSE NULL
+                       END,
+                       substr(created_at, 1, 10)
+                   ) BETWEEN ?1 AND ?2
+                 ORDER BY COALESCE(
+                       CASE
+                           WHEN json_valid(fields_json) AND json_type(fields_json, '$.date') = 'text'
+                           THEN substr(json_extract(fields_json, '$.date'), 1, 10)
+                           ELSE NULL
+                       END,
+                       substr(created_at, 1, 10)
+                   ) ASC, created_at ASC
+                 LIMIT ?3",
+                [
+                    Value::Text(from_str),
+                    Value::Text(to_str),
+                    Value::Integer(limit as i64),
+                ],
+            )
+            .await?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await? {
+            ids.push(EntryId::new(&row.get::<String>(0)?)?);
+        }
+        drop(rows);
+
+        let mut records = Vec::with_capacity(ids.len());
+        for entry_id in ids {
+            records.push(Self::fetch_entry_locked(&connection, &entry_id).await?);
+        }
+        Ok(records)
     }
 
     pub async fn graph(&self, options: GraphQueryOptions) -> Result<MemoryGraph, StoreError> {
@@ -2226,6 +2284,7 @@ struct StoredSearchRow {
     is_entity: bool,
     title: String,
     status: String,
+    sensitive: bool,
     stale_after: Option<NaiveDate>,
     body: String,
     token_count: usize,

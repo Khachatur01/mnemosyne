@@ -27,6 +27,7 @@ static DESCRIPTOR: AdapterDescriptor = AdapterDescriptor {
     default_base_url: None,
     api_key: Requirement::Optional,
     networked: true,
+    self_hosted_capable: true,
     max_output_tokens: true,
     reasoning_effort: true,
     dimensions: true,
