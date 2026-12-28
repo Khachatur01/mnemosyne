@@ -9,7 +9,7 @@ use axum::routing::post;
 use chrono::NaiveDate;
 use mnemosyne_core::{
     ChangeOp, ChangeSetId, ClarificationResponse, EntryId, EntryTypeName, FieldName, Line,
-    ProviderName,
+    ProviderName, TriggerId,
 };
 use mnemosyne_tables::{AlterTableOp, ColumnName, QuerySpec, RowId, TableSlug};
 use serde::Deserialize;
@@ -18,13 +18,14 @@ use serde_json::{Value, json};
 
 use crate::admin::{AdminAction, HistoryQueryParams};
 use crate::api_types::{
-    AlterTableRequest, ArchiveRowQuery, AttachmentParams, AttachmentUploadResponse, CaptureRequest,
-    CommitChangeSetRequest, ConverseRequest, CreateEntryRequest, CreateTableRequest,
-    DeleteEntryQuery, EntityHistoryQuery, IngestRequest, InsertRowRequest, ListChangeSetsQuery,
-    ListTablesQuery, MergeEntitiesRequest, NotificationPreferenceUpdate, Patch,
-    RejectChangeSetRequest, RemindersQueryParams, ResolveChangeSetRequest, ResolveEntityQuery,
-    SearchRequest, SetReminderRequest, SnoozeRequest, UpcomingQuery, UpdateEntryRequest,
-    UpdateRowRequest,
+    AlterTableRequest, ArchiveRowQuery, AttachmentParams, AttachmentUploadResponse, BriefingQuery,
+    CaptureRequest, CommitChangeSetRequest, ConverseRequest, CreateEntryRequest,
+    CreateTableRequest, CreateTriggerRequest, DeleteEntryQuery, EntityHistoryQuery, IngestRequest,
+    InsertRowRequest, ListChangeSetsQuery, ListTablesQuery, ListTriggersQuery,
+    MergeEntitiesRequest, NotificationPreferenceUpdate, Patch, RejectChangeSetRequest,
+    RemindersQueryParams, ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest,
+    SetReminderRequest, SnoozeRequest, SnoozeTriggerFields, SnoozeTriggerRequest, UpcomingQuery,
+    UpdateEntryRequest, UpdateRowRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
@@ -881,6 +882,64 @@ async fn handle_tool_call(
             let done_at = service.reminder_done(raw_token, &args.event_id).await?;
             Ok(json!({ "event_id": args.event_id, "done_at": done_at }))
         }
+        "create_trigger" => {
+            let request: CreateTriggerRequest = body("create_trigger", parsed.arguments)?;
+            let trigger = service.create_trigger(raw_token, request).await?;
+            Ok(serde_json::to_value(trigger).expect("serializable Trigger"))
+        }
+        "list_triggers" => {
+            let query: ListTriggersQuery = body("list_triggers", parsed.arguments)?;
+            let response = service.list_triggers(raw_token, query).await?;
+            Ok(serde_json::to_value(response).expect("serializable ListTriggersResponse"))
+        }
+        "get_trigger" | "done_trigger" | "dismiss_trigger" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct TriggerIdArgs {
+                trigger_id: TriggerId,
+            }
+            let args: TriggerIdArgs = body(&parsed.name, parsed.arguments)?;
+            match parsed.name.as_str() {
+                "get_trigger" => {
+                    let view = service.get_trigger(raw_token, &args.trigger_id).await?;
+                    Ok(serde_json::to_value(view).expect("serializable TriggerDetailView"))
+                }
+                "done_trigger" => {
+                    let trigger = service.done_trigger(raw_token, &args.trigger_id).await?;
+                    Ok(serde_json::to_value(trigger).expect("serializable Trigger"))
+                }
+                _ => {
+                    let trigger = service.dismiss_trigger(raw_token, &args.trigger_id).await?;
+                    Ok(serde_json::to_value(trigger).expect("serializable Trigger"))
+                }
+            }
+        }
+        "snooze_trigger" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SnoozeTriggerArgs {
+                trigger_id: TriggerId,
+                #[serde(default)]
+                until: Option<chrono::DateTime<chrono::Utc>>,
+                #[serde(default, rename = "in")]
+                in_: Option<crate::api_types::WaitFor>,
+            }
+            let args: SnoozeTriggerArgs = body("snooze_trigger", parsed.arguments)?;
+            let request = SnoozeTriggerRequest::try_from(SnoozeTriggerFields {
+                until: args.until,
+                in_: args.in_,
+            })
+            .map_err(McpCallFailure::InvalidParams)?;
+            let trigger = service
+                .snooze_trigger(raw_token, &args.trigger_id, request)
+                .await?;
+            Ok(serde_json::to_value(trigger).expect("serializable Trigger"))
+        }
+        "get_briefing" => {
+            let query: BriefingQuery = body("get_briefing", parsed.arguments)?;
+            let report = service.get_briefing(raw_token, query).await?;
+            Ok(serde_json::to_value(report).expect("serializable BriefingReport"))
+        }
         "admin_overview" => {
             let overview = service.admin_overview(raw_token).await?;
             Ok(serde_json::to_value(overview).expect("serializable AdminOverview"))
@@ -1490,6 +1549,89 @@ pub(crate) fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": { "event_id": { "type": "string" } },
                 "required": ["event_id"]
+            }
+        }),
+        json!({
+            "name": "create_trigger",
+            "description": "Create a unified trigger (`once`, `cron`, `deadline`, `data_date_relative`, `data_threshold`, `drift`, or `context`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "condition": { "type": "object" },
+                    "delivery_mode": { "type": "string", "enum": ["push", "digest", "pull_only"] },
+                    "linked_entities": { "type": "array", "items": { "type": "string" } },
+                    "linked_row": { "type": "object" },
+                    "context_entity_id": { "type": "string" },
+                    "channels": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["title", "condition"]
+            }
+        }),
+        json!({
+            "name": "list_triggers",
+            "description": "List unified triggers, optionally filtered by state, condition_kind, or context_entity_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "state": { "type": "string", "enum": ["armed", "fired", "snoozed", "done", "dismissed"] },
+                    "condition_kind": { "type": "string", "enum": ["once", "cron", "deadline", "data_date_relative", "data_threshold", "drift", "context"] },
+                    "context_entity_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
+                }
+            }
+        }),
+        json!({
+            "name": "get_trigger",
+            "description": "Get a unified trigger by `trg_<ulid>` along with its attention events and delivery attempts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "trigger_id": { "type": "string" } },
+                "required": ["trigger_id"]
+            }
+        }),
+        json!({
+            "name": "done_trigger",
+            "description": "Mark a unified trigger done (`trg_<ulid>`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "trigger_id": { "type": "string" } },
+                "required": ["trigger_id"]
+            }
+        }),
+        json!({
+            "name": "snooze_trigger",
+            "description": "Snooze a unified trigger until `until` (RFC3339) or for `in` (e.g. `10m`, `2d`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "trigger_id": { "type": "string" },
+                    "until": { "type": "string", "format": "date-time" },
+                    "in": { "type": "string" }
+                },
+                "required": ["trigger_id"]
+            }
+        }),
+        json!({
+            "name": "dismiss_trigger",
+            "description": "Dismiss a unified trigger (`trg_<ulid>`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "trigger_id": { "type": "string" } },
+                "required": ["trigger_id"]
+            }
+        }),
+        json!({
+            "name": "get_briefing",
+            "description": "Get an attention briefing: due/overdue push & digest triggers, context pull-only triggers, drift warnings, and stale entries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity_id": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["today", "week", "context"], "default": "today" }
+                }
             }
         }),
         json!({

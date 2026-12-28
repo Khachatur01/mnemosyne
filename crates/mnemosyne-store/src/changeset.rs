@@ -5,8 +5,10 @@ use mnemosyne_core::{
     ChangeOp, ChangeSet, ChangeSetId, ChangeSetStatus, ClarificationQuestion, ColumnName,
     EntityTarget, EntryAliasSnapshot, EntryEmbeddingSnapshot, EntryId, EntryLinkSnapshot,
     EntrySnapshot, EntryTermSnapshot, EntryTypeCatalog, FieldHistorySnapshot, FieldName,
-    LifecycleStatus, Line, RowId, RowSnapshot, RowTarget, TempRef, UndoLog, UndoRecord,
+    LifecycleStatus, Line, LinkedRowRef, RowId, RowSnapshot, RowTarget, TempRef, UndoLog,
+    UndoRecord,
 };
+use mnemosyne_notify::{NewTrigger, Trigger, TriggerCondition};
 use mnemosyne_okf::{extract_links, rewrite_links};
 use mnemosyne_tables::{CellValue, ColumnType, RowStatus, TableRow, TableSchema, TableSlug};
 use serde::{Deserialize, Serialize};
@@ -241,7 +243,9 @@ impl MemoryStore {
                     UndoRecord::InsertedRow { table, after } => {
                         created_rows.insert((table.clone(), after.row_id.clone()));
                     }
-                    UndoRecord::UpdatedEntry { .. } | UndoRecord::UpdatedRow { .. } => {}
+                    UndoRecord::UpdatedEntry { .. }
+                    | UndoRecord::UpdatedRow { .. }
+                    | UndoRecord::CreatedTrigger { .. } => {}
                 }
             }
 
@@ -376,6 +380,31 @@ impl MemoryStore {
                         }
                         let restored = row_from_snapshot(&table_rec.schema, before)?;
                         Self::write_row_state_locked(&connection, &table_rec.schema, &restored)
+                            .await?;
+                    }
+                    UndoRecord::CreatedTrigger {
+                        trigger_id,
+                        after_json,
+                    } => {
+                        let current = Self::fetch_trigger_locked(&connection, trigger_id)
+                            .await
+                            .map_err(|err| match err {
+                                StoreError::NotFound(_) => StoreError::Conflict(format!(
+                                    "trigger `{trigger_id}` was deleted after changeset `{id}` was applied"
+                                )),
+                                other => other,
+                            })?;
+                        let expected: Trigger = serde_json::from_value(after_json.clone())?;
+                        if current != expected {
+                            return Err(StoreError::Conflict(format!(
+                                "trigger `{trigger_id}` was modified after changeset `{id}` was applied"
+                            )));
+                        }
+                        connection
+                            .execute(
+                                "DELETE FROM triggers WHERE trigger_id = ?1",
+                                [Value::Text(trigger_id.as_str().to_owned())],
+                            )
                             .await?;
                     }
                 }
@@ -872,10 +901,66 @@ impl MemoryStore {
                         after: snapshot_from_row(&updated),
                     });
                 }
-                ChangeOp::CreateTrigger { .. } => {
-                    return Err(StoreError::InvalidInput(
-                        "CreateTrigger operations are scheduled for Milestone M4".to_owned(),
-                    ));
+                ChangeOp::CreateTrigger {
+                    title,
+                    body,
+                    condition,
+                    delivery_mode,
+                    linked_entities,
+                    linked_row,
+                    context_entity,
+                    quotes: _,
+                } => {
+                    let mut resolved_linked_entities = Vec::with_capacity(linked_entities.len());
+                    for target in linked_entities {
+                        let eid = resolve_entity_target(target, &entity_temp_map)?;
+                        if !resolved_linked_entities.contains(&eid) {
+                            resolved_linked_entities.push(eid);
+                        }
+                    }
+                    let resolved_context = context_entity
+                        .as_ref()
+                        .map(|target| resolve_entity_target(target, &entity_temp_map))
+                        .transpose()?;
+                    let resolved_linked_row = match linked_row {
+                        Some(lr) => {
+                            let row_id = resolve_row_target(&lr.table, &lr.row_id, &row_temp_map)?;
+                            Some(LinkedRowRef {
+                                table: lr.table.clone(),
+                                row_id,
+                            })
+                        }
+                        None => None,
+                    };
+
+                    let resolved_cond_json = resolve_trigger_condition_temp_refs(
+                        condition,
+                        &entity_temp_map,
+                        &row_temp_map,
+                    )?;
+                    let parsed_condition: TriggerCondition =
+                        serde_json::from_value(resolved_cond_json).map_err(|error| {
+                            StoreError::InvalidInput(format!("invalid trigger condition: {error}"))
+                        })?;
+
+                    let now_trigger = truncate_to_seconds(Utc::now());
+                    let new_trigger = NewTrigger {
+                        title: title.to_string(),
+                        body: body.clone(),
+                        condition: parsed_condition,
+                        delivery_mode: *delivery_mode,
+                        linked_entities: resolved_linked_entities,
+                        linked_row: resolved_linked_row,
+                        context_entity_id: resolved_context,
+                        channels: BTreeSet::new(),
+                    };
+                    let created =
+                        Self::create_trigger_locked(connection, new_trigger, now_trigger).await?;
+                    let after_json = serde_json::to_value(&created)?;
+                    undo_records.push(UndoRecord::CreatedTrigger {
+                        trigger_id: created.trigger_id,
+                        after_json,
+                    });
                 }
             }
         }
@@ -1211,6 +1296,125 @@ fn resolve_entity_target(
             "unresolved entity mention `{mention}`"
         ))),
     }
+}
+
+fn resolve_row_target(
+    expected_table: &TableSlug,
+    target: &RowTarget,
+    row_temp_map: &BTreeMap<TempRef, (TableSlug, RowId)>,
+) -> Result<RowId, StoreError> {
+    match target {
+        RowTarget::Row(id) => Ok(id.clone()),
+        RowTarget::Temp(tref) => {
+            let (actual_table, id) = row_temp_map.get(tref).ok_or_else(|| {
+                StoreError::InvalidInput(format!("unresolved row temp_ref `{tref}`"))
+            })?;
+            if actual_table != expected_table {
+                return Err(StoreError::InvalidInput(format!(
+                    "temp_ref `{tref}` belongs to table `{actual_table}`, not `{expected_table}`"
+                )));
+            }
+            Ok(id.clone())
+        }
+    }
+}
+
+fn resolve_trigger_condition_temp_refs(
+    condition: &JsonValue,
+    entity_temp_map: &BTreeMap<TempRef, EntryId>,
+    row_temp_map: &BTreeMap<TempRef, (TableSlug, RowId)>,
+) -> Result<JsonValue, StoreError> {
+    let mut out = condition.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return Ok(out);
+    };
+    let kind = obj.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+    match kind {
+        "data_date_relative" => {
+            let table_slug = obj
+                .get("table")
+                .and_then(JsonValue::as_str)
+                .map(TableSlug::new)
+                .transpose()?;
+            if let Some(raw_row_id) = obj.get("row_id").and_then(JsonValue::as_str)
+                && raw_row_id.trim().starts_with('$')
+            {
+                let tref = TempRef::new(raw_row_id.trim())?;
+                let (actual_table, resolved_row_id) = row_temp_map.get(&tref).ok_or_else(|| {
+                    StoreError::InvalidInput(format!(
+                        "data_date_relative.row_id references unresolved temp_ref `{tref}`"
+                    ))
+                })?;
+                if let Some(expected_table) = table_slug
+                    && actual_table != &expected_table
+                {
+                    return Err(StoreError::InvalidInput(format!(
+                        "temp_ref `{tref}` belongs to table `{actual_table}`, not `{expected_table}`"
+                    )));
+                }
+                obj.insert(
+                    "row_id".to_owned(),
+                    JsonValue::String(resolved_row_id.as_str().to_owned()),
+                );
+            }
+        }
+        "context" | "drift" => {
+            if let Some(raw_eid) = obj.get("entity_id").and_then(JsonValue::as_str)
+                && raw_eid.trim().starts_with('$')
+            {
+                let tref = TempRef::new(raw_eid.trim())?;
+                let entry_id = entity_temp_map.get(&tref).ok_or_else(|| {
+                    StoreError::InvalidInput(format!(
+                        "{kind}.entity_id references unresolved temp_ref `{tref}`"
+                    ))
+                })?;
+                obj.insert(
+                    "entity_id".to_owned(),
+                    JsonValue::String(entry_id.as_str().to_owned()),
+                );
+            }
+        }
+        "data_threshold" => {
+            if let Some(query_val) = obj.get_mut("query") {
+                substitute_all_temp_refs_in_json(query_val, entity_temp_map, row_temp_map)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+fn substitute_all_temp_refs_in_json(
+    value: &mut JsonValue,
+    entity_temp_map: &BTreeMap<TempRef, EntryId>,
+    row_temp_map: &BTreeMap<TempRef, (TableSlug, RowId)>,
+) -> Result<(), StoreError> {
+    match value {
+        JsonValue::String(text) if text.trim().starts_with('$') => {
+            let tref = TempRef::new(text.trim())?;
+            if let Some(entry_id) = entity_temp_map.get(&tref) {
+                *text = entry_id.as_str().to_owned();
+            } else if let Some((_, row_id)) = row_temp_map.get(&tref) {
+                *text = row_id.as_str().to_owned();
+            } else {
+                return Err(StoreError::InvalidInput(format!(
+                    "unresolved temp_ref `{tref}`"
+                )));
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                substitute_all_temp_refs_in_json(item, entity_temp_map, row_temp_map)?;
+            }
+        }
+        JsonValue::Object(map) => {
+            for val in map.values_mut() {
+                substitute_all_temp_refs_in_json(val, entity_temp_map, row_temp_map)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn rewrite_temp_links(

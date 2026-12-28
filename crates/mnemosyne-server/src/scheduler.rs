@@ -15,9 +15,7 @@ pub async fn run_reminder_scheduler(service: Arc<MnemosyneService>) {
     let mut revisions = service.watch_revisions();
     let mut next_wake = None;
     loop {
-        let Some(period) = service.reminder_tick_period() else {
-            return;
-        };
+        let period = service.trigger_tick_period();
         let until_due = next_wake.map(|wake: chrono::DateTime<Utc>| {
             (wake - Utc::now()).to_std().unwrap_or(Duration::ZERO)
         });
@@ -32,23 +30,46 @@ pub async fn run_reminder_scheduler(service: Arc<MnemosyneService>) {
                 continue;
             }
         }
-        match service.run_reminder_tick(Utc::now()).await {
-            Ok(report) => {
-                next_wake = report.next_wake;
-                let delivery = &report.delivery;
-                if report.new_reminders + delivery.delivered + delivery.failed + delivery.abandoned
-                    > 0
-                {
-                    eprintln!(
-                        "reminders: {new} new, {delivered} delivered, {failed} failed, {abandoned} abandoned",
-                        new = report.new_reminders,
-                        delivered = delivery.delivered,
-                        failed = delivery.failed,
-                        abandoned = delivery.abandoned,
-                    );
+        let now = Utc::now();
+        if service.reminder_tick_period().is_some() {
+            match service.run_reminder_tick(now).await {
+                Ok(report) => {
+                    next_wake = report.next_wake;
+                    let delivery = &report.delivery;
+                    if report.new_reminders
+                        + delivery.delivered
+                        + delivery.failed
+                        + delivery.abandoned
+                        > 0
+                    {
+                        eprintln!(
+                            "reminders/triggers: {new} new, {delivered} delivered, {failed} failed, {abandoned} abandoned",
+                            new = report.new_reminders,
+                            delivered = delivery.delivered,
+                            failed = delivery.failed,
+                            abandoned = delivery.abandoned,
+                        );
+                    }
                 }
+                Err(error) => eprintln!("reminder scheduler: {error}"),
             }
-            Err(error) => eprintln!("reminder scheduler: {error}"),
+        } else {
+            match service.run_trigger_tick(now).await {
+                Ok(report) => {
+                    next_wake = report.next_wake;
+                    if report.fired_events + report.delivered + report.failed + report.abandoned > 0
+                    {
+                        eprintln!(
+                            "triggers: {fired} fired, {delivered} delivered, {failed} failed, {abandoned} abandoned",
+                            fired = report.fired_events,
+                            delivered = report.delivered,
+                            failed = report.failed,
+                            abandoned = report.abandoned,
+                        );
+                    }
+                }
+                Err(error) => eprintln!("trigger scheduler: {error}"),
+            }
         }
     }
 }

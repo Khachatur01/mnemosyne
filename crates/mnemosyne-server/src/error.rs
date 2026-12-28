@@ -92,7 +92,9 @@ impl From<LlmError> for ServerError {
 impl From<NotifyError> for ServerError {
     fn from(error: NotifyError) -> Self {
         match error {
-            NotifyError::InvalidPreference(reason) => Self::BadRequest(reason),
+            NotifyError::InvalidPreference(reason) | NotifyError::InvalidTrigger(reason) => {
+                Self::BadRequest(reason)
+            }
             NotifyError::Config(reason) => Self::Config(reason),
             other => Self::Notify(other),
         }
@@ -127,7 +129,12 @@ impl ServerError {
             | Self::Lifecycle(_)
             | Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             Self::Store(
-                StoreError::InvalidInput(_) | StoreError::Core(_) | StoreError::Table(_),
+                StoreError::InvalidInput(_)
+                | StoreError::Core(_)
+                | StoreError::Table(_)
+                | StoreError::Notify(
+                    NotifyError::InvalidPreference(_) | NotifyError::InvalidTrigger(_),
+                ),
             )
             | Self::BadRequest(_)
             | Self::Okf(_) => (StatusCode::BAD_REQUEST, "bad_request"),
@@ -151,7 +158,12 @@ impl ServerError {
             | Self::Lifecycle(_)
             | Self::Conflict(_) => -32009,
             Self::Store(
-                StoreError::InvalidInput(_) | StoreError::Core(_) | StoreError::Table(_),
+                StoreError::InvalidInput(_)
+                | StoreError::Core(_)
+                | StoreError::Table(_)
+                | StoreError::Notify(
+                    NotifyError::InvalidPreference(_) | NotifyError::InvalidTrigger(_),
+                ),
             )
             | Self::BadRequest(_)
             | Self::Okf(_)

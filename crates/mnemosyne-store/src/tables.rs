@@ -796,6 +796,13 @@ impl MemoryStore {
 
         Self::sync_row_table_refs_locked(connection, schema, &row.row_id, row.status, &row.cells)
             .await?;
+        Self::recompute_date_relative_triggers_locked(
+            connection,
+            &schema.slug,
+            row,
+            row.updated_at,
+        )
+        .await?;
         Ok(())
     }
 
@@ -858,6 +865,8 @@ impl MemoryStore {
                             ],
                         )
                         .await?;
+                    Self::clear_date_relative_triggers_for_row_locked(&connection, slug, row_id, now)
+                        .await?;
                 }
                 return Ok(ArchiveRowReport {
                     table_slug: slug.clone(),
@@ -890,6 +899,8 @@ impl MemoryStore {
             connection
                 .execute(&delete_sql, [Value::Text(row_id.as_str().to_owned())])
                 .await?;
+            Self::clear_date_relative_triggers_for_row_locked(&connection, slug, row_id, now)
+                .await?;
 
             Ok(ArchiveRowReport {
                 table_slug: slug.clone(),
@@ -903,7 +914,14 @@ impl MemoryStore {
 
     pub async fn query_tables(&self, spec: QuerySpec) -> Result<TableQueryResult, StoreError> {
         let connection = self.connection.lock().await;
-        let records = Self::load_all_table_records_locked(&connection).await?;
+        Self::query_tables_locked(&connection, &spec).await
+    }
+
+    pub(crate) async fn query_tables_locked(
+        connection: &Connection,
+        spec: &QuerySpec,
+    ) -> Result<TableQueryResult, StoreError> {
+        let records = Self::load_all_table_records_locked(connection).await?;
         let catalog = TableCatalog::new(records.into_iter().map(|record| record.schema));
         let compiled = spec.compile(&catalog)?;
 
@@ -1016,7 +1034,7 @@ impl MemoryStore {
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    async fn load_all_table_records_locked(
+    pub(crate) async fn load_all_table_records_locked(
         connection: &Connection,
     ) -> Result<Vec<TableRecord>, StoreError> {
         let mut rows = connection

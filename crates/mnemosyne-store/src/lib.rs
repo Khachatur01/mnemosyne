@@ -10,6 +10,7 @@ mod ranking;
 mod raw_archive;
 mod tables;
 mod tokenizer;
+mod triggers;
 
 pub use attachments::{AttachmentMeta, AttachmentStore};
 pub use changeset::new_changeset_id;
@@ -27,3 +28,7 @@ pub use ranking::{ScoreBreakdown, cosine_similarity};
 pub use raw_archive::{RawArchive, RawContentId, RawMetadata, RawStoreOutcome};
 pub use tables::new_row_id;
 pub use tokenizer::{build_snippet, tokenize};
+pub use triggers::{
+    NewDeliveryAttempt, PendingDigestBatch, PendingPushDelivery, PendingTriggerDeliveries,
+    TriggerEvaluationReport, new_trigger_id,
+};

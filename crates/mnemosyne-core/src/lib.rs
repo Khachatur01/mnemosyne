@@ -5,18 +5,20 @@ mod checked;
 mod claim;
 mod entry_types;
 mod lifecycle;
+mod trigger;
 
 pub use changeset::{
     ChangeOp, ChangeSet, ChangeSetStatus, ClarificationAnswer, ClarificationKind,
     ClarificationOption, ClarificationQuestion, ClarificationResponse, EntityTarget,
     EntryAliasSnapshot, EntryEmbeddingSnapshot, EntryLinkSnapshot, EntrySnapshot,
-    EntryTermSnapshot, FieldHistorySnapshot, RowSnapshot, RowTarget, UndoLog, UndoRecord,
+    EntryTermSnapshot, FieldHistorySnapshot, LinkedRowTarget, RowSnapshot, RowTarget, UndoLog,
+    UndoRecord,
 };
 pub use checked::{
     AttachmentRef, ChangeSetId, ChannelName, CheckedValueError, ColumnName, EmailAddress,
     EntityAlias, EntryId, EntrySlug, EntryTypeName, FieldName, FolderName, Fraction, HttpUrl, Line,
-    ProviderName, RowId, TableSlug, TempRef, Text, encode_ulid_26, is_sqlite_reserved_keyword,
-    normalize_alias, normalize_ulid_26,
+    ProviderName, RowId, TableSlug, TempRef, Text, TriggerId, encode_ulid_26,
+    is_sqlite_reserved_keyword, normalize_alias, normalize_ulid_26,
 };
 pub use claim::{ClaimAttribution, UnknownClaimAttribution};
 pub use entry_types::{
@@ -24,3 +26,7 @@ pub use entry_types::{
     TrackedFieldSpec, seed_types,
 };
 pub use lifecycle::{LifecycleError, LifecycleStatus};
+pub use trigger::{
+    ContextKind, DeliveryMode, LinkedRowRef, ThresholdOp, TriggerConditionKind, TriggerState,
+    TriggerStateFilter,
+};

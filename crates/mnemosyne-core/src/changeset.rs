@@ -13,10 +13,11 @@ use serde_json::Value;
 
 use crate::checked::{
     ChangeSetId, ColumnName, EntityAlias, EntryId, EntrySlug, EntryTypeName, FieldName, Line,
-    RowId, TableSlug, TempRef,
+    RowId, TableSlug, TempRef, TriggerId,
 };
 use crate::claim::ClaimAttribution;
 use crate::lifecycle::LifecycleStatus;
+use crate::trigger::DeliveryMode;
 
 /// Lifecycle state of a capture [`ChangeSet`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -174,6 +175,14 @@ impl From<RowTarget> for String {
     }
 }
 
+/// Row target attached to a [`ChangeOp::CreateTrigger`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedRowTarget {
+    pub table: TableSlug,
+    pub row_id: RowTarget,
+}
+
 fn default_attribution() -> ClaimAttribution {
     ClaimAttribution::StatedByOwner
 }
@@ -280,12 +289,19 @@ pub enum ChangeOp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         quotes: Vec<String>,
     },
-    /// Placeholder variant wired to the unified Trigger engine in M4.
+    /// Create a unified trigger (`Once`, `Cron`, `Deadline`, `DataDateRelative`,
+    /// `DataThreshold`, `Drift`, or `Context`) atomically inside the `ChangeSet`.
     CreateTrigger {
         title: Line,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<String>,
         condition: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_mode: Option<DeliveryMode>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        linked_entities: Vec<EntityTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked_row: Option<LinkedRowTarget>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_entity: Option<EntityTarget>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -466,6 +482,10 @@ pub enum UndoRecord {
         row_id: RowId,
         before: RowSnapshot,
         after: RowSnapshot,
+    },
+    CreatedTrigger {
+        trigger_id: TriggerId,
+        after_json: Value,
     },
 }
 

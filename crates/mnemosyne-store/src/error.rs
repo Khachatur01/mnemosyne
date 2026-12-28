@@ -26,6 +26,9 @@ pub enum StoreError {
     #[error(transparent)]
     Table(#[from] TableError),
 
+    #[error(transparent)]
+    Notify(#[from] mnemosyne_notify::NotifyError),
+
     #[error("not found: {0}")]
     NotFound(String),
 

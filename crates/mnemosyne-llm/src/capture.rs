@@ -28,6 +28,7 @@ Each operation in `operations` must be one of:
 - `create_note`: create a knowledge note (decision, preference, concept, event, reference). May list `entity_mentions` (names or `{mention, expected_type, context_hints}`) to link to entities or `$temp_ref`s.
 - `insert_row`: insert a row into a relational table (`table`, `cells`). For `entity_ref` columns, pass either a `$temp_ref` (e.g. `"$new_person_1"`), an `ent_...` ID if known, or the entity's name/mention (plus `context_hints` or `entity_mentions`). For `money`, pass a number or `{"amount": ..., "currency": "USD"}`. For `date`, pass `YYYY-MM-DD`.
 - `update_row`: update an existing table row by `row_id`.
+- `create_trigger`: create a unified trigger (`once`, `cron`, `deadline`, `data_date_relative`, `data_threshold`, `drift`, or `context`) with `title`, `condition`, optional `body`, `delivery_mode`, `linked_entities`, `linked_row`, and `context_entity`.
 
 Rules:
 - Copy 1 to 3 verbatim `quotes` character for character from the source supporting each operation. Never paraphrase: operations without verbatim quotes in the source are discarded.
@@ -196,6 +197,26 @@ pub enum CaptureCandidateOp {
         #[serde(default)]
         confidence: Option<f64>,
     },
+    CreateTrigger {
+        title: String,
+        #[serde(default)]
+        body: Option<String>,
+        condition: Value,
+        #[serde(default)]
+        delivery_mode: Option<String>,
+        #[serde(default)]
+        linked_entities: Vec<CaptureEntityMention>,
+        #[serde(default)]
+        linked_row: Option<Value>,
+        #[serde(default)]
+        context_entity: Option<CaptureEntityMention>,
+        #[serde(default)]
+        context_hints: Vec<String>,
+        #[serde(default)]
+        quotes: Vec<String>,
+        #[serde(default)]
+        confidence: Option<f64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -316,7 +337,7 @@ fn capture_schema() -> Value {
                     "properties": {
                         "op": {
                             "type": "string",
-                            "enum": ["create_entity", "update_entity", "create_note", "insert_row", "update_row"]
+                            "enum": ["create_entity", "update_entity", "create_note", "insert_row", "update_row", "create_trigger"]
                         },
                         "attribution": { "type": "string", "enum": ATTRIBUTIONS },
                         "quotes": { "type": "array", "items": { "type": "string" } }

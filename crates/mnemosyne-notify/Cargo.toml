@@ -8,6 +8,7 @@ version.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 mnemosyne-core.workspace = true
+mnemosyne-tables.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

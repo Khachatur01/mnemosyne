@@ -6,8 +6,10 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
+chrono-tz.workspace = true
 getrandom.workspace = true
 mnemosyne-core.workspace = true
+mnemosyne-notify.workspace = true
 mnemosyne-okf.workspace = true
 mnemosyne-tables.workspace = true
 serde.workspace = true

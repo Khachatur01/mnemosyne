@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, NaiveDate, Utc};
 use mnemosyne_core::{
     AttachmentRef, ChangeOp, ChangeSet, ChangeSetStatus, ChannelName, ClaimAttribution,
-    ClarificationResponse, EntityAlias, EntryId, EntrySlug, EntryType, EntryTypeName, FieldName,
-    LifecycleStatus, Line, Text,
+    ClarificationResponse, DeliveryMode, EntityAlias, EntryId, EntrySlug, EntryType, EntryTypeName,
+    FieldName, LifecycleStatus, Line, LinkedRowRef, Text, TriggerConditionKind, TriggerStateFilter,
 };
 use mnemosyne_ingest::{IngestReport, SourceFormat};
 use mnemosyne_notify::{
-    CronSchedule, DeliveryTime, LeadDays, NotificationPreference, ReminderRecord,
+    AttentionEventRecord, BriefingScope, CronSchedule, DeliveryTime, LeadDays,
+    NotificationPreference, ReminderRecord, Trigger, TriggerCondition,
 };
 use mnemosyne_store::{
     ArchiveRowMode, AttachmentMeta, BacklinkView, EntryLinkView, EntryRecord, FieldHistoryRecord,
@@ -1261,4 +1262,173 @@ pub struct CommitChangeSetRequest {
 pub struct RejectChangeSetRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<Line>,
+}
+
+// ---------------------------------------------------------------------------
+// Unified Triggers & Attention (M4)
+
+const MAX_TRIGGER_LINKED_ENTITIES: usize = 64;
+const MAX_TRIGGER_CHANNELS: usize = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "CreateTriggerFields", into = "CreateTriggerFields")]
+pub struct CreateTriggerRequest {
+    fields: CreateTriggerFields,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTriggerFields {
+    pub title: Line,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    pub condition: TriggerCondition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_mode: Option<DeliveryMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_entities: Vec<EntryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_row: Option<LinkedRowRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_entity_id: Option<EntryId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub channels: BTreeSet<ChannelName>,
+}
+
+impl TryFrom<CreateTriggerFields> for CreateTriggerRequest {
+    type Error = String;
+
+    fn try_from(fields: CreateTriggerFields) -> Result<Self, Self::Error> {
+        let mode = fields
+            .delivery_mode
+            .unwrap_or_else(|| fields.condition.default_delivery_mode());
+        fields
+            .condition
+            .validate(mode)
+            .map_err(|error| error.to_string())?;
+        if fields.linked_entities.len() > MAX_TRIGGER_LINKED_ENTITIES {
+            return Err(format!(
+                "at most {MAX_TRIGGER_LINKED_ENTITIES} linked_entities are allowed"
+            ));
+        }
+        if fields.channels.len() > MAX_TRIGGER_CHANNELS {
+            return Err(format!(
+                "at most {MAX_TRIGGER_CHANNELS} channels are allowed"
+            ));
+        }
+        Ok(Self { fields })
+    }
+}
+
+impl From<CreateTriggerRequest> for CreateTriggerFields {
+    fn from(request: CreateTriggerRequest) -> Self {
+        request.fields
+    }
+}
+
+impl CreateTriggerRequest {
+    pub fn into_fields(self) -> CreateTriggerFields {
+        self.fields
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTriggersQuery {
+    #[serde(default)]
+    pub state: Option<TriggerStateFilter>,
+    #[serde(default)]
+    pub condition_kind: Option<TriggerConditionKind>,
+    #[serde(default)]
+    pub context_entity_id: Option<EntryId>,
+    #[serde(default)]
+    pub limit: Option<PageSize>,
+    #[serde(default)]
+    pub offset: Option<PageOffset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListTriggersResponse {
+    pub triggers: Vec<Trigger>,
+    pub page: PageInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriggerDetailView {
+    #[serde(flatten)]
+    pub trigger: Trigger,
+    pub events: Vec<AttentionEventRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnoozeTarget {
+    Until(DateTime<Utc>),
+    In(WaitFor),
+    DefaultWait,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(try_from = "SnoozeTriggerFields", into = "SnoozeTriggerFields")]
+pub struct SnoozeTriggerRequest {
+    target: Option<SnoozeTarget>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnoozeTriggerFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+    #[serde(default, rename = "in", skip_serializing_if = "Option::is_none")]
+    pub in_: Option<WaitFor>,
+}
+
+impl TryFrom<SnoozeTriggerFields> for SnoozeTriggerRequest {
+    type Error = String;
+
+    fn try_from(fields: SnoozeTriggerFields) -> Result<Self, Self::Error> {
+        let target = match (fields.until, fields.in_) {
+            (Some(_), Some(_)) => {
+                return Err("provide either `until` or `in`, not both".to_owned());
+            }
+            (Some(until), None) => Some(SnoozeTarget::Until(until)),
+            (None, Some(wait)) => Some(SnoozeTarget::In(wait)),
+            (None, None) => Some(SnoozeTarget::DefaultWait),
+        };
+        Ok(Self { target })
+    }
+}
+
+impl From<SnoozeTriggerRequest> for SnoozeTriggerFields {
+    fn from(request: SnoozeTriggerRequest) -> Self {
+        match request.target {
+            Some(SnoozeTarget::Until(until)) => Self {
+                until: Some(until),
+                in_: None,
+            },
+            Some(SnoozeTarget::In(wait)) => Self {
+                until: None,
+                in_: Some(wait),
+            },
+            Some(SnoozeTarget::DefaultWait) | None => Self::default(),
+        }
+    }
+}
+
+impl SnoozeTriggerRequest {
+    pub fn resolve_until(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        match self.target {
+            Some(SnoozeTarget::Until(until)) => until,
+            Some(SnoozeTarget::In(wait)) => now + wait.duration(),
+            Some(SnoozeTarget::DefaultWait) | None => now + chrono::Duration::minutes(10),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BriefingQuery {
+    #[serde(default)]
+    pub entity_id: Option<EntryId>,
+    #[serde(default)]
+    pub scope: BriefingScope,
 }

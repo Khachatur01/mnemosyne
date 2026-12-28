@@ -41,6 +41,8 @@ pub enum CheckedValueError {
     InvalidChangeSetId(String),
     #[error("`{0}` is not a valid row id (`row_<26-char-ulid>`)")]
     InvalidRowId(String),
+    #[error("`{0}` is not a valid trigger id (`trg_<26-char-ulid>`)")]
+    InvalidTriggerId(String),
     #[error(
         "invalid table slug `{0}`: must match ^[a-z][a-z0-9_-]{{0,62}}$ (1-63 lowercase ASCII chars, starting with a-z)"
     )]
@@ -370,6 +372,7 @@ const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const ENTRY_ID_PREFIX: &str = "ent_";
 const CHANGESET_ID_PREFIX: &str = "chg_";
 const ROW_ID_PREFIX: &str = "row_";
+const TRIGGER_ID_PREFIX: &str = "trg_";
 const ULID_LEN: usize = 26;
 const MAX_SLUG_LENGTH: usize = 200;
 const MAX_TABLE_IDENT_LEN: usize = 63;
@@ -874,6 +877,73 @@ mod tests {
         for bad in ["", "$", "$1abc", "$New", "$a b", "new_person_1"] {
             assert!(TempRef::new(bad).is_err(), "{bad}");
         }
+
+        let trg = TriggerId::from_parts(1_735_000_000_000, [0x44; 10]);
+        assert!(trg.as_str().starts_with("trg_"));
+        assert_eq!(trg.as_str().len(), 30);
+        assert_eq!(TriggerId::new(trg.as_str()).unwrap(), trg);
+        assert!(TriggerId::new("row_01arz3ndektsv4rrffq69g5fav").is_err());
+    }
+}
+
+/// Stable immutable identifier for a unified trigger (`trg_<26-char-ulid>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TriggerId(String);
+
+impl TriggerId {
+    pub fn new(raw: &str) -> Result<Self, CheckedValueError> {
+        let trimmed = raw.trim();
+        let Some(ulid_part) = trimmed.strip_prefix(TRIGGER_ID_PREFIX) else {
+            return Err(CheckedValueError::InvalidTriggerId(raw.to_owned()));
+        };
+        let Some(normalized) = normalize_ulid_26(ulid_part) else {
+            return Err(CheckedValueError::InvalidTriggerId(raw.to_owned()));
+        };
+        Ok(Self(format!("{TRIGGER_ID_PREFIX}{normalized}")))
+    }
+
+    pub fn from_parts(timestamp_ms: u64, random: [u8; 10]) -> Self {
+        let encoded = encode_ulid_26(timestamp_ms, random);
+        Self(format!("{TRIGGER_ID_PREFIX}{encoded}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TriggerId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for TriggerId {
+    type Err = CheckedValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for TriggerId {
+    type Error = CheckedValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<TriggerId> for String {
+    fn from(id: TriggerId) -> Self {
+        id.0
+    }
+}
+
+impl AsRef<str> for TriggerId {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 

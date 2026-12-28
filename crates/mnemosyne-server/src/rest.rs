@@ -7,7 +7,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use mnemosyne_core::{ChangeSet, ChangeSetId, EntryId, ProviderName};
+use mnemosyne_core::{ChangeSet, ChangeSetId, EntryId, ProviderName, TriggerId};
+use mnemosyne_notify::{BriefingReport, Trigger};
 use mnemosyne_store::ResolveEntityOutcome;
 use mnemosyne_tables::{QuerySpec, RowId, TableSlug};
 use serde::de::DeserializeOwned;
@@ -18,16 +19,18 @@ use crate::admin::{
 };
 use crate::api_types::{
     AlterTableRequest, ArchiveRowQuery, ArchiveRowResponse, AttachmentParams,
-    AttachmentUploadResponse, CaptureRequest, CommitChangeSetRequest, ConverseRequest,
-    ConverseResponse, CreateEntryRequest, CreateTableRequest, DeleteEntryQuery,
-    DeleteEntryResponse, EntityDossierResponse, EntityHistoryQuery, EntityHistoryResponse,
-    EntryView, IngestJobView, IngestJobsQuery, IngestJobsResponse, IngestRequest, InsertRowRequest,
-    ListChangeSetsQuery, ListChangeSetsResponse, ListRemindersResponse, ListTablesQuery,
-    ListTablesResponse, MergeEntitiesRequest, MergeEntitiesResponse, NotificationPreferenceUpdate,
-    NotificationPreferenceView, RejectChangeSetRequest, RemindersQueryParams,
-    ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest, SearchResponse, SessionView,
-    SetReminderRequest, SetReminderView, SnoozeRequest, TableQueryResponse, TableRowView,
-    TableView, UpcomingQuery, UpcomingRemindersResponse, UpdateEntryRequest, UpdateRowRequest,
+    AttachmentUploadResponse, BriefingQuery, CaptureRequest, CommitChangeSetRequest,
+    ConverseRequest, ConverseResponse, CreateEntryRequest, CreateTableRequest,
+    CreateTriggerRequest, DeleteEntryQuery, DeleteEntryResponse, EntityDossierResponse,
+    EntityHistoryQuery, EntityHistoryResponse, EntryView, IngestJobView, IngestJobsQuery,
+    IngestJobsResponse, IngestRequest, InsertRowRequest, ListChangeSetsQuery,
+    ListChangeSetsResponse, ListRemindersResponse, ListTablesQuery, ListTablesResponse,
+    ListTriggersQuery, ListTriggersResponse, MergeEntitiesRequest, MergeEntitiesResponse,
+    NotificationPreferenceUpdate, NotificationPreferenceView, RejectChangeSetRequest,
+    RemindersQueryParams, ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest,
+    SearchResponse, SessionView, SetReminderRequest, SetReminderView, SnoozeRequest,
+    SnoozeTriggerRequest, TableQueryResponse, TableRowView, TableView, TriggerDetailView,
+    UpcomingQuery, UpcomingRemindersResponse, UpdateEntryRequest, UpdateRowRequest,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphOptions, GraphView};
@@ -188,6 +191,21 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
             post(handle_snooze_reminder),
         )
         .route("/v1/reminders/{event_id}/done", post(handle_reminder_done))
+        .route(
+            "/v1/triggers",
+            get(handle_list_triggers).post(handle_create_trigger),
+        )
+        .route("/v1/triggers/{trigger_id}", get(handle_get_trigger))
+        .route("/v1/triggers/{trigger_id}/done", post(handle_done_trigger))
+        .route(
+            "/v1/triggers/{trigger_id}/snooze",
+            post(handle_snooze_trigger),
+        )
+        .route(
+            "/v1/triggers/{trigger_id}/dismiss",
+            post(handle_dismiss_trigger),
+        )
+        .route("/v1/briefing", get(handle_get_briefing))
         .route("/v1/admin", get(handle_admin_overview))
         .route("/v1/admin/actions", post(handle_admin_action))
         .route("/v1/admin/history", get(handle_admin_history))
@@ -754,4 +772,81 @@ async fn handle_revert_changeset(
     let token = extract_bearer_token(&headers);
     let changeset_id = ChangeSetId::new(&raw_changeset_id)?;
     Ok(Json(service.revert_changeset(token, &changeset_id).await?))
+}
+
+async fn handle_create_trigger(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<CreateTriggerRequest>,
+) -> Result<(StatusCode, Json<Trigger>), ServerError> {
+    let token = extract_bearer_token(&headers);
+    let trigger = service.create_trigger(token, request).await?;
+    Ok((StatusCode::CREATED, Json(trigger)))
+}
+
+async fn handle_list_triggers(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiQuery(query): ApiQuery<ListTriggersQuery>,
+) -> Result<Json<ListTriggersResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.list_triggers(token, query).await?))
+}
+
+async fn handle_get_trigger(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_trigger_id): Path<String>,
+) -> Result<Json<TriggerDetailView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let trigger_id = TriggerId::new(&raw_trigger_id)?;
+    Ok(Json(service.get_trigger(token, &trigger_id).await?))
+}
+
+async fn handle_done_trigger(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_trigger_id): Path<String>,
+) -> Result<Json<Trigger>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let trigger_id = TriggerId::new(&raw_trigger_id)?;
+    Ok(Json(service.done_trigger(token, &trigger_id).await?))
+}
+
+async fn handle_snooze_trigger(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_trigger_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Trigger>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let trigger_id = TriggerId::new(&raw_trigger_id)?;
+    let request: SnoozeTriggerRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        SnoozeTriggerRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| ServerError::BadRequest(format!("invalid request body: {error}")))?
+    };
+    Ok(Json(
+        service.snooze_trigger(token, &trigger_id, request).await?,
+    ))
+}
+
+async fn handle_dismiss_trigger(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_trigger_id): Path<String>,
+) -> Result<Json<Trigger>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let trigger_id = TriggerId::new(&raw_trigger_id)?;
+    Ok(Json(service.dismiss_trigger(token, &trigger_id).await?))
+}
+
+async fn handle_get_briefing(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiQuery(query): ApiQuery<BriefingQuery>,
+) -> Result<Json<BriefingReport>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.get_briefing(token, query).await?))
 }

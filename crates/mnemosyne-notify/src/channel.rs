@@ -9,16 +9,24 @@ use serde_json::json;
 
 use crate::error::NotifyError;
 use crate::model::{NotifyFuture, ReminderEvent};
+use crate::trigger::AttentionEvent;
 
 const MAX_ERROR_BODY_CHARS: usize = 500;
 
 /// One way of reaching people (log, webhook, later Telegram). A channel turns
-/// a channel-agnostic [`ReminderEvent`] into its own message and resolves the
-/// recipient address from `event.principal_id` itself.
+/// a channel-agnostic [`ReminderEvent`] or [`AttentionEvent`] into its own
+/// message.
 pub trait DeliveryChannel: Send + Sync {
     fn name(&self) -> &str;
 
     fn deliver<'a>(&'a self, event: &'a ReminderEvent) -> NotifyFuture<'a, ()>;
+
+    fn deliver_attention<'a>(&'a self, event: &'a AttentionEvent) -> NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            let compat = event.to_compat_reminder_event();
+            self.deliver(&compat).await
+        })
+    }
 }
 
 /// Writes each reminder as one line to standard error (the service journal).
@@ -40,6 +48,13 @@ impl DeliveryChannel for LogChannel {
     fn deliver<'a>(&'a self, event: &'a ReminderEvent) -> NotifyFuture<'a, ()> {
         Box::pin(async move {
             eprintln!("reminder: {message}", message = event.message());
+            Ok(())
+        })
+    }
+
+    fn deliver_attention<'a>(&'a self, event: &'a AttentionEvent) -> NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            eprintln!("attention: {message}", message = event.message());
             Ok(())
         })
     }
@@ -89,6 +104,31 @@ impl WebhookChannel {
     }
 }
 
+impl WebhookChannel {
+    async fn post_payload<T: serde::Serialize + Sync>(
+        &self,
+        payload: &T,
+    ) -> Result<(), NotifyError> {
+        let mut request = self.client.post(&self.url).json(payload);
+        if let Some(token) = &self.bearer_token {
+            let header = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| self.failure("bearer token is not a valid header".to_owned()))?;
+            request = request.header(AUTHORIZATION, header);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| self.failure(error.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        let body: String = body.chars().take(MAX_ERROR_BODY_CHARS).collect();
+        Err(self.failure(format!("HTTP {status}: {body}")))
+    }
+}
+
 impl DeliveryChannel for WebhookChannel {
     fn name(&self) -> &str {
         &self.name
@@ -96,26 +136,21 @@ impl DeliveryChannel for WebhookChannel {
 
     fn deliver<'a>(&'a self, event: &'a ReminderEvent) -> NotifyFuture<'a, ()> {
         Box::pin(async move {
-            let mut request = self.client.post(&self.url).json(&json!({
+            self.post_payload(&json!({
                 "event": event,
                 "message": event.message(),
-            }));
-            if let Some(token) = &self.bearer_token {
-                let header = HeaderValue::from_str(&format!("Bearer {token}"))
-                    .map_err(|_| self.failure("bearer token is not a valid header".to_owned()))?;
-                request = request.header(AUTHORIZATION, header);
-            }
-            let response = request
-                .send()
-                .await
-                .map_err(|error| self.failure(error.to_string()))?;
-            let status = response.status();
-            if status.is_success() {
-                return Ok(());
-            }
-            let body = response.text().await.unwrap_or_default();
-            let body: String = body.chars().take(MAX_ERROR_BODY_CHARS).collect();
-            Err(self.failure(format!("HTTP {status}: {body}")))
+            }))
+            .await
+        })
+    }
+
+    fn deliver_attention<'a>(&'a self, event: &'a AttentionEvent) -> NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            self.post_payload(&json!({
+                "event": event,
+                "message": event.message(),
+            }))
+            .await
         })
     }
 }
@@ -124,6 +159,7 @@ impl DeliveryChannel for WebhookChannel {
 pub struct RecordingChannel {
     name: String,
     delivered: Mutex<Vec<ReminderEvent>>,
+    attention_delivered: Mutex<Vec<AttentionEvent>>,
     failures_left: Mutex<u32>,
 }
 
@@ -132,6 +168,7 @@ impl RecordingChannel {
         Self {
             name: name.into(),
             delivered: Mutex::new(Vec::new()),
+            attention_delivered: Mutex::new(Vec::new()),
             failures_left: Mutex::new(0),
         }
     }
@@ -145,6 +182,13 @@ impl RecordingChannel {
         self.delivered
             .lock()
             .expect("delivered lock poisoned")
+            .clone()
+    }
+
+    pub fn attention_delivered(&self) -> Vec<AttentionEvent> {
+        self.attention_delivered
+            .lock()
+            .expect("attention_delivered lock poisoned")
             .clone()
     }
 }
@@ -169,6 +213,26 @@ impl DeliveryChannel for RecordingChannel {
             self.delivered
                 .lock()
                 .expect("delivered lock poisoned")
+                .push(event.clone());
+            Ok(())
+        })
+    }
+
+    fn deliver_attention<'a>(&'a self, event: &'a AttentionEvent) -> NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            {
+                let mut failures_left = self.failures_left.lock().expect("failures lock poisoned");
+                if *failures_left > 0 {
+                    *failures_left -= 1;
+                    return Err(NotifyError::Delivery {
+                        channel: self.name.clone(),
+                        message: "scripted failure".to_owned(),
+                    });
+                }
+            }
+            self.attention_delivered
+                .lock()
+                .expect("attention_delivered lock poisoned")
                 .push(event.clone());
             Ok(())
         })

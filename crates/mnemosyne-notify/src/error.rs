@@ -6,6 +6,9 @@ pub enum NotifyError {
     #[error("invalid notification preference: {0}")]
     InvalidPreference(String),
 
+    #[error("invalid trigger: {0}")]
+    InvalidTrigger(String),
+
     #[error("delivery through `{channel}` failed: {message}")]
     Delivery { channel: String, message: String },
 

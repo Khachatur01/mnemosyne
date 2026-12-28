@@ -9,8 +9,9 @@ use chrono::{DateTime, NaiveDate, Utc};
 use mnemosyne_core::{
     AttachmentRef, ChangeOp, ChangeSet, ChangeSetId, ChangeSetStatus, ClaimAttribution,
     ClarificationAnswer, ClarificationKind, ClarificationOption, ClarificationQuestion,
-    ClarificationResponse, ColumnName, EntityAlias, EntityTarget, EntryId, EntryTypeCatalog,
-    EntryTypeName, FieldName, Line, RowTarget, TableSlug, TempRef, normalize_alias,
+    ClarificationResponse, ColumnName, DeliveryMode, EntityAlias, EntityTarget, EntryId,
+    EntryTypeCatalog, EntryTypeName, FieldName, Line, LinkedRowTarget, RowTarget, TableSlug,
+    TempRef, normalize_alias,
 };
 use mnemosyne_llm::ModelRouter;
 use mnemosyne_llm::capture::{
@@ -607,6 +608,94 @@ impl CapturePipeline {
                         row_id: parsed_row_id,
                         cells: resolved_cells,
                         source: Some(Some(source_line.clone())),
+                        quotes: verified_quotes,
+                    });
+                }
+                CaptureCandidateOp::CreateTrigger {
+                    title,
+                    body,
+                    condition,
+                    delivery_mode,
+                    linked_entities,
+                    linked_row,
+                    context_entity,
+                    context_hints,
+                    ..
+                } => {
+                    let parsed_title = Line::new(&title)?;
+                    let parsed_delivery_mode = delivery_mode
+                        .as_deref()
+                        .map(|raw| {
+                            raw.parse::<DeliveryMode>()
+                                .map_err(IngestError::InvalidProposal)
+                        })
+                        .transpose()?;
+                    let mut resolved_linked = Vec::with_capacity(linked_entities.len());
+                    for mention_spec in linked_entities {
+                        let (mention, exp_type_raw, op_hints) = mention_spec.parts();
+                        let exp_type = exp_type_raw
+                            .map(|t| parse_known_type(&catalog, t))
+                            .transpose()?;
+                        let hints = merge_hints(op_hints, &known_text_hints, mention);
+                        let target = self
+                            .resolve_mention_for_op(
+                                mention,
+                                exp_type.as_ref(),
+                                &hints,
+                                &declared_entity_temps,
+                                op_index,
+                                None,
+                                &mut clarifications,
+                                &mut entity_question_index,
+                            )
+                            .await?;
+                        if !resolved_linked.contains(&target) {
+                            resolved_linked.push(target);
+                        }
+                    }
+
+                    let resolved_context = match context_entity {
+                        Some(mention_spec) => {
+                            let (mention, exp_type_raw, op_hints) = mention_spec.parts();
+                            let exp_type = exp_type_raw
+                                .map(|t| parse_known_type(&catalog, t))
+                                .transpose()?;
+                            let mut combined = merge_hints(op_hints, &known_text_hints, mention);
+                            combined.extend(context_hints.iter().cloned());
+                            Some(
+                                self.resolve_mention_for_op(
+                                    mention,
+                                    exp_type.as_ref(),
+                                    &combined,
+                                    &declared_entity_temps,
+                                    op_index,
+                                    None,
+                                    &mut clarifications,
+                                    &mut entity_question_index,
+                                )
+                                .await?,
+                            )
+                        }
+                        None => None,
+                    };
+
+                    let parsed_linked_row = linked_row
+                        .map(serde_json::from_value::<LinkedRowTarget>)
+                        .transpose()
+                        .map_err(|err| {
+                            IngestError::InvalidProposal(format!(
+                                "invalid trigger linked_row: {err}"
+                            ))
+                        })?;
+
+                    operations.push(ChangeOp::CreateTrigger {
+                        title: parsed_title,
+                        body,
+                        condition,
+                        delivery_mode: parsed_delivery_mode,
+                        linked_entities: resolved_linked,
+                        linked_row: parsed_linked_row,
+                        context_entity: resolved_context,
                         quotes: verified_quotes,
                     });
                 }
@@ -1270,6 +1359,36 @@ fn bind_mention_across_ops(
                     replace_unresolved_in_cell(col_def, val, &norm_mention, replacement);
                 }
             }
+            ChangeOp::CreateTrigger {
+                linked_entities,
+                context_entity,
+                condition,
+                ..
+            } => {
+                for target in linked_entities.iter_mut() {
+                    if let EntityTarget::Unresolved(line) = target
+                        && normalize_alias(line.as_str()) == norm_mention
+                        && let Ok(next) = EntityTarget::parse(replacement)
+                    {
+                        *target = next;
+                    }
+                }
+                if let Some(EntityTarget::Unresolved(line)) = context_entity
+                    && normalize_alias(line.as_str()) == norm_mention
+                    && let Ok(next) = EntityTarget::parse(replacement)
+                {
+                    *context_entity = Some(next);
+                }
+                if let Some(obj) = condition.as_object_mut()
+                    && let Some(raw_eid) = obj.get("entity_id").and_then(Value::as_str)
+                    && normalize_alias(raw_eid) == norm_mention
+                {
+                    obj.insert(
+                        "entity_id".to_owned(),
+                        Value::String(replacement.to_owned()),
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -1508,7 +1627,8 @@ fn candidate_confidence(op: &CaptureCandidateOp) -> Option<f64> {
         | CaptureCandidateOp::UpdateEntity { confidence, .. }
         | CaptureCandidateOp::CreateNote { confidence, .. }
         | CaptureCandidateOp::InsertRow { confidence, .. }
-        | CaptureCandidateOp::UpdateRow { confidence, .. } => *confidence,
+        | CaptureCandidateOp::UpdateRow { confidence, .. }
+        | CaptureCandidateOp::CreateTrigger { confidence, .. } => *confidence,
     }
 }
 
@@ -1518,7 +1638,8 @@ fn candidate_quotes(op: &CaptureCandidateOp) -> &[String] {
         | CaptureCandidateOp::UpdateEntity { quotes, .. }
         | CaptureCandidateOp::CreateNote { quotes, .. }
         | CaptureCandidateOp::InsertRow { quotes, .. }
-        | CaptureCandidateOp::UpdateRow { quotes, .. } => quotes,
+        | CaptureCandidateOp::UpdateRow { quotes, .. }
+        | CaptureCandidateOp::CreateTrigger { quotes, .. } => quotes,
     }
 }
 
@@ -1590,6 +1711,18 @@ fn check_candidate_secrets(op: &CaptureCandidateOp) -> Result<(), IngestError> {
             for val in cells.values().flatten() {
                 collect_json_value_strings(val, &mut texts);
             }
+        }
+        CaptureCandidateOp::CreateTrigger {
+            title,
+            body,
+            quotes,
+            ..
+        } => {
+            texts.push(title.clone());
+            if let Some(b) = body {
+                texts.push(b.clone());
+            }
+            texts.extend(quotes.iter().cloned());
         }
     }
     let joined = texts.join("\n");

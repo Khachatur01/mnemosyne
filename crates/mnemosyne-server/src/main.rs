@@ -64,9 +64,7 @@ async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error>> {
     let service = Arc::new(service);
     // Ingest runs in the background: one job at a time, oldest first.
     tokio::spawn(run_ingest_worker(service.clone()));
-    if service.reminder_tick_period().is_some() {
-        tokio::spawn(run_reminder_scheduler(service.clone()));
-    }
+    tokio::spawn(run_reminder_scheduler(service.clone()));
     let router = build_router(service);
 
     let listener = TcpListener::bind(args.listen).await?;

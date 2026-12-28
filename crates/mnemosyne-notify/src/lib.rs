@@ -9,6 +9,7 @@ mod error;
 mod model;
 mod planner;
 mod store;
+mod trigger;
 
 pub use channel::{
     ChannelConfig, ChannelKind, DeliveryChannel, LogChannel, RecordingChannel, WebhookChannel,
@@ -29,4 +30,11 @@ pub use planner::{
 pub use store::{
     NotifyStorage, SQL_0003_REMINDERS, SQL_0007_LINK_CODES, SQL_0008_SET_REMINDERS,
     TursoNotifyStore,
+};
+pub use trigger::{
+    AttemptStatus, AttentionEvent, AttentionEventRecord, BriefingReport, BriefingScope,
+    DriftWarning, MAX_TRIGGER_LEAD_DAYS_COUNT, NewTrigger, StaleEntrySummary, Trigger,
+    TriggerCondition, TriggerDeliveryAttempt, TriggerFilter, compute_data_date_relative_eval_at,
+    compute_deadline_slots, compute_initial_next_eval_at, deterministic_attention_event_id,
+    latest_ready_deadline_slot, local_to_utc, next_deadline_slot_after, parse_timezone,
 };

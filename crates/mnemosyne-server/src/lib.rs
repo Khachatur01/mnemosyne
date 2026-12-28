@@ -28,7 +28,8 @@ pub use paging::{PageInfo, PageOffset, PageSize};
 pub use scheduler::run_reminder_scheduler;
 pub use service::{
     FileUpload, IngestFileParams, IngestFileResponse, MAX_FILE_BYTES, MnemosyneService,
-    ReminderTickReport, ServiceOptions, TranscribeParams, TranscribeResponse, run_ingest_worker,
+    ReminderTickReport, ServiceOptions, TranscribeParams, TranscribeResponse, TriggerTickReport,
+    run_ingest_worker,
 };
 pub use settings::{ReminderSettings, ServiceSettings, StatePaths};
 

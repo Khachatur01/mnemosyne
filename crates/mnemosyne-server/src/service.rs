@@ -39,6 +39,8 @@ pub use files::{
 pub use ingest_jobs::run_ingest_worker;
 mod reminders;
 mod tables;
+mod triggers;
+pub use triggers::TriggerTickReport;
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 const REMINDER_HISTORY_DAYS: i64 = 90;
@@ -204,12 +206,13 @@ impl MnemosyneService {
         };
 
         if let Some(config) = seed
-            && let Some(store) = &notify_store
             && let Some(preference) = &config.notify.preference
         {
-            store
-                .seed_preference(&preference.clone().normalize()?)
-                .await?;
+            let normalized = preference.clone().normalize()?;
+            if let Some(store) = &notify_store {
+                store.seed_preference(&normalized).await?;
+            }
+            memory.seed_owner_preference(&normalized).await?;
         }
 
         let stored = config_store.latest::<ServiceSettings>().await?;
@@ -387,6 +390,10 @@ impl MnemosyneService {
         self.revision_changes.subscribe()
     }
 
+    pub fn trigger_tick_period(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.runtime().settings.reminders.tick_seconds.get())
+    }
+
     pub fn reminder_tick_period(&self) -> Option<std::time::Duration> {
         self.notify_store.as_ref()?;
         Some(std::time::Duration::from_secs(
@@ -507,6 +514,7 @@ impl MnemosyneService {
             )));
         }
         runtime.store.set_preference(&preference).await?;
+        self.memory.set_owner_preference(&preference).await?;
         self.preference_view(&runtime).await
     }
 
@@ -580,10 +588,15 @@ impl MnemosyneService {
             now,
         )
         .await?;
+        let trigger_report = self.run_trigger_tick(now).await?;
         Ok(ReminderTickReport {
-            new_reminders,
-            next_wake,
-            delivery,
+            new_reminders: new_reminders + trigger_report.fired_events,
+            next_wake: earliest(next_wake, trigger_report.next_wake),
+            delivery: DeliveryReport {
+                delivered: delivery.delivered + trigger_report.delivered,
+                failed: delivery.failed + trigger_report.failed,
+                abandoned: delivery.abandoned + trigger_report.abandoned,
+            },
         })
     }
 
