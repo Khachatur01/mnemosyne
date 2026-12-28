@@ -22,16 +22,16 @@ use crate::api_types::{
     AttachmentParams, AttachmentUploadResponse, BriefingQuery, CaptureRequest,
     CommitChangeSetRequest, ConverseRequest, ConverseResponse, CreateEntryRequest,
     CreateTableRequest, CreateTriggerRequest, DeleteEntryQuery, DeleteEntryResponse,
-    EntityDossierResponse, EntityHistoryQuery, EntityHistoryResponse, EntryView, IngestJobView,
-    IngestJobsQuery, IngestJobsResponse, IngestRequest, InsertRowRequest, ListChangeSetsQuery,
-    ListChangeSetsResponse, ListRemindersResponse, ListTablesQuery, ListTablesResponse,
-    ListTriggersQuery, ListTriggersResponse, MergeEntitiesRequest, MergeEntitiesResponse,
-    NotificationPreferenceUpdate, NotificationPreferenceView, RejectChangeSetRequest,
-    RemindersQueryParams, ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest,
-    SearchResponse, SessionView, SetReminderRequest, SetReminderView, SnoozeRequest,
-    SnoozeTriggerRequest, TableQueryResponse, TableRowView, TableView, TriggerDetailView,
-    UpcomingQuery, UpcomingRemindersResponse, UpdateEntryRequest, UpdateRowRequest,
-    WorldAnalysisResponse,
+    EntityDossierResponse, EntityHistoryQuery, EntityHistoryResponse, EntryView, ExportOptions,
+    IngestJobView, IngestJobsQuery, IngestJobsResponse, IngestRequest, InsertRowRequest,
+    JsonExportSnapshot, ListChangeSetsQuery, ListChangeSetsResponse, ListRemindersResponse,
+    ListTablesQuery, ListTablesResponse, ListTriggersQuery, ListTriggersResponse,
+    MergeEntitiesRequest, MergeEntitiesResponse, NotificationPreferenceUpdate,
+    NotificationPreferenceView, ObsidianExportBundle, RejectChangeSetRequest, RemindersQueryParams,
+    ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest, SearchResponse, SessionView,
+    SetReminderRequest, SetReminderView, SnoozeRequest, SnoozeTriggerRequest, TableQueryResponse,
+    TableRowView, TableView, TriggerDetailView, UpcomingQuery, UpcomingRemindersResponse,
+    UpdateEntryRequest, UpdateRowRequest, WorldAnalysisResponse,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphOptions, GraphView};
@@ -209,6 +209,8 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
         .route("/v1/briefing", get(handle_get_briefing))
         .route("/v1/ask", post(handle_ask))
         .route("/v1/analyze", post(handle_analyze))
+        .route("/v1/export/obsidian", post(handle_export_obsidian))
+        .route("/v1/export/json", post(handle_export_json))
         .route("/v1/admin", get(handle_admin_overview))
         .route("/v1/admin/actions", post(handle_admin_action))
         .route("/v1/admin/history", get(handle_admin_history))
@@ -870,4 +872,33 @@ async fn handle_analyze(
 ) -> Result<Json<WorldAnalysisResponse>, ServerError> {
     let token = extract_bearer_token(&headers);
     Ok(Json(service.analyze_world(token, request).await?))
+}
+
+fn parse_optional_export_options(body: &Bytes) -> Result<ExportOptions, ServerError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        Ok(ExportOptions::default())
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|error| ServerError::BadRequest(format!("invalid request body: {error}")))
+    }
+}
+
+async fn handle_export_obsidian(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ObsidianExportBundle>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let options = parse_optional_export_options(&body)?;
+    Ok(Json(service.export_obsidian(token, options).await?))
+}
+
+async fn handle_export_json(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<JsonExportSnapshot>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let options = parse_optional_export_options(&body)?;
+    Ok(Json(service.export_json(token, options).await?))
 }

@@ -8,8 +8,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use mnemosyne_cli::{
-    CliConverseTurn, CliError, CliFile, CliIngestRequest, CliPage, CliSearchRequest,
+    CliCaptureRequest, CliConverseTurn, CliError, CliFile, CliPage, CliSearchRequest,
     CliSourceFormat, MnemosyneRestClient,
+};
+use mnemosyne_core::{
+    ChangeSet, ChangeSetStatus, ClarificationAnswer, ClarificationKind, ClarificationResponse,
 };
 
 use mnemosyne_llm::agent::{
@@ -80,12 +83,23 @@ pub struct PushedReminder {
 pub struct PushedEvent {
     #[serde(default)]
     pub event_id: String,
+    /// Present on v2 `AttentionEvent` payloads (`trg_<ulid>`).
+    #[serde(default)]
+    pub trigger_id: Option<String>,
     /// `upcoming`, `due_today`, `overdue` (a deadline's notices) or `manual`.
     #[serde(default)]
     pub kind: String,
+    #[serde(default)]
+    pub condition_kind: Option<String>,
+    #[serde(default)]
+    pub delivery_mode: Option<String>,
     /// The entry it is about, when it is about one.
     #[serde(default)]
     pub entry_path: Option<String>,
+    #[serde(default)]
+    pub context_entity_id: Option<String>,
+    #[serde(default)]
+    pub digest_events: Vec<String>,
 }
 
 /// What a chat has said to the assistant lately. Kept in memory only: a
@@ -306,7 +320,30 @@ impl Bot {
         let telegram = self.telegram().ok_or(PushError::NoTelegram)?;
         for chat_id in &chats {
             let mut buttons = Vec::new();
-            if !event.event_id.is_empty() {
+            if let Some(trigger_id) = &event.trigger_id {
+                if event.digest_events.is_empty() {
+                    let id = self.state.remember_action(
+                        *chat_id,
+                        PendingAction::TriggerDone {
+                            trigger_id: trigger_id.clone(),
+                        },
+                    )?;
+                    buttons.push(Button {
+                        label: "Done".to_owned(),
+                        data: format!("{CALLBACK_PREFIX}{id}"),
+                    });
+                    let id = self.state.remember_action(
+                        *chat_id,
+                        PendingAction::TriggerSnooze {
+                            trigger_id: trigger_id.clone(),
+                        },
+                    )?;
+                    buttons.push(Button {
+                        label: "Snooze 10 min".to_owned(),
+                        data: format!("{CALLBACK_PREFIX}{id}"),
+                    });
+                }
+            } else if !event.event_id.is_empty() {
                 let id = self.state.remember_action(
                     *chat_id,
                     PendingAction::Dismiss {
@@ -361,6 +398,13 @@ impl Bot {
             return;
         }
         let chat_id = message.chat.id;
+        if let Some(photo) = message.photo.last() {
+            match self.state.chat(chat_id) {
+                Some(chat) => self.receive_photo(chat_id, &chat, message, photo).await,
+                None => self.reply_not_linked(chat_id).await,
+            }
+            return;
+        }
         if let Some((file, file_name)) = attached_file(message) {
             match self.state.chat(chat_id) {
                 Some(chat) => {
@@ -393,7 +437,7 @@ impl Bot {
             }
             Some("unlink") => self.unlink(chat_id).await,
             Some("status" | "whoami") => self.status(chat_id).await,
-            Some("inbox") => self.inbox(chat_id).await,
+            Some("inbox" | "changesets") => self.inbox(chat_id).await,
             Some("reminders" | "tasks" | "commitments") => self.upcoming(chat_id).await,
             Some("search") => self.search(chat_id, argument).await,
             Some("new" | "reset") => {
@@ -659,32 +703,101 @@ impl Bot {
             Ok(client) => client,
             Err(error) => return self.report_failure(chat_id, &error).await,
         };
-        let request = CliIngestRequest {
+        let request = CliCaptureRequest {
             source_kind: "telegram".to_owned(),
             source_reference: format!("chat-{chat_id}/message-{}", message.message_id),
             format: CliSourceFormat::Text,
             content: text.to_owned(),
+            attachment_refs: Vec::new(),
             captured_at: None,
             owner_names: Vec::new(),
-            force: false,
         };
-        let job = match client.ingest(&request).await {
-            Ok(job) => job,
-            Err(error) => return self.report_failure(chat_id, &error).await,
-        };
-        if let Err(error) = self.state.add_pending_ingest(PendingIngest {
-            chat_id,
-            job_id: job.job_id.clone(),
-        }) {
-            eprintln!("mnemosyne-telegram: {error}");
+        let typing = self.keep_typing(chat_id);
+        let outcome = client.capture(&request).await;
+        typing.abort();
+        match outcome {
+            Ok(changeset) => self.send_changeset_summary(chat_id, &changeset).await,
+            Err(error) => self.report_failure(chat_id, &error).await,
         }
-        self.reply(chat_id, "Reading it; I will tell you here what I find.")
-            .await;
     }
 
-    /// Sends a voice message, audio or file to Mnemosyne, which reads (or
-    /// transcribes) it and queues it for extraction; the chat hears the
-    /// transcript now and what was found when the job is done.
+    async fn receive_photo(
+        &self,
+        chat_id: i64,
+        chat: &LinkedChat,
+        message: &Message,
+        photo: &TelegramFile,
+    ) {
+        if photo
+            .file_size
+            .is_some_and(|size| size > MAX_DOWNLOAD_BYTES)
+        {
+            return self
+                .reply(
+                    chat_id,
+                    "Telegram lets bots download files of at most 20 MB; this one is larger.",
+                )
+                .await;
+        }
+        let client = match self.client_of(chat) {
+            Ok(client) => client,
+            Err(error) => return self.report_failure(chat_id, &error).await,
+        };
+        let Some(telegram) = self.telegram() else {
+            return;
+        };
+        let typing = self.keep_typing(chat_id);
+        let bytes = match telegram.download_file(&photo.file_id).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                typing.abort();
+                return self
+                    .reply(
+                        chat_id,
+                        &format!("I could not fetch the photo from Telegram: {error}"),
+                    )
+                    .await;
+            }
+        };
+        let filename = photo
+            .file_name
+            .clone()
+            .unwrap_or_else(|| format!("photo-{}.jpg", message.message_id));
+        let mime = photo.mime_type.as_deref().or(Some("image/jpeg"));
+        let attachment = match client.put_attachment(bytes, Some(&filename), mime).await {
+            Ok(meta) => meta,
+            Err(error) => {
+                typing.abort();
+                return self.report_failure(chat_id, &error).await;
+            }
+        };
+        let content = message
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Captured photo attachment")
+            .to_owned();
+        let request = CliCaptureRequest {
+            source_kind: "telegram".to_owned(),
+            source_reference: format!("chat-{chat_id}/message-{}", message.message_id),
+            format: CliSourceFormat::Text,
+            content,
+            attachment_refs: vec![attachment.attachment_ref],
+            captured_at: None,
+            owner_names: Vec::new(),
+        };
+        let outcome = client.capture(&request).await;
+        typing.abort();
+        match outcome {
+            Ok(changeset) => self.send_changeset_summary(chat_id, &changeset).await,
+            Err(error) => self.report_failure(chat_id, &error).await,
+        }
+    }
+
+    /// Sends a voice message, audio or file to Mnemosyne: voice/audio is
+    /// transcribed and routed through `POST /v1/capture`; documents go to
+    /// `POST /v1/ingest/file`.
     async fn receive_file(
         &self,
         chat_id: i64,
@@ -727,6 +840,44 @@ impl Bot {
             bytes,
         };
         let reference = format!("chat-{chat_id}/message-{}", message.message_id);
+
+        if message.voice.is_some() || message.audio.is_some() {
+            let transcript = match client.transcribe(upload).await {
+                Ok(t) => t,
+                Err(error) => {
+                    typing.abort();
+                    let reply = match error.http_status() {
+                        Some(503) => format!(
+                            "{}\nFor voice messages Mnemosyne needs a speech-to-text model: route `transcribe` in Administration → Models.",
+                            explain(&error)
+                        ),
+                        Some(401) => TOKEN_REFUSED.to_owned(),
+                        _ => explain(&error),
+                    };
+                    return self.reply(chat_id, &reply).await;
+                }
+            };
+            for part in split_message(&format!("Heard:\n{}", transcript.text), MAX_MESSAGE_CHARS) {
+                self.reply(chat_id, &part).await;
+            }
+            let outcome = client
+                .capture(&CliCaptureRequest {
+                    source_kind: "voice".to_owned(),
+                    source_reference: reference,
+                    format: CliSourceFormat::Text,
+                    content: transcript.text,
+                    attachment_refs: Vec::new(),
+                    captured_at: None,
+                    owner_names: Vec::new(),
+                })
+                .await;
+            typing.abort();
+            return match outcome {
+                Ok(changeset) => self.send_changeset_summary(chat_id, &changeset).await,
+                Err(error) => self.report_failure(chat_id, &error).await,
+            };
+        }
+
         let outcome = client
             .ingest_file(upload, Some("telegram"), Some(&reference), false)
             .await;
@@ -772,15 +923,227 @@ impl Bot {
         .await;
     }
 
-    async fn inbox(&self, chat_id: i64) {
-        if self.state.chat(chat_id).is_none() {
-            return self.reply_not_linked(chat_id).await;
+    async fn send_changeset_summary(&self, chat_id: i64, cs: &ChangeSet) {
+        let cs_id = cs.id.to_string();
+        match cs.status {
+            ChangeSetStatus::Applied => {
+                let text = format!(
+                    "Applied: {}\n({} operation(s), {})",
+                    cs.summary,
+                    cs.operations.len(),
+                    cs.id
+                );
+                let mut buttons = Vec::new();
+                if let Some(id) = self.remember(
+                    chat_id,
+                    PendingAction::ChangeSetRevert {
+                        changeset_id: cs_id,
+                    },
+                ) {
+                    buttons.push(Button {
+                        label: "Undo".to_owned(),
+                        data: format!("{CALLBACK_PREFIX}{id}"),
+                    });
+                }
+                self.reply_with(chat_id, &text, &buttons).await;
+            }
+            ChangeSetStatus::NeedsClarification => {
+                let unresolved = cs.clarifications.iter().find(|q| q.answer.is_none());
+                let Some(question) = unresolved else {
+                    self.reply(
+                        chat_id,
+                        &format!("Needs clarification ({}): {}", cs.id, cs.summary),
+                    )
+                    .await;
+                    return;
+                };
+                let mut text = format!("Needs clarification ({}):\n{}", cs.id, question.prompt);
+                let mut buttons = Vec::new();
+                match &question.kind {
+                    ClarificationKind::AmbiguousEntity { candidates, .. } => {
+                        for cand in candidates {
+                            let label = match &cand.detail {
+                                Some(detail) => format!("{} ({detail})", cand.label),
+                                None => cand.label.clone(),
+                            };
+                            if let Some(id) = self.remember(
+                                chat_id,
+                                PendingAction::ChangeSetResolve {
+                                    changeset_id: cs_id.clone(),
+                                    question_id: question.question_id.clone(),
+                                    answer: ClarificationAnswer::SelectEntity {
+                                        entry_id: cand.entry_id.clone(),
+                                    },
+                                },
+                            ) {
+                                buttons.push(Button {
+                                    label: clip(&label, 32),
+                                    data: format!("{CALLBACK_PREFIX}{id}"),
+                                });
+                            }
+                        }
+                        if let Some(id) = self.remember(
+                            chat_id,
+                            PendingAction::ChangeSetResolve {
+                                changeset_id: cs_id.clone(),
+                                question_id: question.question_id.clone(),
+                                answer: ClarificationAnswer::CreateNewEntity {
+                                    title: None,
+                                    entry_type: None,
+                                },
+                            },
+                        ) {
+                            buttons.push(Button {
+                                label: "Create new".to_owned(),
+                                data: format!("{CALLBACK_PREFIX}{id}"),
+                            });
+                        }
+                        if let Some(id) = self.remember(
+                            chat_id,
+                            PendingAction::ChangeSetResolve {
+                                changeset_id: cs_id,
+                                question_id: question.question_id.clone(),
+                                answer: ClarificationAnswer::SkipOperation,
+                            },
+                        ) {
+                            buttons.push(Button {
+                                label: "Skip".to_owned(),
+                                data: format!("{CALLBACK_PREFIX}{id}"),
+                            });
+                        }
+                    }
+                    ClarificationKind::ConfirmNewEntity {
+                        mention,
+                        proposed_type,
+                    } => {
+                        if let Some(id) = self.remember(
+                            chat_id,
+                            PendingAction::ChangeSetResolve {
+                                changeset_id: cs_id.clone(),
+                                question_id: question.question_id.clone(),
+                                answer: ClarificationAnswer::CreateNewEntity {
+                                    title: None,
+                                    entry_type: None,
+                                },
+                            },
+                        ) {
+                            buttons.push(Button {
+                                label: clip(&format!("Create {proposed_type} {mention}"), 32),
+                                data: format!("{CALLBACK_PREFIX}{id}"),
+                            });
+                        }
+                        if let Some(id) = self.remember(
+                            chat_id,
+                            PendingAction::ChangeSetResolve {
+                                changeset_id: cs_id,
+                                question_id: question.question_id.clone(),
+                                answer: ClarificationAnswer::SkipOperation,
+                            },
+                        ) {
+                            buttons.push(Button {
+                                label: "Skip".to_owned(),
+                                data: format!("{CALLBACK_PREFIX}{id}"),
+                            });
+                        }
+                    }
+                    ClarificationKind::MissingField { field, .. } => {
+                        text.push_str(&format!(
+                            "\nMissing required field `{field}` — resolve via web/CLI or skip."
+                        ));
+                        if let Some(id) = self.remember(
+                            chat_id,
+                            PendingAction::ChangeSetResolve {
+                                changeset_id: cs_id,
+                                question_id: question.question_id.clone(),
+                                answer: ClarificationAnswer::SkipOperation,
+                            },
+                        ) {
+                            buttons.push(Button {
+                                label: "Skip".to_owned(),
+                                data: format!("{CALLBACK_PREFIX}{id}"),
+                            });
+                        }
+                    }
+                }
+                self.reply_with(chat_id, &text, &buttons).await;
+            }
+            ChangeSetStatus::PendingReview => {
+                let text = format!(
+                    "Pending review ({}):\n{}\n({} operation(s))",
+                    cs.id,
+                    cs.summary,
+                    cs.operations.len()
+                );
+                let mut buttons = Vec::new();
+                if let Some(id) = self.remember(
+                    chat_id,
+                    PendingAction::ChangeSetCommit {
+                        changeset_id: cs_id.clone(),
+                    },
+                ) {
+                    buttons.push(Button {
+                        label: "Confirm".to_owned(),
+                        data: format!("{CALLBACK_PREFIX}{id}"),
+                    });
+                }
+                if let Some(id) = self.remember(
+                    chat_id,
+                    PendingAction::ChangeSetReject {
+                        changeset_id: cs_id,
+                    },
+                ) {
+                    buttons.push(Button {
+                        label: "Reject".to_owned(),
+                        data: format!("{CALLBACK_PREFIX}{id}"),
+                    });
+                }
+                self.reply_with(chat_id, &text, &buttons).await;
+            }
+            ChangeSetStatus::Reverted => {
+                self.reply(chat_id, &format!("Reverted ({}): {}", cs.id, cs.summary))
+                    .await;
+            }
+            ChangeSetStatus::Rejected => {
+                self.reply(chat_id, &format!("Rejected ({}): {}", cs.id, cs.summary))
+                    .await;
+            }
         }
-        self.reply(
-            chat_id,
-            "Inbox review is being replaced by ChangeSets in Milestone M3.",
-        )
-        .await;
+    }
+
+    async fn inbox(&self, chat_id: i64) {
+        let Some(chat) = self.state.chat(chat_id) else {
+            return self.reply_not_linked(chat_id).await;
+        };
+        let client = match self.client_of(&chat) {
+            Ok(client) => client,
+            Err(error) => return self.report_failure(chat_id, &error).await,
+        };
+        let page = CliPage {
+            limit: Some(10),
+            offset: None,
+        };
+        let listing = match client.list_changesets(None, page).await {
+            Ok(listing) => listing,
+            Err(error) => return self.report_failure(chat_id, &error).await,
+        };
+        let open: Vec<ChangeSet> = listing
+            .changesets
+            .into_iter()
+            .filter(|cs| {
+                matches!(
+                    cs.status,
+                    ChangeSetStatus::NeedsClarification | ChangeSetStatus::PendingReview
+                )
+            })
+            .take(ITEMS_PER_LIST)
+            .collect();
+        if open.is_empty() {
+            self.reply(chat_id, "No open ChangeSets to review.").await;
+            return;
+        }
+        for cs in &open {
+            self.send_changeset_summary(chat_id, cs).await;
+        }
     }
 
     /// `/reminders`: what is coming and open deadlines, overdue ones first,
@@ -938,9 +1301,10 @@ impl Bot {
             Ok(client) => client,
             Err(error) => return answer(explain(&error)).await,
         };
+        let mut follow_up: Option<ChangeSet> = None;
         let outcome = match &action {
             PendingAction::Accept { .. } | PendingAction::Reject { .. } => {
-                Ok("Inbox review moves to ChangeSets in M3.".to_owned())
+                Ok("Inbox review moves to ChangeSets; send /inbox.".to_owned())
             }
             PendingAction::Complete { .. } => {
                 Ok("Commitments are reminders now: send /reminders.".to_owned())
@@ -961,6 +1325,49 @@ impl Bot {
                 .reminder_done(event_id)
                 .await
                 .map(|_| "Done.".to_owned()),
+            PendingAction::ChangeSetRevert { changeset_id } => {
+                client.revert_changeset(changeset_id).await.map(|cs| {
+                    follow_up = Some(cs);
+                    "Reverted.".to_owned()
+                })
+            }
+            PendingAction::ChangeSetCommit { changeset_id } => {
+                client.commit_changeset(changeset_id, None).await.map(|cs| {
+                    follow_up = Some(cs);
+                    "Committed.".to_owned()
+                })
+            }
+            PendingAction::ChangeSetReject { changeset_id } => {
+                client.reject_changeset(changeset_id, None).await.map(|cs| {
+                    follow_up = Some(cs);
+                    "Rejected.".to_owned()
+                })
+            }
+            PendingAction::ChangeSetResolve {
+                changeset_id,
+                question_id,
+                answer,
+            } => client
+                .resolve_changeset(
+                    changeset_id,
+                    &[ClarificationResponse {
+                        question_id: question_id.clone(),
+                        answer: answer.clone(),
+                    }],
+                )
+                .await
+                .map(|cs| {
+                    follow_up = Some(cs);
+                    "Resolved.".to_owned()
+                }),
+            PendingAction::TriggerDone { trigger_id } => client
+                .done_trigger(trigger_id)
+                .await
+                .map(|_| "Done.".to_owned()),
+            PendingAction::TriggerSnooze { trigger_id } => client
+                .snooze_trigger(trigger_id, None, None)
+                .await
+                .map(|_| "Snoozed for 10 minutes.".to_owned()),
         };
         match outcome {
             Ok(text) => {
@@ -968,6 +1375,9 @@ impl Bot {
                     eprintln!("mnemosyne-telegram: {error}");
                 }
                 answer(text).await;
+                if let Some(updated) = follow_up {
+                    self.send_changeset_summary(chat_id, &updated).await;
+                }
             }
             Err(error) if error.http_status() == Some(401) => {
                 answer(TOKEN_REFUSED.to_owned()).await;

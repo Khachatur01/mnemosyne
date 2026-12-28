@@ -21,11 +21,11 @@ use crate::api_types::{
     AlterTableRequest, AnalyzeRequest, ArchiveRowQuery, AskRequest, AttachmentParams,
     AttachmentUploadResponse, BriefingQuery, CaptureRequest, CommitChangeSetRequest,
     ConverseRequest, CreateEntryRequest, CreateTableRequest, CreateTriggerRequest,
-    DeleteEntryQuery, EntityHistoryQuery, IngestRequest, InsertRowRequest, ListChangeSetsQuery,
-    ListTablesQuery, ListTriggersQuery, MergeEntitiesRequest, NotificationPreferenceUpdate, Patch,
-    RejectChangeSetRequest, RemindersQueryParams, ResolveChangeSetRequest, ResolveEntityQuery,
-    SearchRequest, SetReminderRequest, SnoozeRequest, SnoozeTriggerFields, SnoozeTriggerRequest,
-    UpcomingQuery, UpdateEntryRequest, UpdateRowRequest,
+    DeleteEntryQuery, EntityHistoryQuery, ExportOptions, IngestRequest, InsertRowRequest,
+    ListChangeSetsQuery, ListTablesQuery, ListTriggersQuery, MergeEntitiesRequest,
+    NotificationPreferenceUpdate, Patch, RejectChangeSetRequest, RemindersQueryParams,
+    ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest, SetReminderRequest, SnoozeRequest,
+    SnoozeTriggerFields, SnoozeTriggerRequest, UpcomingQuery, UpdateEntryRequest, UpdateRowRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
@@ -950,6 +950,16 @@ async fn handle_tool_call(
             let response = service.analyze_world(raw_token, request).await?;
             Ok(serde_json::to_value(response).expect("serializable WorldAnalysisResponse"))
         }
+        "export_obsidian" => {
+            let options: ExportOptions = body("export_obsidian", parsed.arguments)?;
+            let bundle = service.export_obsidian(raw_token, options).await?;
+            Ok(serde_json::to_value(bundle).expect("serializable ObsidianExportBundle"))
+        }
+        "export_json" => {
+            let options: ExportOptions = body("export_json", parsed.arguments)?;
+            let snapshot = service.export_json(raw_token, options).await?;
+            Ok(serde_json::to_value(snapshot).expect("serializable JsonExportSnapshot"))
+        }
         "admin_overview" => {
             let overview = service.admin_overview(raw_token).await?;
             Ok(serde_json::to_value(overview).expect("serializable AdminOverview"))
@@ -1671,6 +1681,28 @@ pub(crate) fn tool_definitions() -> Value {
                 },
                 "required": ["preset"],
                 "additionalProperties": true
+            }
+        }),
+        json!({
+            "name": "export_obsidian",
+            "description": "Export memory.turso into an in-memory bundle of OKF Markdown files (entries/<folder>/<slug>.md with rewritten [[Human Title]] wikilinks and related table summaries) and RFC-4180 CSV files (tables/<slug>.csv).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_archived": { "type": "boolean", "default": false }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "export_json",
+            "description": "Export a full canonical JSON snapshot of memory.turso (entries, table_schemas, tables rows, triggers, and changesets).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_archived": { "type": "boolean", "default": false }
+                },
+                "additionalProperties": false
             }
         }),
         json!({

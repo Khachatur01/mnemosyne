@@ -170,8 +170,8 @@ function entryPathSegments(path) {
   return path.split("/").map(encodeURIComponent).join("/");
 }
 
-function entryHref(path) {
-  return `#/entry/${entryPathSegments(path)}`;
+function entryHref(id) {
+  return `#/entry/${encodeURIComponent(id)}`;
 }
 
 function routeHref(name, parameters) {
@@ -323,10 +323,31 @@ function linkTargetPath(target) {
  *  browser cannot. */
 function linkDestination(target, links) {
   const written = target.trim();
+  if (Array.isArray(links)) {
+    const matched = links.find((item) => item.target === written);
+    if (matched && matched.resolved_id) {
+      return matched.resolved_id;
+    }
+    return written;
+  }
   if (links && Object.prototype.hasOwnProperty.call(links, written) && links[written]) {
     return links[written];
   }
   return linkTargetPath(written);
+}
+
+function linkDisplayText(targetPart, label, links) {
+  if (label) {
+    return label.trim();
+  }
+  const written = targetPart.trim();
+  if (Array.isArray(links)) {
+    const matched = links.find((item) => item.target === written);
+    if (matched && matched.target_title) {
+      return matched.target_title;
+    }
+  }
+  return written;
 }
 
 // ---------------------------------------------------------------------------
@@ -508,7 +529,7 @@ function renderInline(text, links) {
       const inner = token.slice(2, -2);
       const [targetPart, label] = inner.split("|", 2);
       const target = targetPart.split("#", 1)[0];
-      const text = (label || targetPart).trim();
+      const text = linkDisplayText(targetPart, label, links);
       if (target.trim()) {
         nodes.push(element("a", { href: entryHref(linkDestination(target, links)) }, text));
       } else {
@@ -718,17 +739,16 @@ let pickerCounter = 0;
  * An entry picker: type part of a title, then choose from the
  * matching entries. Its value is an entry path.
  */
-function entryPicker(initialPath, attributes) {
+function entryPicker(initialValue, attributes) {
   pickerCounter += 1;
   const listId = `entry-picker-${pickerCounter}`;
   const options = element("datalist", { id: listId });
   const input = element("input", {
     type: "text",
     class: "path",
-    value: initialPath || "",
+    value: initialValue || "",
     list: listId,
-    pattern: "[^\\s]+\\.md",
-    placeholder: "Type part of a title, then choose",
+    placeholder: "Type part of a title or ent_…",
     autocomplete: "off",
     ...attributes,
   });
@@ -736,17 +756,19 @@ function entryPicker(initialPath, attributes) {
   input.addEventListener("input", () => {
     clearTimeout(pending);
     const query = input.value.trim();
-    if (query.length < 2 || query.endsWith(".md")) {
+    if (query.length < 2 || query.startsWith("ent_")) {
       return;
     }
     pending = setTimeout(async () => {
       try {
         const response = await api("POST", "/v1/search", { query, limit: 10 });
         options.replaceChildren(
-          ...response.hits.map((hit) => element("option", { value: hit.path }, hit.title || hit.path)),
+          ...response.hits.map((hit) =>
+            element("option", { value: hit.entry_id }, `${hit.title || hit.entry_id} (${hit.entry_type})`),
+          ),
         );
       } catch {
-        // Suggestions are a convenience; the server checks the path anyway.
+        // Suggestions are a convenience; the server checks the ID anyway.
       }
     }, 250);
   });
@@ -814,11 +836,18 @@ function signInView() {
 
 function navigationItems() {
   // The owner token may do everything; only what the server offers varies.
-  const items = [["search", "Search"]];
+  const items = [["search", "Search"], ["tables", "Tables"]];
   if (VIEWS.graph) {
     items.push(["graph", "Graph"]);
   }
-  items.push(["assistant", "Assistant"], ["inbox", "Inbox"], ["remember", "Remember"], ["ingest", "Ingest"]);
+  items.push(
+    ["changesets", "ChangeSets"],
+    ["briefing", "Briefing"],
+    ["ask", "Ask"],
+    ["assistant", "Assistant"],
+    ["remember", "Capture"],
+    ["ingest", "Ingest"],
+  );
   if (remindersAvailable()) {
     items.push(["reminders", "Reminders"]);
   }
@@ -878,7 +907,7 @@ async function searchView(route) {
     entryType,
     { "aria-label": "Entry type" },
   );
-  const inbox = checkbox("Inbox", route.query.has("inbox"));
+  const entityOnly = checkbox("Entities only", route.query.has("entity_only"));
   const archived = checkbox("Archived", route.query.has("archived"));
   const asOfInput = element("input", {
     type: "date",
@@ -897,7 +926,7 @@ async function searchView(route) {
           routeHref("search", {
             q: queryInput.value.trim(),
             type: typeSelect.value,
-            inbox: inbox.input.checked,
+            entity_only: entityOnly.input.checked,
             archived: archived.input.checked,
             asof: asOfInput.value,
           }),
@@ -906,15 +935,15 @@ async function searchView(route) {
     },
     element("div", { class: "grow" }, queryInput),
     typeSelect,
-    inbox.label,
+    entityOnly.label,
     archived.label,
     element("label", { class: "check" }, "As of", asOfInput),
     element("button", { type: "submit", class: "primary" }, "Search"),
   );
   const results = element("div");
-  const view = element("div", null, viewHeader("Search", "Reviewed knowledge in your vault."), form, results);
+  const view = element("div", null, viewHeader("Search", "Entities and knowledge notes in memory.turso."), form, results);
   if (!query) {
-    results.append(emptyState("Search titles and text of your entries. Inbox and archived entries are left out unless you tick them."));
+    results.append(emptyState("Search titles, aliases, fields, and bodies. Archived entries are left out unless you tick Archived."));
     return view;
   }
   results.append(spinnerNotice("Searching…"));
@@ -922,7 +951,7 @@ async function searchView(route) {
     const response = await api("POST", "/v1/search", {
       query,
       entry_types: entryType ? [entryType] : [],
-      include_inbox: route.query.has("inbox"),
+      is_entity: route.query.has("entity_only") ? true : null,
       include_archived: route.query.has("archived"),
       as_of_date: route.query.get("asof") || null,
       limit: PAGE_SIZE,
@@ -937,14 +966,15 @@ async function searchView(route) {
         element(
           "article",
           { class: "card" },
-          element("h3", null, entryLink(hit.path, hit.title || hit.path)),
+          element("h3", null, entryLink(hit.entry_id, hit.title || hit.entry_id)),
           element(
             "div",
             { class: "meta" },
             badge(hit.entry_type, "accent"),
+            hit.is_entity ? badge("entity") : null,
             hit.status !== "active" ? statusBadge(hit.status) : null,
             staleBadge(hit.stale_after),
-            element("span", { class: "path" }, hit.path),
+            element("span", { class: "path" }, hit.slug || hit.entry_id),
           ),
           hit.snippet ? element("p", { class: "snippet" }, hit.snippet) : null,
         ),
@@ -974,11 +1004,14 @@ function formatExtraValue(value) {
 }
 
 async function entryView(route) {
-  const path = route.segments.join("/");
-  if (!path) {
+  const entryId = route.segments[0] || "";
+  if (!entryId) {
     return notice("error", "This link does not name an entry.");
   }
-  const entry = await api("GET", `/v1/entries/${entryPathSegments(path)}`);
+  const entry = await api("GET", `/v1/entries/${encodeURIComponent(entryId)}`);
+  const dossier = entry.is_entity
+    ? await api("GET", `/v1/entities/${encodeURIComponent(entryId)}/dossier`)
+    : null;
   const messageArea = element("div");
   const fields = element("dl", { class: "fields" });
   const addField = (name, value) => {
@@ -986,34 +1019,92 @@ async function entryView(route) {
       fields.append(element("dt", null, name), element("dd", null, value));
     }
   };
-  addField("Path", element("span", { class: "path" }, entry.path));
+  addField("Entry ID", element("span", { class: "path" }, entry.entry_id));
+  addField("Slug", entry.slug ? element("span", { class: "path" }, entry.slug) : null);
+  addField("Aliases", entry.aliases && entry.aliases.length ? entry.aliases.join(", ") : null);
   addField("Author", entry.author);
   addField("Stale after", entry.stale_after);
+  if (entry.merged_into) {
+    addField("Merged into", entryLink(entry.merged_into));
+  }
   addField(
     "Sources",
     entry.sources.length ? element("ul", null, entry.sources.map((source) => element("li", { class: "path" }, source))) : null,
   );
-  for (const [key, value] of Object.entries(entry.extra)) {
-    if (key === "attribution") {
-      continue;
-    }
+  for (const [key, value] of Object.entries(entry.fields || {})) {
     addField(key.replaceAll("_", " "), formatExtraValue(value));
   }
 
-  // Outgoing links are listed as written; `links` says where each leads.
-  const linkList = (title, written) =>
-    element(
-      "div",
-      null,
-      element("h4", null, title),
-      written.length
-        ? element(
-            "ul",
-            null,
-            written.map((target) => element("li", null, entryLink(linkDestination(target, entry.links), target))),
-          )
-        : element("p", { class: "hint" }, "None"),
-    );
+  const outgoingSection = element(
+    "div",
+    null,
+    element("h4", null, "Links to"),
+    entry.outgoing_links.length
+      ? element(
+          "ul",
+          null,
+          entry.outgoing_links.map((link) =>
+            element(
+              "li",
+              null,
+              link.resolved_id
+                ? entryLink(link.resolved_id, link.target_title || link.resolved_id)
+                : element("span", { class: "path" }, link.target),
+            ),
+          ),
+        )
+      : element("p", { class: "hint" }, "None"),
+  );
+  const backlinksSection = element(
+    "div",
+    null,
+    element("h4", null, "Linked from"),
+    entry.backlinks.length
+      ? element(
+          "ul",
+          null,
+          entry.backlinks.map((backlink) =>
+            element("li", null, entryLink(backlink.source_id, backlink.source_title), " ", badge(backlink.source_type)),
+          ),
+        )
+      : element("p", { class: "hint" }, "None"),
+  );
+
+  const historySection =
+    dossier && dossier.field_history && dossier.field_history.length
+      ? sectionCard(
+          "Field History",
+          "Auto-versioned tracked profile attributes over time.",
+          element(
+            "div",
+            { class: "timeline" },
+            dossier.field_history.map((item) =>
+              element(
+                "div",
+                { class: "timeline-item" },
+                element("strong", null, item.field_name),
+                " = ",
+                element("code", null, formatExtraValue(item.value)),
+                " ",
+                element(
+                  "span",
+                  { class: "hint" },
+                  `(${item.valid_from || "?"} → ${item.valid_to || "current"}${item.source ? ` · ${item.source}` : ""})`,
+                ),
+              ),
+            ),
+          ),
+        )
+      : null;
+
+  const slicesSection =
+    dossier && dossier.table_slices && dossier.table_slices.length
+      ? sectionCard(
+          "Related Table Records",
+          "Active relational table rows referencing this entity.",
+          dossier.table_slices.map((slice) => renderDossierTableSlice(slice)),
+        )
+      : null;
 
   return element(
     "article",
@@ -1023,22 +1114,28 @@ async function entryView(route) {
       null,
       element("button", { type: "button", class: "link", onclick: () => history.back() }, "← Back"),
     ),
-    element("h2", null, entry.title || entry.path),
+    element("h2", null, entry.title || entry.entry_id),
     element(
       "div",
       { class: "meta" },
       badge(entry.entry_type, "accent"),
+      entry.is_entity ? badge("entity") : null,
+      entry.sensitive ? badge("sensitive", "warning") : null,
       statusBadge(entry.status),
       attributionBadge(entry.attribution),
       staleBadge(entry.stale_after),
     ),
     messageArea,
-    element("div", { class: "card" }, renderMarkdown(entry.body, entry.links)),
-    fields,
-    remindersAvailable() && entry.status !== "inbox" ? await entryReminders(entry) : null,
-    element("div", { class: "links" }, linkList("Links to", entry.outgoing_links), linkList("Linked from", entry.backlinks)),
-    VIEWS.graph && entry.status !== "inbox"
-      ? element("p", null, element("a", { href: routeHref("graph", { focus: entry.path }) }, "Show in the graph"))
+    element("div", { class: "card" }, entry.body ? renderMarkdown(entry.body, entry.outgoing_links) : emptyState("No body text.")),
+    sectionCard(entry.is_entity ? "Entity Profile" : "Details", null, fields),
+    historySection,
+    slicesSection,
+    element("div", { class: "links" }, outgoingSection, backlinksSection),
+    VIEWS.graph
+      ? element("p", null, element("a", { href: routeHref("graph", { focus: entry.entry_id }) }, "Show in the graph"))
+      : null,
+    entry.is_entity
+      ? element("p", null, element("a", { href: routeHref("briefing", { scope: "context", entity_id: entry.entry_id }) }, "Open context briefing"))
       : null,
     entryManagement(entry),
   );
@@ -1107,11 +1204,11 @@ function visibleControlsValid(container) {
  */
 function entryEditor(entry) {
   const titleInput = element("input", { type: "text", value: entry.title || "", maxlength: 300 });
-  const bodyInput = element("textarea", { class: "tall", required: true });
-  bodyInput.value = entry.body;
+  const slugInput = element("input", { type: "text", class: "path", value: entry.slug || "", maxlength: 200 });
+  const bodyInput = element("textarea", { class: "tall" });
+  bodyInput.value = entry.body || "";
 
   const offered = entryTypes().some((definition) => definition.name === entry.entry_type);
-  // A type the server no longer offers stays selectable only as it is.
   const typeSelect = offered
     ? entryTypeSelect(entry.entry_type)
     : select(
@@ -1123,26 +1220,27 @@ function entryEditor(entry) {
     statusChoices.map((status) => [status, status === entry.status ? `${status} (now)` : status]),
     entry.status,
   );
-  const statusHint = element("span", { class: "hint" });
   const staleInput = element("input", { type: "date", value: entry.stale_after || "" });
-
-
-  const attributionSelect = select([["", "None"], ...Object.entries(ATTRIBUTIONS)], entry.attribution || "");
+  const attributionSelect = select(Object.entries(ATTRIBUTIONS), entry.attribution || "stated-by-owner");
   const authorInput = element("input", { type: "text", value: entry.author || "", maxlength: 300 });
-  const sources = listEditor(entry.sources, "https://…, meeting 2026-12-01", "Add source");
+  const aliases = listEditor(entry.aliases || [], "Alias or nickname", "Add alias");
+  const sources = listEditor(entry.sources || [], "https://…, meeting 2026-12-01", "Add source");
 
   const changes = () => {
     const update = {};
     const title = titleInput.value.trim();
-    if (title !== (entry.title || "")) {
-      update.title = title || null;
+    if (title && title !== (entry.title || "")) {
+      update.title = title;
     }
-    if (bodyInput.value.trimEnd() !== entry.body.trimEnd()) {
+    const slug = slugInput.value.trim();
+    if (slug !== (entry.slug || "")) {
+      update.slug = slug || null;
+    }
+    if (bodyInput.value.trimEnd() !== (entry.body || "").trimEnd()) {
       update.body = bodyInput.value;
     }
-    const entryType = typeSelect.value;
-    if (entryType !== entry.entry_type) {
-      update.entry_type = entryType;
+    if (typeSelect.value !== entry.entry_type) {
+      update.entry_type = typeSelect.value;
     }
     if (statusSelect.value !== entry.status) {
       update.status = statusSelect.value;
@@ -1151,14 +1249,18 @@ function entryEditor(entry) {
       update.stale_after = staleInput.value || null;
     }
     if (attributionSelect.value !== (entry.attribution || "")) {
-      update.attribution = attributionSelect.value || null;
+      update.attribution = attributionSelect.value;
     }
     const author = authorInput.value.trim();
     if (author !== (entry.author || "")) {
       update.author = author || null;
     }
+    const aliasValues = aliases.values();
+    if (aliasValues.join("\n") !== (entry.aliases || []).join("\n")) {
+      update.aliases = aliasValues;
+    }
     const sourceValues = sources.values();
-    if (sourceValues.join("\n") !== entry.sources.join("\n")) {
+    if (sourceValues.join("\n") !== (entry.sources || []).join("\n")) {
       update.sources = sourceValues;
     }
     return update;
@@ -1167,17 +1269,7 @@ function entryEditor(entry) {
   const messageArea = element("div");
   const saveButton = element("button", { type: "submit", class: "primary" }, "Save");
   const save = guardedButton(saveButton, () => (Object.keys(changes()).length ? null : "Nothing changed yet."));
-  const sync = () => {
-    const wanted = statusSelect.value;
-    const unarchived = entry.path.startsWith("archive/") ? entry.path.slice("archive/".length) : entry.path;
-    statusHint.textContent =
-      wanted === "archived" && entry.status !== "archived"
-        ? `Archiving moves it to archive/${entry.path}.`
-        : wanted === "active" && entry.status === "archived"
-          ? `Making it active moves it back to ${unarchived}.`
-          : "";
-    save.sync();
-  };
+  const sync = () => save.sync();
 
   const form = element(
     "form",
@@ -1190,9 +1282,9 @@ function entryEditor(entry) {
           return;
         }
         busy(saveButton, messageArea, async () => {
-          const response = await api("PATCH", `/v1/entries/${entryPathSegments(entry.path)}`, changes());
-          setFlash("success", updateSummary("Saved", response));
-          navigate(entryHref(response.path));
+          const response = await api("PATCH", `/v1/entries/${encodeURIComponent(entry.entry_id)}`, changes());
+          setFlash("success", "Entry saved.");
+          navigate(entryHref(response.entry_id));
         }).then(sync);
       },
     },
@@ -1200,22 +1292,23 @@ function entryEditor(entry) {
       "div",
       { class: "row" },
       labelled("Title", titleInput),
+      labelled("Slug", slugInput, "Optional, e.g. people/aram-grigoryan"),
       labelled("Type", typeSelect),
-      labelled("Status", element("div", { class: "stack" }, statusSelect, statusHint)),
-      labelled("Stale after", staleInput),
+      labelled("Status", statusSelect),
     ),
-    labelled("Text", bodyInput, "Markdown. Link other entries with [[path/to/entry]]."),
+    labelled("Text", bodyInput, "Markdown. Link other entries with [[ent_<ulid>|Label]]."),
     element(
       "div",
       { class: "row" },
       labelled("Attribution", attributionSelect),
       labelled("Author", authorInput, "Empty for none."),
+      labelled("Stale after", staleInput),
     ),
+    labelled("Aliases", aliases.element),
     labelled("Sources", sources.element),
     element("div", { class: "actions" }, save.element),
     messageArea,
   );
-  // Removing a source is a click, not an input; check again after it.
   for (const kind of ["input", "change", "click"]) {
     form.addEventListener(kind, () => setTimeout(sync));
   }
@@ -1223,550 +1316,120 @@ function entryEditor(entry) {
   return form;
 }
 
-/** Renames or moves an entry; links to it everywhere follow. */
-function entryMover(entry) {
-  const archived = entry.status === "archived";
-  const pathInput = element("input", {
-    type: "text",
-    class: "path",
-    value: entry.path,
-    required: true,
-    spellcheck: "false",
-    autocomplete: "off",
-    "aria-label": "New path",
-  });
-  const reason = () => {
-    const target = pathInput.value.trim();
-    if (target === entry.path) {
-      return "Type the new path first.";
-    }
-    if (!ENTRY_PATH_PATTERN.test(target)) {
-      return "A path ends in .md and has no spaces.";
-    }
-    if (target.startsWith("/") || target.split("/").some((segment) => segment === ".." || segment === "." || segment === "")) {
-      return "A path stays inside the vault, without empty, . or .. parts.";
-    }
-    if (target === "index.md") {
-      return "index.md is the vault's own page.";
-    }
-    if (target.startsWith("inbox/")) {
-      return "inbox/ holds proposals only.";
-    }
-    const liveForm = target.startsWith("archive/") ? target.slice("archive/".length) : target;
-    if (!liveForm.startsWith("entries/")) {
-      return "Entries live under entries/ (archive/entries/ when archived).";
-    }
-    if (archived && !target.startsWith("archive/")) {
-      return "An archived entry stays under archive/; make it active (Edit → Status) to bring it back.";
-    }
-    if (!archived && target.startsWith("archive/")) {
-      return "Only archived entries live under archive/; archive it with Edit → Status.";
-    }
-    return null;
-  };
-  const messageArea = element("div");
-  const moveButton = element("button", { type: "submit", class: "primary" }, "Move");
-  const move = guardedButton(moveButton, reason);
-  pathInput.addEventListener("input", move.sync);
-  move.sync();
-  return element(
-    "form",
-    {
-      class: "stack",
-      onsubmit: (event) => {
-        event.preventDefault();
-        if (reason()) {
-          return;
-        }
-        busy(moveButton, messageArea, async () => {
-          const response = await api("PATCH", `/v1/entries/${entryPathSegments(entry.path)}`, {
-            path: pathInput.value.trim(),
-          });
-          setFlash("success", updateSummary("Moved", response));
-          navigate(entryHref(response.path));
-        }).then(move.sync);
-      },
-    },
-    labelled("New path", pathInput, "Links to it in other entries are rewritten, and its reminders follow it."),
-    element("div", { class: "actions" }, move.element),
-    messageArea,
-  );
-}
-
-/** Deletes an entry; git history keeps it. */
 function entryDeleter(entry) {
   const messageArea = element("div");
-  const linkedFrom = entry.backlinks.length;
-  const deleteButton = element("button", { type: "button", class: "danger" }, "Delete entry");
+  const hardForget = checkbox("Hard forget permanently (removes DB record + VACUUM)", false);
+  const deleteButton = element("button", { type: "button", class: "danger" }, "Archive / Delete entry");
   deleteButton.addEventListener("click", () => {
-    if (!confirm(`Delete ${entry.path}? Git history keeps it, but links to it will lead nowhere.`)) {
+    const hard = hardForget.input.checked;
+    if (!confirm(hard ? `Permanently hard-forget ${entry.title}? This cannot be undone.` : `Archive ${entry.title}?`)) {
       return;
     }
     busy(deleteButton, messageArea, async () => {
-      const response = await api("DELETE", `/v1/entries/${entryPathSegments(entry.path)}`);
-      const dangling = response.dangling_links_from;
-      setFlash(
-        dangling.length ? "warning" : "success",
-        dangling.length
-          ? [
-              `Deleted ${response.path}. These entries still link to it, now to nothing: `,
-              dangling.map((path, index) => [index ? ", " : "", entryLink(path)]),
-              ".",
-            ]
-          : `Deleted ${response.path}.`,
+      const response = await api(
+        "DELETE",
+        `/v1/entries/${encodeURIComponent(entry.entry_id)}${hard ? "?hard=true" : ""}`,
       );
+      setFlash("success", `${response.entry_id}: ${response.mode}.`);
       navigate(defaultRoute());
     });
   });
   return element(
     "div",
     { class: "stack" },
-    element(
-      "p",
-      { class: "hint" },
-      linkedFrom
-        ? `${plural(linkedFrom, "entry links", "entries link")} here; those links will lead nowhere. Git history keeps the entry.`
-        : "No entry links here. Git history keeps the entry.",
-    ),
+    hardForget.label,
     element("div", { class: "actions" }, deleteButton),
     messageArea,
   );
 }
 
-/**
- * Edit, move and delete for an entry. Proposals are changed in the inbox
- * instead, and the vault's own `index.md` is not an entry the server changes.
- */
 function entryManagement(entry) {
-  if (entry.status === "inbox" || entry.path.startsWith("inbox/")) {
-    return element("p", { class: "hint" }, "This is a proposal: ", element("a", { href: "#/inbox" }, "review it in the inbox"), ".");
-  }
-  if (entry.path === "index.md") {
-    return null;
-  }
   return element(
     "section",
     { class: "stack" },
     element("h3", null, "Change this entry"),
     details("Edit", false, entryEditor(entry)),
-    details("Move or rename", false, entryMover(entry)),
-    details("Delete", false, entryDeleter(entry)),
+    details("Archive or hard-forget", false, entryDeleter(entry)),
   );
 }
 
 // ---------------------------------------------------------------------------
-// Inbox
-
-function inboxEditor(item, reload) {
-  const titleInput = element("input", { type: "text", value: item.title || "", required: true, maxlength: 300 });
-  const offered = entryTypes().some((definition) => definition.name === item.entry_type);
-  // A type the server no longer offers stays selectable only as it is.
-  const typeSelect = offered
-    ? entryTypeSelect(item.entry_type)
-    : select([[item.entry_type, `${item.entry_type} (no longer offered)`], ...entryTypes().map((definition) => [definition.name, definition.name])], item.entry_type);
-  const destinationInput = element("input", {
-    type: "text",
-    value: item.target_path || "",
-    class: "path",
-    pattern: "[^\\s]+\\.md",
-    title: "A path inside the vault ending in .md, not under inbox/ or archive/",
-  });
-  const staleInput = element("input", { type: "date", value: item.stale_after || "" });
-  const bodyInput = element("textarea", { class: "tall", required: true });
-  bodyInput.value = item.body;
-  const messageArea = element("div");
-
-  const changes = () => {
-    const update = {};
-    if (titleInput.value.trim() !== (item.title || "")) {
-      update.title = titleInput.value.trim();
-    }
-    if (typeSelect.value !== item.entry_type) {
-      update.entry_type = typeSelect.value;
-    }
-    if (destinationInput.value.trim() && destinationInput.value.trim() !== (item.target_path || "")) {
-      update.destination_path = destinationInput.value.trim();
-    }
-    if (staleInput.value && staleInput.value !== (item.stale_after || "")) {
-      update.stale_after = staleInput.value;
-    }
-    if (bodyInput.value.trimEnd() !== item.body.trimEnd()) {
-      update.body = bodyInput.value;
-    }
-    return update;
-  };
-  const saveButton = element("button", { type: "button" }, "Save, keep in inbox");
-  const acceptButton = element("button", { type: "button", class: "primary" }, "Accept with changes");
-  // Saving with nothing changed would be refused, so it is not offered.
-  const syncButtons = () => {
-    saveButton.disabled = Object.keys(changes()).length === 0;
-  };
-  for (const control of [titleInput, typeSelect, destinationInput, staleInput, bodyInput]) {
-    control.addEventListener("input", syncButtons);
-    control.addEventListener("change", syncButtons);
-  }
-  syncButtons();
-
-  const submitWith = (decision, button) => {
-    const form = button.closest(".editor");
-    const invalid = [...form.querySelectorAll("input, textarea")].find((control) => !control.checkValidity());
-    if (invalid) {
-      invalid.reportValidity();
-      return;
-    }
-    busy(button, messageArea, async () => {
-      const response = await api("POST", `/v1/inbox/review`, {
-        inbox_path: item.path,
-        decision,
-        ...changes(),
-      });
-      setFlash(
-        "success",
-        decision === "accept" ? `Accepted as ${response.final_path}.` : `Saved changes to ${response.final_path}.`,
-      );
-      reload();
-    });
-  };
-  saveButton.addEventListener("click", () => submitWith("edit", saveButton));
-  acceptButton.addEventListener("click", () => submitWith("accept", acceptButton));
-
-  return element(
-    "div",
-    { class: "editor stack" },
-    element("div", { class: "row" }, labelled("Title", titleInput), labelled("Type", typeSelect), labelled("Stale after", staleInput)),
-    labelled("Destination path", destinationInput, "Where the entry goes when accepted."),
-    labelled("Body", bodyInput),
-    element("div", { class: "actions" }, acceptButton, saveButton),
-    messageArea,
-  );
-}
-
-function mergeEditorFor(item, reload) {
-  const picker = entryPicker(item.refines || "", { required: true });
-  const bodyInput = element("textarea", { class: "tall", placeholder: "Leave empty to append this proposal's text to the entry." });
-  const messageArea = element("div");
-  const mergeButton = element("button", { type: "submit", class: "primary" }, "Merge");
-  const draftButton = element("button", { type: "button" }, "Draft merged text");
-  // A draft needs the entry to combine with.
-  const syncDraft = () => {
-    const ready = picker.input.value.trim() !== "" && picker.input.checkValidity();
-    draftButton.disabled = !ready;
-    draftButton.title = ready
-      ? "The chat model combines both texts; nothing changes until you merge."
-      : "Choose the entry to merge into first.";
-  };
-  picker.input.addEventListener("input", syncDraft);
-  picker.input.addEventListener("change", syncDraft);
-  syncDraft();
-  draftButton.addEventListener("click", () =>
-    busy(draftButton, messageArea, async () => {
-      messageArea.replaceChildren(spinnerNotice("The model is combining both texts; slow models can take a few minutes…"));
-      const draft = await api("POST", `/v1/inbox/merge-draft`, {
-        inbox_path: item.path,
-        merge_into: picker.input.value.trim(),
-      });
-      bodyInput.value = draft.body;
-      messageArea.replaceChildren(
-        notice("info", `Drafted by ${draft.drafted_by}. Check it, edit it if needed, then merge.`),
-      );
-    }).then(syncDraft),
-  );
-  return element(
-    "form",
-    {
-      class: "editor stack",
-      onsubmit: (event) => {
-        event.preventDefault();
-        busy(mergeButton, messageArea, async () => {
-          const response = await api("POST", `/v1/inbox/review`, {
-            inbox_path: item.path,
-            decision: "merge",
-            merge_into: picker.input.value.trim(),
-            body: bodyInput.value.trim() ? bodyInput.value : null,
-          });
-          setFlash("success", `Merged into ${response.final_path}.`);
-          reload();
-        });
-      },
-    },
-    labelled("Merge into", picker.element, "An existing entry."),
-    labelled("Merged text (optional)", bodyInput, "Write it, or let the model draft it."),
-    element("div", { class: "actions" }, mergeButton, draftButton),
-    messageArea,
-  );
-}
-
-function inboxCard(item, reload) {
-  const messageArea = element("div");
-  const editorArea = element("div");
-  const toggleEditor = (build) => {
-    const open = editorArea.dataset.open === build.name;
-    editorArea.replaceChildren();
-    editorArea.dataset.open = open ? "" : build.name;
-    if (!open) {
-      editorArea.append(build(item, reload));
-    }
-  };
-  const decide = (decision, button) =>
-    busy(button, messageArea, async () => {
-      const response = await api("POST", `/v1/inbox/review`, { inbox_path: item.path, decision });
-      setFlash("success", decision === "accept" ? `Accepted as ${response.final_path}.` : "Rejected and archived.");
-      reload();
-    });
-
-  // Accept never overwrites an entry: when the destination is taken, it is
-  // disabled and merging into that entry is offered instead.
-  const taken = item.destination_exists ? item.destination : null;
-  const mergeItem = taken && !item.refines ? { ...item, refines: taken } : item;
-  const openMerge = () => toggleEditor(function mergeEditor(_item, done) {
-    return mergeEditorFor(mergeItem, done);
-  });
-  const acceptButton = element(
-    "button",
-    { type: "button", class: "primary small", disabled: Boolean(taken), title: taken ? `An entry already exists at ${taken}` : null },
-    "Accept",
-  );
-  acceptButton.addEventListener("click", () => decide("accept", acceptButton));
-  const rejectButton = element("button", { type: "button", class: "danger small" }, "Reject");
-  rejectButton.addEventListener("click", () => {
-    if (confirm(`Reject “${item.title || item.path}”? It moves to the archive.`)) {
-      decide("reject", rejectButton);
-    }
-  });
-
-  const confidence = typeof item.confidence === "number" ? `${Math.round(item.confidence * 100)}% sure` : null;
-  return element(
-    "article",
-    { class: "card" },
-    element("h3", null, item.title || item.path),
-    element(
-      "div",
-      { class: "meta" },
-      badge(item.entry_type, "accent"),
-      attributionBadge(item.attribution),
-      item.due ? badge(`due ${item.due}`, daysFromToday(item.due) < 0 ? "danger" : "") : null,
-      confidence ? element("span", null, confidence) : null,
-      item.speaker ? element("span", null, `said by ${item.speaker}`) : null,
-      item.extracted_by ? element("span", null, `extracted by ${item.extracted_by}`) : item.author ? element("span", null, `from ${item.author}`) : null,
-    ),
-    element(
-      "div",
-      { class: "meta" },
-      element("span", { class: "path" }, item.destination ? `→ ${item.destination}` : item.path),
-    ),
-    taken
-      ? notice(
-          "warning",
-          "An entry already exists at ",
-          entryLink(taken),
-          ". Accept would not overwrite it: merge this proposal into it, or choose another path with Edit.",
-          " ",
-          element("button", { type: "button", class: "small", onclick: openMerge }, "Merge into it"),
-        )
-      : null,
-    item.conflicts_with.length
-      ? notice(
-          "error",
-          "Contradicts ",
-          item.conflicts_with.map((path, index) => [index ? ", " : "", entryLink(path)]),
-          ". Accepting marks both as contested.",
-        )
-      : null,
-    item.refines
-      ? notice("warning", "Adds to ", entryLink(item.refines), ". Consider merging instead of accepting.")
-      : null,
-    item.conflict_check_pending ? notice("info", "Still being compared with related entries; refresh to see whether it contradicts or adds to one.") : null,
-    item.quotes.length
-      ? element(
-          "div",
-          { class: "quotes" },
-          item.quotes.map((quote) => element("blockquote", null, `“${quote}”`)),
-        )
-      : null,
-    renderMarkdown(item.body),
-    item.sources.length
-      ? element("div", { class: "meta" }, "Sources: ", item.sources.map((source) => element("span", { class: "path" }, source)))
-      : null,
-    element(
-      "div",
-      { class: "actions" },
-      acceptButton,
-      element("button", { type: "button", class: "small", onclick: () => toggleEditor(inboxEditor) }, "Edit…"),
-      element("button", { type: "button", class: "small", onclick: openMerge }, "Merge…"),
-      rejectButton,
-    ),
-    messageArea,
-    editorArea,
-  );
-}
-
-async function inboxView(route) {
-  const list = element("div", null, spinnerNotice("Loading the inbox…"));
-  const reading = element("div");
-  const view = element(
-    "div",
-    null,
-    viewHeader("Inbox", "Proposals wait here until you accept, edit, merge or reject them."),
-    reading,
-    list,
-  );
-  const [response, unfinished] = await Promise.all([
-    api("GET", `/v1/inbox?limit=${PAGE_SIZE}&offset=${offsetFrom(route)}`),
-    unfinishedIngestJobs(),
-  ]);
-  if (unfinished.length) {
-    reading.append(
-      notice(
-        "info",
-        `${unfinished.length === 1 ? "One of your sources is" : `${unfinished.length} of your sources are`} being read; proposals appear here as each part is read. `,
-        element("button", { type: "button", class: "small", onclick: () => render() }, "Refresh"),
-        " ",
-        element("a", { href: "#/ingest" }, "See progress"),
-      ),
-    );
-  }
-  list.replaceChildren();
-  if (!response.items.length && !response.page.offset) {
-    list.append(emptyState("The inbox is empty."));
-  }
-  const reload = () => render();
-  for (const item of response.items) {
-    list.append(inboxCard(item, reload));
-  }
-  list.append(...[pager(response.page, response.items.length)].filter(Boolean));
-  return view;
-}
-
-/** Queued and running ingest jobs; none when they cannot be listed. */
-async function unfinishedIngestJobs() {
-  try {
-    const listing = await api("GET", "/v1/ingest/jobs?limit=100");
-    return listing.jobs.filter((job) => job.state === "queued" || job.state === "running");
-  } catch {
-    return [];
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Remember
-
-function proposalResult(response) {
-  if (response.outcome === "duplicate") {
-    return notice(
-      "warning",
-      "Not added: ",
-      response.duplicate_of ? entryLink(response.duplicate_of) : "an existing entry",
-      " already says this.",
-    );
-  }
-  return element(
-    "div",
-    null,
-    notice(
-      "success",
-      "Queued for review at ",
-      element("span", { class: "path" }, response.inbox_path),
-      ". ",
-      element("a", { href: "#/inbox" }, "Open the inbox"),
-    ),
-    response.conflicts_with.length
-      ? notice("error", "It contradicts ", response.conflicts_with.map((path, index) => [index ? ", " : "", entryLink(path)]), ".")
-      : null,
-    response.refines ? notice("warning", "It adds to ", entryLink(response.refines), "; you may want to merge it.") : null,
-    response.conflict_check_pending ? notice("info", "It is being compared with related entries in the background; the inbox will show if it contradicts or adds to one.") : null,
-    response.warnings.map((warning) => notice("warning", warning)),
-  );
-}
+// Remember / Capture
 
 function rememberView() {
-  const typeSelect = entryTypeSelect((entryTypes()[0] || {}).name);
-  const typeHint = element("span", { class: "hint" });
-  const titleInput = element("input", { type: "text", required: true, maxlength: 300 });
-  const bodyInput = element("textarea", { required: true });
-  // A deadline travels with the proposal; accepting it sets a deadline reminder.
-  const dueInput = element("input", { type: "date", min: localToday() });
-  const deadlineFields = element(
-    "div",
-    { class: "row" },
-    labelled("Deadline", dueInput, "Optional. When you accept the proposal, you get reminders before, on and after this date until you mark it done."),
-  );
-  const staleInput = element("input", { type: "date" });
-  const attributionSelect = select(
-    [["", "Default"], ...Object.entries(ATTRIBUTIONS)],
-    "",
-  );
-  const sources = listEditor([], "https://…, meeting 2026-12-01", "Add source");
-  const targetInput = element("input", {
-    type: "text",
-    class: "path",
-    placeholder: "Chosen from the type and title",
-    pattern: "[^\\s]+\\.md",
-    title: "A path inside the vault ending in .md",
+  const captureInput = element("textarea", {
+    required: true,
+    placeholder: "e.g. Paid Aram 25000 AMD for electrical wiring today",
   });
-
-  const syncType = () => {
-    const definition = entryTypes().find((candidate) => candidate.name === typeSelect.value);
-    typeHint.textContent = definition ? definition.description : "";
-  };
-  typeSelect.addEventListener("change", syncType);
-  syncType();
-
-  const result = element("div");
-  const submit = element("button", { type: "submit", class: "primary" }, "Propose");
-  const form = element(
+  const refInput = element("input", {
+    type: "text",
+    value: `web-${localToday()}`,
+    required: true,
+  });
+  const captureResult = element("div");
+  const captureSubmit = element("button", { type: "submit", class: "primary" }, "Capture");
+  const captureForm = element(
     "form",
     {
       class: "card stack",
       onsubmit: (event) => {
         event.preventDefault();
-        busy(submit, result, async () => {
-          const response = await api("POST", "/v1/inbox", {
-            entry_type: typeSelect.value,
-            title: titleInput.value.trim(),
-            body: bodyInput.value,
-            attribution: attributionSelect.value || null,
-            sources: sources.values(),
-            target_path: targetInput.value.trim() || null,
-            stale_after: staleInput.value || null,
-            due: dueInput.value || null,
+        busy(captureSubmit, captureResult, async () => {
+          const cs = await api("POST", "/v1/capture", {
+            source_kind: "web",
+            source_reference: refInput.value.trim() || `web-${localToday()}`,
+            content: captureInput.value,
           });
-          result.replaceChildren(proposalResult(response));
-          if (response.outcome === "proposed") {
-            titleInput.value = "";
-            bodyInput.value = "";
-            dueInput.value = "";
-          }
+          captureInput.value = "";
+          captureResult.replaceChildren(
+            notice("success", `Captured as ${cs.id} (${cs.status}). `, element("a", { href: "#/changesets" }, "Open ChangeSets")),
+            typeof renderChangeSetCard === "function" ? renderChangeSetCard(cs, () => navigate("#/changesets")) : null,
+          );
         });
       },
     },
-    element(
-      "div",
-      { class: "row" },
-      labelled("Type", element("div", { class: "stack" }, typeSelect, typeHint)),
-    ),
-    labelled("Title", titleInput),
-    deadlineFields,
-    labelled("Text", bodyInput, "Markdown. Link other entries with [[path/to/entry]], such as [[entries/people/sam]]."),
-    element(
-      "details",
-      null,
-      element("summary", null, "More options"),
-      element(
-        "div",
-        { class: "stack" },
-        element("div", { class: "row" }, labelled("Attribution", attributionSelect), labelled("Stale after", staleInput)),
-        labelled("Sources", sources.element),
-        labelled("Path", targetInput),
-      ),
-    ),
-    element("div", { class: "actions" }, submit),
+    labelled("Capture text", captureInput, "Routed atomically into Entities, Notes, Table rows, and Triggers via a ChangeSet."),
+    labelled("Source reference", refInput),
+    element("div", { class: "actions" }, captureSubmit),
   );
+
+  // Direct canonical entry form (no LLM needed).
+  const typeSelect = entryTypeSelect((entryTypes()[0] || {}).name);
+  const titleInput = element("input", { type: "text", required: true, maxlength: 300 });
+  const bodyInput = element("textarea", { placeholder: "Optional Markdown body." });
+  const directResult = element("div");
+  const directSubmit = element("button", { type: "submit" }, "Create entry directly");
+  const directForm = element(
+    "form",
+    {
+      class: "stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        busy(directSubmit, directResult, async () => {
+          const created = await api("POST", "/v1/entries", {
+            entry_type: typeSelect.value,
+            title: titleInput.value.trim(),
+            body: bodyInput.value,
+          });
+          titleInput.value = "";
+          bodyInput.value = "";
+          directResult.replaceChildren(notice("success", "Created ", entryLink(created.entry_id, created.title), "."));
+        });
+      },
+    },
+    element("div", { class: "row" }, labelled("Type", typeSelect), labelled("Title", titleInput)),
+    labelled("Body", bodyInput),
+    element("div", { class: "actions" }, directSubmit),
+    directResult,
+  );
+
   return element(
     "div",
     null,
-    viewHeader("Remember", "Write something down. It goes to the inbox for review."),
-    form,
-    result,
+    viewHeader("Capture", "Capture notes, expenses, or facts into atomic ChangeSets, or create an entry directly."),
+    captureForm,
+    captureResult,
+    details("Create entry directly (without capture routing)", false, directForm),
   );
 }
 
@@ -1946,8 +1609,8 @@ function ingestReport(report) {
     parts.push(
       notice(
         "success",
-        `${report.proposed.length} proposal${report.proposed.length === 1 ? "" : "s"} added to the inbox. `,
-        element("a", { href: "#/inbox" }, "Review them"),
+        `${report.proposed.length} proposal${report.proposed.length === 1 ? "" : "s"} created. `,
+        element("a", { href: "#/changesets" }, "Review ChangeSets"),
       ),
       element(
         "ul",
@@ -2803,7 +2466,7 @@ async function accountView() {
 const VIEWS = {
   search: searchView,
   entry: entryView,
-  inbox: inboxView,
+  inbox: (route) => VIEWS.changesets(route),
   remember: rememberView,
   assistant: assistantView,
   ingest: ingestView,

@@ -76,6 +76,8 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
     ("/v1/briefing", &["get_briefing"]),
     ("/v1/ask", &["ask_world"]),
     ("/v1/analyze", &["analyze_world"]),
+    ("/v1/export/obsidian", &["export_obsidian"]),
+    ("/v1/export/json", &["export_json"]),
     ("/v1/admin", &["admin_overview"]),
     ("/v1/admin/actions", &["administer"]),
     ("/v1/admin/history", &["admin_history"]),

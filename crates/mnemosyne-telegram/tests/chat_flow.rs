@@ -50,6 +50,7 @@ fn text_message(message_id: i64, chat: Chat, text: Option<&str>) -> Message {
         voice: None,
         audio: None,
         document: None,
+        photo: Vec::new(),
         caption: None,
     }
 }
@@ -115,6 +116,31 @@ impl FakeTelegram {
             "voice" => message.voice = Some(file),
             _ => message.document = Some(file),
         }
+        self.updates.lock().unwrap().push_back(Update {
+            update_id,
+            message: Some(message),
+            callback_query: None,
+        });
+    }
+
+    fn push_photo(&self, chat_id: i64, file: TelegramFile, caption: Option<&str>, bytes: &[u8]) {
+        let update_id = self.next_id();
+        self.files
+            .lock()
+            .unwrap()
+            .insert(file.file_id.clone(), bytes.to_vec());
+        let mut message = text_message(
+            update_id,
+            Chat {
+                id: chat_id,
+                kind: "private".to_owned(),
+                username: Some("owner".to_owned()),
+                first_name: None,
+            },
+            None,
+        );
+        message.photo = vec![file];
+        message.caption = caption.map(str::to_owned);
         self.updates.lock().unwrap().push_back(Update {
             update_id,
             message: Some(message),
@@ -197,6 +223,7 @@ struct Harness {
     bot: Arc<Bot>,
     state: Arc<BotState>,
     agent: Arc<ScriptedChatModel>,
+    extractor: Arc<ScriptedChatModel>,
     transcriber: Arc<ScriptedTranscriber>,
     taxes_id: String,
     taxes_due: NaiveDate,
@@ -241,7 +268,7 @@ impl Harness {
         let router = ModelRouter::default()
             .with_agent_model(agent.clone())
             .with_chat_model(Arc::new(ScriptedReaderAndJudge::new(
-                extractor,
+                extractor.clone(),
                 Arc::new(ScriptedChatModel::new("judge", [])),
             )))
             .with_embedder(Arc::new(HashingEmbedder::new(512)));
@@ -371,6 +398,7 @@ impl Harness {
             bot,
             state,
             agent,
+            extractor,
             transcriber,
             taxes_id: taxes.entry_id,
             taxes_due,
@@ -1141,6 +1169,19 @@ async fn voice_messages_and_files_go_to_mnemosyne() {
     harness
         .transcriber
         .push_transcript("Note that Aram sends the deck by Friday.");
+    harness.extractor.push_answer(
+        json!({
+            "summary": "Aram sends the deck by Friday",
+            "operations": [{
+                "op": "create_note",
+                "entry_type": "event",
+                "title": "Aram sends deck",
+                "body": "Aram sends the deck by Friday.",
+                "quotes": ["Note that Aram sends the deck by Friday."]
+            }]
+        })
+        .to_string(),
+    );
     harness.telegram.push_file(
         OWNER_CHAT,
         "voice",
@@ -1153,7 +1194,16 @@ async fn voice_messages_and_files_go_to_mnemosyne() {
         answers[0].text, "Heard:\nNote that Aram sends the deck by Friday.",
         "{answers:?}"
     );
-    assert!(answers[1].text.starts_with("Reading what you said"));
+    assert!(
+        answers[1].text.starts_with("Pending review ("),
+        "{answers:?}"
+    );
+    let labels: Vec<&str> = answers[1]
+        .buttons
+        .iter()
+        .map(|b| b.label.as_str())
+        .collect();
+    assert_eq!(labels, ["Confirm", "Reject"]);
     let heard = harness.transcriber.heard();
     assert_eq!(heard[0].bytes, b"OggS voice");
     assert!(heard[0].file_name.ends_with(".ogg"), "{heard:?}");
@@ -1190,4 +1240,322 @@ async fn voice_messages_and_files_go_to_mnemosyne() {
     );
     harness.bot.poll_once(0).await.unwrap();
     assert!(harness.telegram.take_sent()[0].text.contains("20 MB"));
+}
+
+#[tokio::test]
+async fn capture_renders_all_three_changeset_states_and_callbacks() {
+    let harness = Harness::start().await;
+    harness.link(OWNER_CHAT).await;
+
+    // Seed an auto_apply table and two ambiguous "Aram" people.
+    harness
+        .owner()
+        .create_table(&json!({
+            "slug": "expenses",
+            "title": "Expenses",
+            "review_policy": "auto_apply",
+            "columns": [
+                { "name": "vendor", "column_type": { "kind": "text" }, "required": true },
+                { "name": "amount", "column_type": { "kind": "money", "default_currency": "USD" }, "required": true }
+            ]
+        }))
+        .await
+        .unwrap();
+    let aram_atg = harness
+        .owner()
+        .create_entry(&CliCreateEntryRequest {
+            entry_type: "person".to_owned(),
+            title: "Aram Vardanyan".to_owned(),
+            slug: None,
+            body: "Engineer at ATG.".to_owned(),
+            status: None,
+            sensitive: false,
+            attribution: None,
+            author: None,
+            stale_after: None,
+            fields: Default::default(),
+            sources: Vec::new(),
+            aliases: vec!["Aram".to_owned()],
+            valid_from: None,
+        })
+        .await
+        .unwrap();
+    harness
+        .owner()
+        .create_entry(&CliCreateEntryRequest {
+            entry_type: "person".to_owned(),
+            title: "Aram Electric".to_owned(),
+            slug: None,
+            body: "Master electrician.".to_owned(),
+            status: None,
+            sensitive: false,
+            attribution: None,
+            author: None,
+            stale_after: None,
+            fields: Default::default(),
+            sources: Vec::new(),
+            aliases: vec!["Aram".to_owned()],
+            valid_from: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Auto-applied capture -> Applied + [Undo] -> revert.
+    harness.extractor.push_answer(
+        json!({
+            "summary": "Paid Spark Electric $450",
+            "operations": [{
+                "op": "insert_row",
+                "table": "expenses",
+                "cells": { "vendor": "Spark Electric", "amount": 450 },
+                "quotes": ["Paid Spark Electric $450 today"]
+            }]
+        })
+        .to_string(),
+    );
+    let answers = harness
+        .say(OWNER_CHAT, "/capture Paid Spark Electric $450 today")
+        .await;
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(
+        answers[0]
+            .text
+            .starts_with("Applied: Paid Spark Electric $450"),
+        "{answers:?}"
+    );
+    assert_eq!(answers[0].buttons.len(), 1);
+    assert_eq!(answers[0].buttons[0].label, "Undo");
+    assert_eq!(
+        harness.press(OWNER_CHAT, &answers[0].buttons[0]).await,
+        "Reverted."
+    );
+    let after_revert = harness.telegram.take_sent();
+    assert!(
+        after_revert
+            .iter()
+            .any(|s| s.text.starts_with("Reverted (")),
+        "{after_revert:?}"
+    );
+
+    // 2. Ambiguous entity -> needs_clarification -> candidate buttons -> resolve -> pending_review -> Confirm.
+    harness.extractor.push_answer(
+        json!({
+            "summary": "Aram Q2 review",
+            "operations": [{
+                "op": "create_note",
+                "entry_type": "event",
+                "title": "Aram Q2 review",
+                "body": "Met [[Aram]] for Q2 review.",
+                "entity_mentions": ["Aram"],
+                "quotes": ["Met Aram for Q2 review"]
+            }]
+        })
+        .to_string(),
+    );
+    let answers = harness
+        .say(OWNER_CHAT, "/capture Met Aram for Q2 review")
+        .await;
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(
+        answers[0].text.starts_with("Needs clarification ("),
+        "{answers:?}"
+    );
+    let atg_button = answers[0]
+        .buttons
+        .iter()
+        .find(|b| b.label.contains("Aram Vardanyan"))
+        .unwrap_or_else(|| panic!("no Aram Vardanyan candidate in {:?}", answers[0].buttons));
+    assert!(answers[0].buttons.iter().any(|b| b.label == "Create new"));
+    assert!(answers[0].buttons.iter().any(|b| b.label == "Skip"));
+
+    assert_eq!(harness.press(OWNER_CHAT, atg_button).await, "Resolved.");
+    let resolved_follow_up = harness.telegram.take_sent();
+    assert_eq!(resolved_follow_up.len(), 1, "{resolved_follow_up:?}");
+    assert!(
+        resolved_follow_up[0].text.starts_with("Pending review ("),
+        "{resolved_follow_up:?}"
+    );
+    let labels: Vec<&str> = resolved_follow_up[0]
+        .buttons
+        .iter()
+        .map(|b| b.label.as_str())
+        .collect();
+    assert_eq!(labels, ["Confirm", "Reject"]);
+
+    // /inbox also lists pending_review ChangeSets; press Confirm on it, then verify link to Aram Vardanyan.
+    let inbox_cards = harness.say(OWNER_CHAT, "/inbox").await;
+    assert_eq!(inbox_cards.len(), 1, "{inbox_cards:?}");
+    assert!(inbox_cards[0].text.starts_with("Pending review ("));
+    assert_eq!(
+        harness.press(OWNER_CHAT, &inbox_cards[0].buttons[0]).await,
+        "Committed."
+    );
+    let committed_follow_up = harness.telegram.take_sent();
+    assert!(
+        committed_follow_up[0].text.starts_with("Applied:"),
+        "{committed_follow_up:?}"
+    );
+    let search = harness
+        .owner()
+        .search(&mnemosyne_cli::CliSearchRequest {
+            query: "Aram Q2 review".to_owned(),
+            entry_types: Vec::new(),
+            is_entity: None,
+            include_archived: false,
+            as_of_date: None,
+            limit: Some(5),
+            offset: None,
+        })
+        .await
+        .unwrap();
+    assert!(!search.hits.is_empty());
+    let created = harness
+        .owner()
+        .get_entry(&search.hits[0].entry_id)
+        .await
+        .unwrap();
+    assert!(
+        created.body.contains(&aram_atg.entry_id),
+        "{}",
+        created.body
+    );
+
+    // 3. pending_review -> Reject.
+    harness.extractor.push_answer(
+        json!({
+            "summary": "Unwanted decision",
+            "operations": [{
+                "op": "create_note",
+                "entry_type": "decision",
+                "title": "Skip this decision",
+                "body": "Temporary idea.",
+                "quotes": ["Maybe skip this decision"]
+            }]
+        })
+        .to_string(),
+    );
+    let answers = harness
+        .say(OWNER_CHAT, "/capture Maybe skip this decision")
+        .await;
+    assert!(
+        answers[0].text.starts_with("Pending review ("),
+        "{answers:?}"
+    );
+    let reject_btn = answers[0]
+        .buttons
+        .iter()
+        .find(|b| b.label == "Reject")
+        .unwrap();
+    assert_eq!(harness.press(OWNER_CHAT, reject_btn).await, "Rejected.");
+    let rejected_follow_up = harness.telegram.take_sent();
+    assert!(
+        rejected_follow_up[0].text.starts_with("Rejected ("),
+        "{rejected_follow_up:?}"
+    );
+}
+
+#[tokio::test]
+async fn forwarded_photo_uploads_attachment_and_runs_capture() {
+    let harness = Harness::start().await;
+    harness.link(OWNER_CHAT).await;
+
+    harness.extractor.push_answer(
+        json!({
+            "summary": "Receipt from Hardware Depot",
+            "operations": [{
+                "op": "create_note",
+                "entry_type": "event",
+                "title": "Hardware Depot receipt",
+                "body": "Saved hardware store receipt photo.",
+                "quotes": ["Hardware Depot receipt photo"]
+            }]
+        })
+        .to_string(),
+    );
+    let photo = TelegramFile {
+        file_id: "photo-1".to_owned(),
+        file_name: None,
+        mime_type: Some("image/jpeg".to_owned()),
+        file_size: Some(4),
+    };
+    harness.telegram.push_photo(
+        OWNER_CHAT,
+        photo,
+        Some("Hardware Depot receipt photo"),
+        b"\xFF\xD8\xFF\xD9",
+    );
+    harness.bot.poll_once(0).await.unwrap();
+
+    let sent = harness.telegram.take_sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].text.starts_with("Pending review ("), "{sent:?}");
+    assert!(sent[0].text.contains("Receipt from Hardware Depot"));
+
+    // Confirm the ChangeSet was recorded and the capture prompt received the uploaded attachment ref.
+    let changesets = harness
+        .owner()
+        .list_changesets(None, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(changesets.changesets.len(), 1);
+    assert_eq!(
+        changesets.changesets[0].summary,
+        "Receipt from Hardware Depot"
+    );
+    let prompt = format!("{:?}", harness.extractor.requests().last().unwrap());
+    let marker = "attachment:";
+    let start = prompt
+        .find(marker)
+        .expect("attachment ref passed into capture prompt");
+    let sha256: String = prompt[start + marker.len()..].chars().take(64).collect();
+    assert_eq!(sha256.len(), 64, "{prompt}");
+    let (downloaded, mime) = harness.owner().get_attachment(&sha256).await.unwrap();
+    assert_eq!(downloaded, b"\xFF\xD8\xFF\xD9");
+    assert_eq!(mime.as_deref(), Some("image/jpeg"));
+}
+
+#[tokio::test]
+async fn attention_event_webhooks_render_trigger_done_and_snooze_buttons() {
+    let harness = Harness::start().await;
+    harness.link(OWNER_CHAT).await;
+
+    let fire_at = Utc::now() - Duration::minutes(5);
+    let created = harness
+        .owner()
+        .create_trigger(&json!({
+            "title": "Check roof inspection",
+            "body": "Call inspector before noon.",
+            "condition": {
+                "kind": "once",
+                "at": fire_at
+            },
+            "delivery_mode": "push",
+            "channels": ["telegram"]
+        }))
+        .await
+        .unwrap();
+    let trigger_id = created["trigger_id"].as_str().unwrap().to_owned();
+
+    let tick = harness.service.run_trigger_tick(Utc::now()).await.unwrap();
+    assert_eq!(tick.failed, 0, "{tick:?}");
+    assert_eq!(tick.delivered, 1, "{tick:?}");
+
+    let sent = harness.telegram.take_sent();
+    let msg = sent
+        .iter()
+        .find(|m| m.text.contains("Check roof inspection"))
+        .unwrap_or_else(|| panic!("no AttentionEvent in {sent:?}"));
+    let labels: Vec<&str> = msg.buttons.iter().map(|b| b.label.as_str()).collect();
+    assert_eq!(labels, ["Done", "Snooze 10 min"]);
+
+    assert_eq!(
+        harness.press(OWNER_CHAT, &msg.buttons[1]).await,
+        "Snoozed for 10 minutes."
+    );
+    let after_snooze = harness.owner().get_trigger(&trigger_id).await.unwrap();
+    assert_eq!(after_snooze["state"], "snoozed", "{after_snooze}");
+
+    assert_eq!(harness.press(OWNER_CHAT, &msg.buttons[0]).await, "Done.");
+    let after_done = harness.owner().get_trigger(&trigger_id).await.unwrap();
+    assert_eq!(after_done["state"], "done", "{after_done}");
 }

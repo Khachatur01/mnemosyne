@@ -308,6 +308,38 @@ impl MemoryStore {
         })
     }
 
+    /// Lists all entries with their outgoing links and backlinks, ordered by `entry_id`.
+    pub async fn list_all_entry_details(
+        &self,
+        include_archived: bool,
+    ) -> Result<Vec<EntryDetail>, StoreError> {
+        let connection = self.connection.lock().await;
+        let sql = if include_archived {
+            "SELECT entry_id FROM entries ORDER BY entry_id ASC"
+        } else {
+            "SELECT entry_id FROM entries WHERE status != 'archived' ORDER BY entry_id ASC"
+        };
+        let mut rows = connection.query(sql, ()).await?;
+        let mut entry_ids = Vec::new();
+        while let Some(row) = rows.next().await? {
+            entry_ids.push(EntryId::new(&row.get::<String>(0)?)?);
+        }
+        drop(rows);
+
+        let mut details = Vec::with_capacity(entry_ids.len());
+        for entry_id in entry_ids {
+            let entry = Self::fetch_entry_locked(&connection, &entry_id).await?;
+            let (outgoing_links, backlinks) =
+                Self::fetch_entry_links_locked(&connection, &entry_id).await?;
+            details.push(EntryDetail {
+                entry,
+                outgoing_links,
+                backlinks,
+            });
+        }
+        Ok(details)
+    }
+
     pub(crate) async fn fetch_entry_links_locked(
         connection: &Connection,
         entry_id: &EntryId,

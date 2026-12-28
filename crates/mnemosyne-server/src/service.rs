@@ -32,6 +32,7 @@ pub use analyze::is_sensitive_data_present;
 mod capture;
 mod converse;
 mod entries;
+mod export;
 mod files;
 mod ingest_jobs;
 pub use files::{

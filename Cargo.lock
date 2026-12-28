@@ -1764,6 +1764,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror",
  "tokio",
 ]
@@ -1937,6 +1938,7 @@ dependencies = [
  "clap",
  "getrandom 0.3.4",
  "mnemosyne-cli",
+ "mnemosyne-core",
  "mnemosyne-llm",
  "mnemosyne-notify",
  "mnemosyne-server",

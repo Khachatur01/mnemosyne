@@ -22,6 +22,7 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const ADMIN_JS: &str = include_str!("../assets/admin.js");
 const GRAPH_JS: &str = include_str!("../assets/graph.js");
+const V2_JS: &str = include_str!("../assets/v2.js");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
 const ICON_SVG: &str = include_str!("../assets/icon.svg");
 
@@ -103,6 +104,7 @@ pub fn build_router(config: WebConfig) -> Result<Router, WebError> {
         .route("/app.js", get(app_script))
         .route("/admin.js", get(admin_script))
         .route("/graph.js", get(graph_script))
+        .route("/v2.js", get(v2_script))
         .route("/style.css", get(stylesheet))
         .route("/icon.svg", get(icon))
         .route("/healthz", get(health_check))
@@ -126,6 +128,10 @@ async fn admin_script() -> Response {
 
 async fn graph_script() -> Response {
     asset("text/javascript; charset=utf-8", GRAPH_JS)
+}
+
+async fn v2_script() -> Response {
+    asset("text/javascript; charset=utf-8", V2_JS)
 }
 
 async fn stylesheet() -> Response {

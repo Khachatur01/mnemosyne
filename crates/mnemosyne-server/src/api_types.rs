@@ -1578,3 +1578,38 @@ pub struct WorldAnalysisResponse {
     pub synthesis_skipped_reason: Option<String>,
     pub raw_results: RawRetrievalResults,
 }
+
+// ---------------------------------------------------------------------------
+// Obsidian / OKF / JSON Export (M6)
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportOptions {
+    #[serde(default)]
+    pub include_archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedFile {
+    pub relative_path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObsidianExportBundle {
+    pub generated_at: DateTime<Utc>,
+    pub entry_count: usize,
+    pub table_count: usize,
+    pub files: Vec<ExportedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonExportSnapshot {
+    pub version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub entries: Vec<EntryView>,
+    pub table_schemas: Vec<TableView>,
+    pub tables: BTreeMap<String, Vec<TableRowView>>,
+    pub triggers: Vec<Trigger>,
+    pub changesets: Vec<ChangeSet>,
+}

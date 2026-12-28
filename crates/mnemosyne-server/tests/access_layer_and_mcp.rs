@@ -479,6 +479,8 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
             "get_briefing",
             "ask_world",
             "analyze_world",
+            "export_obsidian",
+            "export_json",
             "whoami",
             "reminder_settings",
             "list_reminders",

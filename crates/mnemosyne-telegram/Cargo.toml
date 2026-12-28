@@ -16,6 +16,7 @@ chrono-tz.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 mnemosyne-cli.workspace = true
+mnemosyne-core.workspace = true
 mnemosyne-llm.workspace = true
 reqwest.workspace = true
 serde.workspace = true

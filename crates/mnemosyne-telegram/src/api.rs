@@ -45,6 +45,9 @@ pub struct Message {
     /// Any other file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document: Option<TelegramFile>,
+    /// Photo sizes attached to a message (largest last).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub photo: Vec<TelegramFile>,
     /// Text sent with a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
@@ -215,11 +218,18 @@ impl TelegramApi for HttpTelegram {
                 "disable_web_page_preview": true,
             });
             if !buttons.is_empty() {
-                let row: Vec<_> = buttons
-                    .iter()
-                    .map(|button| json!({ "text": button.label, "callback_data": button.data }))
+                let keyboard: Vec<Vec<_>> = buttons
+                    .chunks(3)
+                    .map(|chunk| {
+                        chunk
+                            .iter()
+                            .map(|button| {
+                                json!({ "text": button.label, "callback_data": button.data })
+                            })
+                            .collect()
+                    })
                     .collect();
-                body["reply_markup"] = json!({ "inline_keyboard": [row] });
+                body["reply_markup"] = json!({ "inline_keyboard": keyboard });
             }
             self.call::<serde_json::Value>("sendMessage", body)
                 .await

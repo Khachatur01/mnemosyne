@@ -927,3 +927,73 @@ p.transcript {
   overflow-y: auto;
   white-space: pre-wrap;
 }
+
+/* Relational tables, entity dossier, changesets, briefing, and ask (M6) */
+.table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  margin: 0.75rem 0;
+}
+table.data-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.92rem;
+}
+table.data-table th,
+table.data-table td {
+  border-bottom: 1px solid var(--border);
+  padding: 0.5rem 0.65rem;
+  text-align: left;
+  vertical-align: top;
+}
+table.data-table thead th {
+  background: var(--surface-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+table.data-table tfoot td {
+  background: var(--surface-muted);
+  border-bottom: 0;
+  border-top: 2px solid var(--border);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+table.data-table th button.sort-btn {
+  background: none;
+  border: 0;
+  color: inherit;
+  font-weight: 600;
+  min-height: 0;
+  padding: 0;
+  text-align: left;
+}
+.timeline {
+  border-left: 2px solid var(--border);
+  margin: 0.5rem 0;
+  padding-left: 0.9rem;
+  display: grid;
+  gap: 0.5rem;
+}
+.timeline-item {
+  position: relative;
+}
+.citation-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.5rem;
+}
+.op-list {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.5rem 0;
+  padding-left: 1.2rem;
+}
+.op-code {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

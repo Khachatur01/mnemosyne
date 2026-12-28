@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
+use mnemosyne_core::ClarificationAnswer;
 use mnemosyne_llm::TaskRoute;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -56,7 +57,7 @@ pub enum StateError {
 }
 
 /// What a button press does.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingAction {
     Accept {
@@ -86,16 +87,42 @@ pub enum PendingAction {
     Dismiss {
         event_id: String,
     },
+    /// Revert an auto-applied ChangeSet.
+    ChangeSetRevert {
+        changeset_id: String,
+    },
+    /// Commit a pending_review ChangeSet.
+    ChangeSetCommit {
+        changeset_id: String,
+    },
+    /// Reject a pending_review or needs_clarification ChangeSet.
+    ChangeSetReject {
+        changeset_id: String,
+    },
+    /// Resolve one clarification question on a ChangeSet.
+    ChangeSetResolve {
+        changeset_id: String,
+        question_id: String,
+        answer: ClarificationAnswer,
+    },
+    /// Mark a unified Trigger done.
+    TriggerDone {
+        trigger_id: String,
+    },
+    /// Snooze a unified Trigger.
+    TriggerSnooze {
+        trigger_id: String,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PendingEntry {
     id: String,
     action: PendingAction,
 }
 
 /// A paired chat.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LinkedChat {
     /// `@username` or the name Telegram gave, for the bot's page.
     #[serde(default)]

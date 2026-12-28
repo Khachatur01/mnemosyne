@@ -917,6 +917,34 @@ impl MemoryStore {
         Self::query_tables_locked(&connection, &spec).await
     }
 
+    /// Lists all rows in a relational table, ordered deterministically by creation time then row id.
+    pub async fn list_table_rows(
+        &self,
+        slug: &TableSlug,
+        include_archived: bool,
+    ) -> Result<Vec<TableRow>, StoreError> {
+        let connection = self.connection.lock().await;
+        let record = Self::fetch_table_locked(&connection, slug).await?;
+        let select_cols = select_columns_sql(&record.schema);
+        let where_clause = if include_archived {
+            ""
+        } else {
+            " WHERE \"_status\" != 'archived'"
+        };
+        let sql = format!(
+            "SELECT {} FROM {}{} ORDER BY \"_created_at\" ASC, \"_row_id\" ASC",
+            select_cols.join(", "),
+            record.schema.slug.quoted_sql_table_name(),
+            where_clause
+        );
+        let mut rows_cursor = connection.query(&sql, ()).await?;
+        let mut result = Vec::new();
+        while let Some(row) = rows_cursor.next().await? {
+            result.push(decode_table_row(&row, &record.schema)?);
+        }
+        Ok(result)
+    }
+
     pub(crate) async fn query_tables_locked(
         connection: &Connection,
         spec: &QuerySpec,
@@ -1075,20 +1103,7 @@ impl MemoryStore {
         schema: &TableSchema,
         row_id: &RowId,
     ) -> Result<TableRow, StoreError> {
-        let mut select_cols = vec![
-            "\"_row_id\"".to_owned(),
-            "\"_status\"".to_owned(),
-            "\"_created_at\"".to_owned(),
-            "\"_updated_at\"".to_owned(),
-            "\"_source\"".to_owned(),
-        ];
-        for col in &schema.columns {
-            select_cols.push(col.name.sql_ident());
-            if matches!(col.column_type, ColumnType::Money { .. }) {
-                select_cols.push(col.name.currency_sql_ident());
-            }
-        }
-
+        let select_cols = select_columns_sql(schema);
         let sql = format!(
             "SELECT {} FROM {} WHERE \"_row_id\" = ?1",
             select_cols.join(", "),
@@ -1104,34 +1119,7 @@ impl MemoryStore {
             )));
         };
 
-        let parsed_id = RowId::new(&row.get::<String>(0)?)?;
-        let status: RowStatus = row.get::<String>(1)?.parse()?;
-        let created_at = parse_rfc3339_utc(&row.get::<String>(2)?, "created_at")?;
-        let updated_at = parse_rfc3339_utc(&row.get::<String>(3)?, "updated_at")?;
-        let source: Option<String> = row.get(4)?;
-
-        let mut cells = BTreeMap::new();
-        let mut idx = 5usize;
-        for col in &schema.columns {
-            if let Some(cell) = decode_cell_from_row(&row, idx, col)? {
-                cells.insert(col.name.clone(), cell);
-            }
-            idx += if matches!(col.column_type, ColumnType::Money { .. }) {
-                2
-            } else {
-                1
-            };
-        }
-
-        Ok(TableRow {
-            row_id: parsed_id,
-            table_slug: schema.slug.clone(),
-            status,
-            cells,
-            source,
-            created_at,
-            updated_at,
-        })
+        decode_table_row(&row, schema)
     }
 
     async fn validate_cell_references_locked(
@@ -1639,6 +1627,54 @@ fn decode_cell_from_row(
             None => Ok(None),
         },
     }
+}
+
+fn select_columns_sql(schema: &TableSchema) -> Vec<String> {
+    let mut select_cols = vec![
+        "\"_row_id\"".to_owned(),
+        "\"_status\"".to_owned(),
+        "\"_created_at\"".to_owned(),
+        "\"_updated_at\"".to_owned(),
+        "\"_source\"".to_owned(),
+    ];
+    for col in &schema.columns {
+        select_cols.push(col.name.sql_ident());
+        if matches!(col.column_type, ColumnType::Money { .. }) {
+            select_cols.push(col.name.currency_sql_ident());
+        }
+    }
+    select_cols
+}
+
+fn decode_table_row(row: &Row, schema: &TableSchema) -> Result<TableRow, StoreError> {
+    let parsed_id = RowId::new(&row.get::<String>(0)?)?;
+    let status: RowStatus = row.get::<String>(1)?.parse()?;
+    let created_at = parse_rfc3339_utc(&row.get::<String>(2)?, "created_at")?;
+    let updated_at = parse_rfc3339_utc(&row.get::<String>(3)?, "updated_at")?;
+    let source: Option<String> = row.get(4)?;
+
+    let mut cells = BTreeMap::new();
+    let mut idx = 5usize;
+    for col in &schema.columns {
+        if let Some(cell) = decode_cell_from_row(row, idx, col)? {
+            cells.insert(col.name.clone(), cell);
+        }
+        idx += if matches!(col.column_type, ColumnType::Money { .. }) {
+            2
+        } else {
+            1
+        };
+    }
+
+    Ok(TableRow {
+        row_id: parsed_id,
+        table_slug: schema.slug.clone(),
+        status,
+        cells,
+        source,
+        created_at,
+        updated_at,
+    })
 }
 
 fn decode_projected_column(

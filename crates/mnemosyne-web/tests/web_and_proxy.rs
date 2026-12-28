@@ -68,6 +68,8 @@ async fn serves_the_app_and_passes_api_calls_through() {
     for (path, content_type) in [
         ("/app.js", "text/javascript"),
         ("/admin.js", "text/javascript"),
+        ("/graph.js", "text/javascript"),
+        ("/v2.js", "text/javascript"),
         ("/style.css", "text/css"),
         ("/icon.svg", "image/svg+xml"),
     ] {
@@ -79,6 +81,13 @@ async fn serves_the_app_and_passes_api_calls_through() {
                 .unwrap()
                 .starts_with(content_type)
         );
+        if path.ends_with(".js") {
+            let js_body = asset.text().await.unwrap();
+            assert!(
+                !js_body.contains(".innerHTML") && !js_body.contains("outerHTML"),
+                "{path} must never assign to innerHTML/outerHTML"
+            );
+        }
     }
     let missing = client
         .get(format!("{web_url}/secrets.txt"))
@@ -146,6 +155,83 @@ async fn serves_the_app_and_passes_api_calls_through() {
         .await
         .unwrap();
     assert_eq!(health.status(), StatusCode::OK);
+
+    // v2 endpoints pass through cleanly: tables, query, dossier, changesets, briefing, export.
+    let person: Value = client
+        .post(format!("{web_url}/api/v1/entries"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({ "entry_type": "person", "title": "Aram Petrosyan" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let person_id = person["entry_id"].as_str().unwrap();
+
+    let table_resp = client
+        .post(format!("{web_url}/api/v1/tables"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "slug": "expenses",
+            "title": "Expenses",
+            "columns": [
+                { "name": "payee", "column_type": { "kind": "entity_ref", "target_types": ["person"] }, "required": true },
+                { "name": "amount", "column_type": { "kind": "money", "default_currency": "USD" }, "required": true }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(table_resp.status(), StatusCode::CREATED);
+
+    let row_resp = client
+        .post(format!("{web_url}/api/v1/tables/expenses/rows"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({ "cells": { "payee": person_id, "amount": 42.5 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(row_resp.status(), StatusCode::CREATED);
+
+    let query_resp: Value = client
+        .post(format!("{web_url}/api/v1/tables/query"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({ "from": "expenses", "limit": 50 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(query_resp["rows"].as_array().unwrap().len(), 1);
+
+    let dossier: Value = client
+        .get(format!("{web_url}/api/v1/entities/{person_id}/dossier"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dossier["table_slices"].as_array().unwrap().len(), 1);
+
+    for (method, path) in [
+        (reqwest::Method::GET, "/api/v1/tables"),
+        (reqwest::Method::GET, "/api/v1/changesets"),
+        (reqwest::Method::GET, "/api/v1/briefing?scope=today"),
+        (reqwest::Method::POST, "/api/v1/export/obsidian"),
+        (reqwest::Method::POST, "/api/v1/export/json"),
+    ] {
+        let resp = client
+            .request(method, format!("{web_url}{path}"))
+            .bearer_auth(OWNER_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
 }
 
 #[tokio::test]

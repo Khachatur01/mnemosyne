@@ -1,9 +1,10 @@
 //! Typed REST client and CLI types for talking to `mnemosyne-server`.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, Utc};
-use mnemosyne_core::ClaimAttribution;
+use mnemosyne_core::{ChangeSet, ClaimAttribution, ClarificationResponse};
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -1087,5 +1088,728 @@ impl MnemosyneRestClient {
             .send()
             .await?;
         decode_json_response(response).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v2 World Model API (Entities Dossier, Tables, Attachments, Capture/ChangeSets,
+// Unified Triggers, Briefing, Ask/Analyze, Obsidian/JSON Export)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliCaptureRequest {
+    pub source_kind: String,
+    pub source_reference: String,
+    #[serde(default)]
+    pub format: CliSourceFormat,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliListChangeSetsResponse {
+    pub changesets: Vec<ChangeSet>,
+    #[serde(default)]
+    pub page: Option<CliPageInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliAttachmentMeta {
+    pub attachment_ref: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    pub mime: String,
+    pub extension: String,
+    pub byte_length: usize,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliExportedFile {
+    pub relative_path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliObsidianExportBundle {
+    pub generated_at: DateTime<Utc>,
+    pub entry_count: usize,
+    pub table_count: usize,
+    pub files: Vec<CliExportedFile>,
+}
+
+impl MnemosyneRestClient {
+    pub async fn entity_dossier(&self, entry_id: &str) -> Result<Value, CliError> {
+        let clean_id = entry_id.trim();
+        let response = self
+            .http
+            .get(format!("{}/v1/entities/{clean_id}/dossier", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn list_tables(&self, include_archived: bool) -> Result<Value, CliError> {
+        let mut query = Vec::new();
+        if include_archived {
+            query.push(("include_archived", "true".to_owned()));
+        }
+        let response = self
+            .http
+            .get(format!("{}/v1/tables", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .query(&query)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn create_table(&self, schema: &Value) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/tables", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(schema)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn get_table(&self, slug: &str) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .get(format!("{}/v1/tables/{}", self.base_url, slug.trim()))
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn alter_table(&self, slug: &str, ops: &Value) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .patch(format!("{}/v1/tables/{}", self.base_url, slug.trim()))
+            .bearer_auth(&self.bearer_token)
+            .json(ops)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn archive_table(&self, slug: &str) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .delete(format!("{}/v1/tables/{}", self.base_url, slug.trim()))
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn insert_row(
+        &self,
+        slug: &str,
+        cells: &Value,
+        source: Option<&str>,
+    ) -> Result<Value, CliError> {
+        let mut body = serde_json::json!({ "cells": cells });
+        if let Some(src) = source {
+            body["source"] = serde_json::json!(src);
+        }
+        let response = self
+            .http
+            .post(format!("{}/v1/tables/{}/rows", self.base_url, slug.trim()))
+            .bearer_auth(&self.bearer_token)
+            .json(&body)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn get_row(&self, slug: &str, row_id: &str) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .get(format!(
+                "{}/v1/tables/{}/rows/{}",
+                self.base_url,
+                slug.trim(),
+                row_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn update_row(
+        &self,
+        slug: &str,
+        row_id: &str,
+        changes: &Value,
+    ) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .patch(format!(
+                "{}/v1/tables/{}/rows/{}",
+                self.base_url,
+                slug.trim(),
+                row_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .json(changes)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn archive_row(
+        &self,
+        slug: &str,
+        row_id: &str,
+        hard: bool,
+        force: bool,
+    ) -> Result<Value, CliError> {
+        let mut query = Vec::new();
+        if hard {
+            query.push(("hard", "true"));
+        }
+        if force {
+            query.push(("force", "true"));
+        }
+        let response = self
+            .http
+            .delete(format!(
+                "{}/v1/tables/{}/rows/{}",
+                self.base_url,
+                slug.trim(),
+                row_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .query(&query)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn query_tables(&self, spec: &Value) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/tables/query", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(spec)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn put_attachment(
+        &self,
+        bytes: Vec<u8>,
+        filename: Option<&str>,
+        mime: Option<&str>,
+    ) -> Result<CliAttachmentMeta, CliError> {
+        let mut query = Vec::new();
+        if let Some(name) = filename {
+            query.push(("filename", name.to_owned()));
+        }
+        if let Some(media) = mime {
+            query.push(("mime", media.to_owned()));
+        }
+        let response = self
+            .http
+            .post(format!("{}/v1/attachments", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .query(&query)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                mime.unwrap_or("application/octet-stream"),
+            )
+            .body(bytes)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn get_attachment(
+        &self,
+        sha256: &str,
+    ) -> Result<(Vec<u8>, Option<String>), CliError> {
+        let response = self
+            .http
+            .get(format!(
+                "{}/v1/attachments/{}",
+                self.base_url,
+                sha256.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            let status_code = status.as_u16();
+            let body_bytes = response.bytes().await?;
+            if let Ok(wire_error) = serde_json::from_slice::<WireErrorResponse>(&body_bytes) {
+                return Err(CliError::HttpStatus {
+                    status: status_code,
+                    code: wire_error.code,
+                    message: wire_error.error,
+                });
+            }
+            return Err(CliError::HttpStatus {
+                status: status_code,
+                code: "http_error".to_owned(),
+                message: String::from_utf8_lossy(&body_bytes).into_owned(),
+            });
+        }
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|val| val.to_str().ok())
+            .map(str::to_owned);
+        let bytes = response.bytes().await?.to_vec();
+        Ok((bytes, mime))
+    }
+
+    pub async fn capture(&self, request: &CliCaptureRequest) -> Result<ChangeSet, CliError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/capture", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn list_changesets(
+        &self,
+        status: Option<&str>,
+        page: CliPage,
+    ) -> Result<CliListChangeSetsResponse, CliError> {
+        let mut query = Vec::new();
+        if let Some(status) = status {
+            query.push(("status", status.to_owned()));
+        }
+        page.add_to(&mut query);
+        let response = self
+            .http
+            .get(format!("{}/v1/changesets", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .query(&query)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn get_changeset(&self, changeset_id: &str) -> Result<ChangeSet, CliError> {
+        let response = self
+            .http
+            .get(format!(
+                "{}/v1/changesets/{}",
+                self.base_url,
+                changeset_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn resolve_changeset(
+        &self,
+        changeset_id: &str,
+        answers: &[ClarificationResponse],
+    ) -> Result<ChangeSet, CliError> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/changesets/{}/resolve",
+                self.base_url,
+                changeset_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({ "answers": answers }))
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn commit_changeset(
+        &self,
+        changeset_id: &str,
+        edited_operations: Option<&Value>,
+    ) -> Result<ChangeSet, CliError> {
+        let body = match edited_operations {
+            Some(ops) => serde_json::json!({ "edited_operations": ops }),
+            None => serde_json::json!({}),
+        };
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/changesets/{}/commit",
+                self.base_url,
+                changeset_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .json(&body)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn reject_changeset(
+        &self,
+        changeset_id: &str,
+        reason: Option<&str>,
+    ) -> Result<ChangeSet, CliError> {
+        let body = match reason {
+            Some(text) => serde_json::json!({ "reason": text }),
+            None => serde_json::json!({}),
+        };
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/changesets/{}/reject",
+                self.base_url,
+                changeset_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .json(&body)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn revert_changeset(&self, changeset_id: &str) -> Result<ChangeSet, CliError> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/changesets/{}/revert",
+                self.base_url,
+                changeset_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn list_triggers(
+        &self,
+        state: Option<&str>,
+        condition_kind: Option<&str>,
+        context_entity_id: Option<&str>,
+        page: CliPage,
+    ) -> Result<Value, CliError> {
+        let mut query = Vec::new();
+        if let Some(state) = state {
+            query.push(("state", state.to_owned()));
+        }
+        if let Some(kind) = condition_kind {
+            query.push(("condition_kind", kind.to_owned()));
+        }
+        if let Some(entity_id) = context_entity_id {
+            query.push(("context_entity_id", entity_id.to_owned()));
+        }
+        page.add_to(&mut query);
+        let response = self
+            .http
+            .get(format!("{}/v1/triggers", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .query(&query)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn create_trigger(&self, request: &Value) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/triggers", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn get_trigger(&self, trigger_id: &str) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .get(format!(
+                "{}/v1/triggers/{}",
+                self.base_url,
+                trigger_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn done_trigger(&self, trigger_id: &str) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/triggers/{}/done",
+                self.base_url,
+                trigger_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn snooze_trigger(
+        &self,
+        trigger_id: &str,
+        wait: Option<&str>,
+        until: Option<&str>,
+    ) -> Result<Value, CliError> {
+        let body = match (wait, until) {
+            (Some(w), None) => serde_json::json!({ "in": w }),
+            (None, Some(u)) => serde_json::json!({ "until": u }),
+            (Some(_), Some(_)) => {
+                return Err(CliError::Config(
+                    "specify either `in` or `until`, not both".to_owned(),
+                ));
+            }
+            (None, None) => serde_json::json!({}),
+        };
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/triggers/{}/snooze",
+                self.base_url,
+                trigger_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .json(&body)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn dismiss_trigger(&self, trigger_id: &str) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/triggers/{}/dismiss",
+                self.base_url,
+                trigger_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn get_briefing(
+        &self,
+        scope: Option<&str>,
+        entity_id: Option<&str>,
+    ) -> Result<Value, CliError> {
+        let mut query = Vec::new();
+        if let Some(scope) = scope {
+            query.push(("scope", scope.to_owned()));
+        }
+        if let Some(entity_id) = entity_id {
+            query.push(("entity_id", entity_id.to_owned()));
+        }
+        let response = self
+            .http
+            .get(format!("{}/v1/briefing", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .query(&query)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn ask(&self, request: &Value) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/ask", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn analyze(&self, request: &Value) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/analyze", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn export_obsidian(
+        &self,
+        include_archived: bool,
+    ) -> Result<CliObsidianExportBundle, CliError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/export/obsidian", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({ "include_archived": include_archived }))
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn export_json(&self, include_archived: bool) -> Result<Value, CliError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/export/json", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({ "include_archived": include_archived }))
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+}
+
+/// Validates and writes an [`CliObsidianExportBundle`] strictly inside `output_dir`,
+/// refusing any traversal (`..`), absolute paths, or Windows separators.
+pub fn write_obsidian_bundle(
+    output_dir: &Path,
+    bundle: &CliObsidianExportBundle,
+) -> Result<Vec<PathBuf>, CliError> {
+    std::fs::create_dir_all(output_dir).map_err(|error| {
+        CliError::Config(format!(
+            "cannot create export directory `{}`: {error}",
+            output_dir.display()
+        ))
+    })?;
+    let canonical_root = std::fs::canonicalize(output_dir).map_err(|error| {
+        CliError::Config(format!(
+            "cannot resolve export directory `{}`: {error}",
+            output_dir.display()
+        ))
+    })?;
+
+    let mut written = Vec::with_capacity(bundle.files.len());
+    for file in &bundle.files {
+        let rel = safe_bundle_relative_path(&file.relative_path)?;
+        let destination = canonical_root.join(&rel);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                CliError::Config(format!(
+                    "cannot create directory `{}`: {error}",
+                    parent.display()
+                ))
+            })?;
+            let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
+                CliError::Config(format!(
+                    "cannot resolve parent `{}`: {error}",
+                    parent.display()
+                ))
+            })?;
+            if !canonical_parent.starts_with(&canonical_root) {
+                return Err(CliError::Config(format!(
+                    "refused export path escaping `{}`: `{}`",
+                    canonical_root.display(),
+                    file.relative_path
+                )));
+            }
+        }
+        std::fs::write(&destination, &file.content).map_err(|error| {
+            CliError::Config(format!("cannot write `{}`: {error}", destination.display()))
+        })?;
+        written.push(destination);
+    }
+    Ok(written)
+}
+
+fn safe_bundle_relative_path(raw: &str) -> Result<PathBuf, CliError> {
+    if raw.is_empty() || raw.starts_with('/') || raw.contains('\\') || raw.contains('\0') {
+        return Err(CliError::Config(format!(
+            "unsafe relative path in export bundle: `{raw}`"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(CliError::Config(format!(
+                "unsafe relative path in export bundle: `{raw}`"
+            )));
+        }
+        let path = Path::new(segment);
+        let mut components = path.components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(part)), None) => clean.push(part),
+            _ => {
+                return Err(CliError::Config(format!(
+                    "unsafe relative path in export bundle: `{raw}`"
+                )));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_obsidian_bundle_writes_valid_files_and_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = CliObsidianExportBundle {
+            generated_at: Utc::now(),
+            entry_count: 1,
+            table_count: 1,
+            files: vec![
+                CliExportedFile {
+                    relative_path: "entries/people/aram.md".to_owned(),
+                    content: "---\ntype: person\n---\nHello\n".to_owned(),
+                },
+                CliExportedFile {
+                    relative_path: "tables/payments.csv".to_owned(),
+                    content: "id\r\n1\r\n".to_owned(),
+                },
+            ],
+        };
+        let written = write_obsidian_bundle(dir.path(), &good).unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(dir.path().join("entries/people/aram.md").is_file());
+        assert!(dir.path().join("tables/payments.csv").is_file());
+
+        for bad_path in [
+            "../escape.md",
+            "/etc/passwd",
+            "entries/../../escape.md",
+            "entries\\escape.md",
+            "",
+        ] {
+            let bad = CliObsidianExportBundle {
+                generated_at: Utc::now(),
+                entry_count: 1,
+                table_count: 0,
+                files: vec![CliExportedFile {
+                    relative_path: bad_path.to_owned(),
+                    content: "bad".to_owned(),
+                }],
+            };
+            assert!(
+                write_obsidian_bundle(dir.path(), &bad).is_err(),
+                "must reject `{bad_path}`"
+            );
+        }
     }
 }
