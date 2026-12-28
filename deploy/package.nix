@@ -48,7 +48,7 @@ rustPlatform.buildRustPackage {
   doCheck = false;
 
   meta = {
-    description = "Mnemosyne: always-on OKF-in-git memory and knowledge-sharing service (REST + MCP, CLI, web UI)";
+    description = "Mnemosyne: always-on Personal World Model service (REST + MCP, CLI, web UI, Telegram bot)";
     mainProgram = "mnemosyne-server";
   };
 }

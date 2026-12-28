@@ -1,12 +1,13 @@
 # NixOS module: `mnemosyne-server` as a hardened system service, plus the
 # optional `mnemosyne-web` UI and `mnemosyne-telegram` bot in front of it.
 #
-# Nix only says where the service runs. Its configuration (models, reminder
+# Nix only says where the service runs. Its configuration (models, delivery
 # channels, entry types) lives in /var/lib/mnemosyne and changes through the
 # admin API: the web UI, REST `/v1/admin`, MCP `administer` or
 # `mnemosyne-cli admin`. The service has one user, its owner: on first start the
 # server writes the owner token to /var/lib/mnemosyne/admin.token, readable by
-# the `mnemosyne` group, and keeps the vault in /var/lib/mnemosyne/vault.
+# the `mnemosyne` group, and keeps its canonical Turso store (memory.turso),
+# attachments, raw archive, and configuration in /var/lib/mnemosyne.
 {
   config,
   lib,

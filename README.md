@@ -1,117 +1,113 @@
 # Mnemosyne
 
-An always-on personal memory service, written in Rust.
+An always-on **Personal World Model** service, written in Rust.
 
-Knowledge lives as [OKF](docs/architecture.md) Markdown files (YAML frontmatter) in one git repository, the **vault**. The service is the only writer of that repository: every change goes through validation and provenance, and lands as a git commit. Search runs on a Turso index that can be deleted and rebuilt from the files at any time.
+All canonical state lives in a single state directory (`<state-dir>`), backed by **Turso SQLite (`memory.turso`) as the single canonical ACID database** alongside content-addressed binary blobs (`attachments/` and `raw/`) and encrypted configuration (`config.turso` + `master.key`). OKF Markdown / Obsidian (`entries/*.md` + `tables/*.csv`) and JSON snapshots are produced on demand via export rather than acting as the internal storage engine.
 
-- **One owner.** The service serves one person. Every client presents the owner token from `<state-dir>/admin.token`; it may do everything, and any other request is refused.
-- **Review first.** New knowledge — written by an agent, extracted from a chat log, or typed in the CLI — goes to the vault's `inbox/` and becomes `active` only after review (`accept`, `edit`, `merge`, `reject`).
-- **Provenance on every claim.** Entries record their sources, who said it, and whether it was stated or inferred by a model. Extracted items must quote their source verbatim.
-- **Commitments and reminders.** Entries of type `commitment` carry a `due` date and a `completed` date; routines carry a repeating schedule (cron). You, or an agent with the token, can also set reminders: in 10 minutes, at a time, or on a schedule. One scheduler sends all of them in your time zone, on time, through the channels you choose, with snooze and done (also as Telegram buttons).
+- **One owner.** The service serves one person. Every client presents the owner token from `<state-dir>/admin.token`; it may do everything, and any other request is refused with 401.
+- **Entities, Notes & Relational Tables.** Identifiable entities (`person`, `organization`, `project`, `place`, `asset`) get stable `ent_<ulid>` IDs, alias disambiguation (`resolve`), temporal field history (`phone`, `role`, `address`), and atomic entity merges. Knowledge notes (`decision`, `preference`, `concept`, `event`, `reference`, `sensitive`) connect via `[[wikilinks]]`. User-defined relational tables (`mnemosyne-tables`) live as typed `tbl_<slug>` SQL tables for structured facts (payments, memberships, budgets, vacations, todos) with safe parameterized `JOIN`/`SUM`/`AsOfDate` queries and instant **Entity Dossiers**.
+- **Atomic `ChangeSet` Capture.** `POST /v1/capture` routes text, voice transcripts, attachments, and passive connector payloads into a single `ChangeSet` (`needs_clarification`, `pending_review`, or `applied` for `auto_apply` owner-direct tables), with intra-bundle `$temp_ref` linking, verbatim source-quote verification, and 1-call `revert`.
+- **Unified Triggers & Attention.** Prospective memory (`once`, `cron`, `deadline`, `data_date_relative`, `data_threshold`, `drift`, `context`) lives in `memory.turso`. Updating a table row atomically recomputes linked `data_date_relative` trigger dates; `context` triggers stay pull-only for `GET /v1/briefing`.
+- **Privacy-Aware `ask` & `analyze`.** Natural-language Q&A (`POST /v1/ask`) and presets (`POST /v1/analyze`) run deterministic SQL/dossier/briefing/search retrieval and synthesize cited answers (`[row:row_...]`, `[entry:ent_...]`). Any query touching `sensitive: true` entries or tables routes strictly to `sensitive_chat` (local/self-hosted only, never falls back to cloud `chat`).
 
-Clients reach it over a REST API, over MCP (Streamable HTTP at `/mcp`) for AI agents, through `mnemosyne-cli`, through `mnemosyne-web`, an optional web UI that runs as its own program, and through `mnemosyne-telegram`, an optional Telegram bot.
+Clients reach it over a REST API (`/v1/*`), MCP Streamable HTTP (`/mcp`), `mnemosyne-cli`, `mnemosyne-web` (optional SPA + API pass-through), and `mnemosyne-telegram` (optional Telegram bot).
 
-How to set it up and use it, step by step: [`docs/user-guide.md`](docs/user-guide.md).
+Step-by-step usage: [`docs/user-guide.md`](docs/user-guide.md). Design and connector specs: [`docs/architecture.md`](docs/architecture.md), [`docs/implementation-plan.md`](docs/implementation-plan.md), [`docs/connectors.md`](docs/connectors.md).
 
 ## Status
 
-Milestones M0–M4 are complete: storage, index and search, access layer, ingestion and review, reminders (commitments then; deadlines are reminders now). From later milestones, the web UI, configuration through the admin API (UI, REST, MCP, CLI), the NixOS module with a VM test, and a first Telegram bot are done. The service has since become single-user: one owner token and one vault. See [`docs/implementation-plan.md`](docs/implementation-plan.md) for the plan, what each milestone verified, and its known limits.
+Milestones M1–M7 of the Mnemosyne v2 Personal World Model are complete: Turso-canonical `MemoryStore`, relational tables (`mnemosyne-tables`) and attachments, channel-agnostic `CapturePipeline` and atomic `ChangeSet`s, unified `Trigger`s and briefings, privacy-aware `ask`/`analyze`, Obsidian/CSV and JSON exports, updated CLI/Web/Telegram clients, documentation, and NixOS module + VM verification. See [`docs/implementation-plan.md`](docs/implementation-plan.md) for details.
 
 ## Build
 
 The toolchain comes from the Nix flake:
 
 ```bash
-nix develop                     # Rust stable, clippy, rustfmt, git, cmake
+nix develop                     # Rust stable, clippy, rustfmt, cmake
 cargo build --release           # target/release/mnemosyne-server, mnemosyne-cli, mnemosyne-web, mnemosyne-telegram
 nix build                       # or: package them into ./result/bin
 ```
 
 ## Run
 
-`mnemosyne-server` needs only a state directory and an address. Everything else is configuration it keeps in that directory and changes through its admin API: from the web UI, `mnemosyne-cli admin`, REST `/v1/admin` or the MCP tool `administer`. There is no configuration file.
+`mnemosyne-server` needs only a state directory and an address. Everything else is configuration it keeps in that directory and changes through its admin API: from the web UI, `mnemosyne-cli admin`, REST `/v1/admin`, or the MCP tool `administer`. There is no configuration file.
 
 ```bash
 mnemosyne-server --state-dir /var/lib/mnemosyne --listen 127.0.0.1:8080   # or MNEMOSYNE_STATE_DIR, MNEMOSYNE_LISTEN
 ```
 
-On first start the server writes the owner token to `<state-dir>/admin.token` (mode 0640) and creates the vault. Sign in with the token, then add models and reminder channels. If the token leaks or is lost, stop the server and run `mnemosyne-server --state-dir … reset-admin-token`; the old token stops working. A state directory from an earlier multi-space build is upgraded at start (see the user guide).
+On first start the server writes the owner token to `<state-dir>/admin.token` (mode 0640) and initializes `memory.turso` and `config.turso`. Sign in with the token, then add models and delivery channels. If the token leaks or is lost, stop the server and run `mnemosyne-server --state-dir … reset-admin-token`; the old token stops working.
 
 The state directory holds:
 
 | Path | Contents |
 |---|---|
-| `vault/` | The git repository: `index.md`, entries under `entries/<type folder>/`, proposals in `inbox/`, archived entries and rejected proposals in `archive/` |
+| `memory.turso` | Single canonical ACID database: entries, aliases, field history, links, BM25 terms, embeddings, table schemas, `tbl_<slug>` tables, `table_refs`, `changesets`, `triggers`, `attention_events`, `delivery_attempts`, and `owner_preference` |
 | `admin.token` | The owner token (mode 0640) |
-| `config.turso` | The configuration, as numbered revisions (what changed, and why), and secrets such as model API keys, encrypted with `master.key` |
-| `master.key` | The key that encrypts stored secrets (mode 0600). Back it up with the rest; without it, stored secrets must be entered again |
-| `notify.turso` | The reminder settings, the reminder and delivery log |
-| `jobs.turso` | The ingest queue (background extraction jobs) |
-| `index.turso` | The search index; a cache, rebuilt from the vault when missing |
-| `raw/` | Content-addressed archive of ingested sources |
+| `config.turso` | Configuration revisions and encrypted secrets |
+| `master.key` | AES-256-GCM key that seals stored secrets (mode 0600). Back it up with the rest; without it, stored secrets must be re-entered |
+| `attachments/` | Content-addressed binary attachments (`<sha256[0..2]>/<sha256>.<ext>`) |
+| `raw/` | Immutable content-addressed archive of captured/ingested raw sources (`<sha256[0..2]>/<sha256>`) |
+| `notify.turso` | Legacy reminder settings and delivery log (`/v1/reminders`) |
+| `jobs.turso` | Background ingest job queue (`/v1/ingest`) |
 
 ### What the owner configures
 
 | Area | What it sets |
 |---|---|
-| Entry types | The types entries may have, all editable and removable (ten to start with). Each has a folder, a description that guides extraction, and one option, `extractable`. Types carry no behaviour: dates and schedules are reminders |
-| Models | Providers, each reached through an adapter (this build: `openai-compatible` for hosted or local servers such as Ollama and `anthropic`), and which models serve each route, in order with fallbacks (one for embeddings): `chat`, `agent` (the assistant; empty uses `chat`) and `embed`. The service uses only generic options (answer length, reasoning effort, vector size); each adapter maps them and declares what it takes, so a provider is one module to add or replace. Changing the embedder re-indexes the vault |
-| Reminders | Delivery channels (`log` to the server journal, `webhook` with an optional bearer token) and the scheduler: tick interval, delivery attempts, give-up age |
-| General | The names the owner goes by in sources (so extraction knows who "I" is), the git identity for the service's commits, and the ingestion limits and similarity thresholds |
+| Entry types | 11 seed types (`person`, `organization`, `project`, `place`, `asset` with `identifiable: true`; `decision`, `preference`, `concept`, `event`, `reference`, `sensitive`), all editable and removable. Each has an export folder, a description guiding extraction, `extractable`, `identifiable`, and `tracked_fields` (`track_history`, `match_key`) |
+| Models | Providers reached through adapters (`openai-compatible` for hosted or local servers such as Ollama/llama.cpp, and `anthropic`), and ordered routes for five tasks: `chat`, `sensitive_chat` (local/self-hosted only, never falls back), `agent` (falls back to `chat`), `embed` (single model), and `transcribe` |
+| Channels & schedule | Delivery channels (`log` to the server journal, `webhook` with an optional bearer token) and scheduler tick interval, max delivery attempts, and give-up age |
+| General | The names the owner goes by in sources (so extraction marks owner statements `stated-by-owner`), custom instructions (`assistant`, `extraction`), and capture/ingest thresholds |
 
-Every request is checked when it is read: identifiers, URLs, emails and numbers have types that only hold valid values, and each choice (a review decision, an adapter, a channel kind) has its own shape, so combinations that cannot work are refused with a 400 naming the field. Every change is also checked before it is stored: a change that cannot be put to use (a provider without its API key, a webhook without a URL) is refused and nothing is written. Accepted changes apply at once, without a restart, and are recorded as a new revision; two edits at once cannot overwrite each other.
+Every request is validated into checked newtypes and tagged enums with `deny_unknown_fields`, and every admin change is validated before a new revision is written and swapped into the live runtime without a restart.
 
 ## CLI
 
-`mnemosyne-cli` talks to the REST API. Set `MNEMOSYNE_URL` (default `http://127.0.0.1:8080`) and `MNEMOSYNE_TOKEN` or `MNEMOSYNE_TOKEN_FILE` (the owner token); add `--json` for raw responses.
+`mnemosyne-cli` talks to the REST API. Set `MNEMOSYNE_URL` (default `http://127.0.0.1:8080`) and `MNEMOSYNE_TOKEN` or `MNEMOSYNE_TOKEN_FILE` (the owner token); add `--json` for raw JSON responses.
 
 ```bash
+mnemosyne-cli whoami
+mnemosyne-cli create --type person --title "Aram Grigoryan" --alias Aram --field role=CTO
+mnemosyne-cli get ent_01J...                  # or: mnemosyne-cli read ent_01J...
 mnemosyne-cli search "dentist appointment"
-mnemosyne-cli read entries/people/bob.md
-mnemosyne-cli chat "What did I promise Bob?"
-mnemosyne-cli edit entries/people/bob.md --title "Bob Lee" --extra team=firmware
-mnemosyne-cli mv entries/people/bob.md entries/people/bob-lee.md
-mnemosyne-cli rm entries/people/bob-lee.md
+mnemosyne-cli entity resolve "Aram"
+mnemosyne-cli entity dossier ent_01J...
+mnemosyne-cli entity merge --source ent_01A... --target ent_01B...
 
-mnemosyne-cli remember --type commitment \
-  --title "Renew passport" --body "Before the March trip." --due 2027-02-01
-mnemosyne-cli ingest --format chat-json export.json --owner Alice
+mnemosyne-cli table create --file expenses-schema.json
+mnemosyne-cli table insert expenses --cell vendor="Spark Electric" --cell amount=148.75 --cell paid_on=2026-12-28
+mnemosyne-cli table query --from expenses --limit 20
 
-mnemosyne-cli inbox list
-mnemosyne-cli inbox accept inbox/renew-passport.md
-mnemosyne-cli inbox merge inbox/bob-moved.md --into entries/people/bob.md
-mnemosyne-cli inbox reject inbox/noise.md
+mnemosyne-cli attach put receipt.jpg
+mnemosyne-cli capture --text "Paid Spark Electric $148.75 today" --source-kind cli
+mnemosyne-cli changeset list --status pending_review
+mnemosyne-cli changeset resolve chg_01J... --answer q_01=ent_01J...
+mnemosyne-cli changeset commit chg_01J...
+mnemosyne-cli changeset revert chg_01J...
 
-mnemosyne-cli remind "Renew passport" --due 2027-02-01   # a deadline
-mnemosyne-cli upcoming --link entries/commitments/renew-passport.md
-mnemosyne-cli finish 1f3a9c2e7b6d4a10                    # done: no more notices
+mnemosyne-cli trigger create --file trigger.json
+mnemosyne-cli trigger list
+mnemosyne-cli brief --scope today
+mnemosyne-cli ask "How much did we spend on renovation?"
+mnemosyne-cli analyze --preset entity_dossier_brief --entity ent_01J...
 
-mnemosyne-cli notify show
-mnemosyne-cli notify set --lead-days 7,1 --at 08:30 --timezone Europe/Berlin
-mnemosyne-cli remind "Check the oven" --in 10m
-mnemosyne-cli upcoming
-mnemosyne-cli reminders
-mnemosyne-cli whoami                          # checks the token; reminders and entry types on offer
+mnemosyne-cli export obsidian ./obsidian-vault
+mnemosyne-cli export json ./backup.json
 
-mnemosyne-cli admin show                      # owner names, models, entry types, reminders, committer
+mnemosyne-cli admin show
 mnemosyne-cli admin apply '{"action": "set_owner_names", "names": ["Alice"]}'
-mnemosyne-cli admin models local              # the models a provider offers
-mnemosyne-cli admin history
 ```
-
-Entry types start as `commitment`, `decision`, `person`, `preference`, `project`, `event`, `reference`, `concept`, `sensitive` and `routine`; the owner may change, remove or add any.
 
 ## Web UI
 
-`mnemosyne-web` is a separate, optional program. It serves a single-page app and passes the app's `/api/v1/*` calls through to `mnemosyne-server`, so the server needs no CORS and the browser talks to one origin:
+`mnemosyne-web` is an optional static single-page app that proxies `/api/*` to `mnemosyne-server`, keeping no state or secrets of its own and enforcing a strict Content Security Policy (all untrusted text rendered via DOM text nodes).
 
 ```bash
 mnemosyne-web --listen 127.0.0.1:8081 --upstream http://127.0.0.1:8080
 ```
 
-Sign in with the owner token (`admin.token`). Search and read entries (Markdown with wikilinks and backlinks), explore them as an Obsidian-style knowledge graph (whole, or around one entry), review the inbox (accept, edit, merge, reject, with source quotes and conflicts), set and finish reminders and deadlines (on the Reminders page or an entry's page), propose entries, ingest text or files, change your reminder settings, and link a Telegram chat. Every list comes in pages. An Administration section has tabs for entry types, models, reminders, general settings and the configuration history. The token stays in the browser tab (or in local storage if you tick "keep me signed in"); `mnemosyne-web` keeps no state and holds no secrets. Pages carry a strict content security policy, and entry text is never inserted as HTML.
-
-`mnemosyne-web` takes `--timeout-seconds` (300; ingestion waits for the model) and `--max-body-bytes` (8 MiB). Each flag can also be set from the environment: `MNEMOSYNE_WEB_LISTEN`, `MNEMOSYNE_URL`, `MNEMOSYNE_WEB_TIMEOUT_SECONDS` and `MNEMOSYNE_WEB_MAX_BODY_BYTES`.
+Views: **Search**, **Tables** (filter/sort/inline-edit/totals/CSV), **Graph**, **ChangeSets** (grouped review, inline clarifications, 1-click Undo), **Briefing**, **Ask**, **Assistant**, **Capture**, **Ingest**, **Reminders**, **Settings**, **Admin**, and **Entity Dossier** pages.
 
 ## NixOS
 
@@ -132,64 +128,53 @@ The flake exports a module that runs `mnemosyne-server` as a hardened system ser
 }
 ```
 
-`mnemosyne-cli` is installed with `MNEMOSYNE_URL` set. The service can write only under `/var/lib/mnemosyne` (and any `extraWritablePaths`); the vault is `/var/lib/mnemosyne/vault`. `nix build .#checks.x86_64-linux.vm` boots the services in a VM and configures them entirely through the admin API.
+`mnemosyne-cli` is installed with `MNEMOSYNE_URL` set. The service can write only under `/var/lib/mnemosyne` (and any `extraWritablePaths`). `nix build .#checks.x86_64-linux.vm` boots `mnemosyne`, `mnemosyne-web`, and `mnemosyne-telegram` in a NixOS VM and exercises the v2 workflow end-to-end.
+
 ## API
 
-All endpoints except `/healthz` need `Authorization: Bearer <owner token>`.
+All endpoints except `/healthz` require `Authorization: Bearer <owner token>`.
 
-| Method | Path | Purpose |
-|---|---|---|
-| `GET` | `/healthz` | Liveness |
-| `GET` | `/v1/session` | Checks the token: whether reminders are available, the entry types |
-| `POST` | `/v1/converse` | The assistant's answer to a conversation: it searches, reads, proposes to the inbox, sets reminders and reviews the inbox when asked |
-| `POST` | `/v1/search` | Hybrid (BM25 + vector) search |
-| `GET` | `/v1/entries/{path}` | Read an entry and its link neighborhood |
-| `PATCH` | `/v1/entries/{path}` | Change any field, the status or the path (links to it follow) |
-| `DELETE` | `/v1/entries/{path}` | Delete an entry |
-| `GET` `POST` | `/v1/inbox` | List the inbox; propose an entry |
-| `POST` | `/v1/inbox/review` | `accept`, `edit`, `merge` or `reject` a proposal |
-| `POST` | `/v1/inbox/merge-draft` | The chat model's draft of a merged text; changes nothing |
-| `POST` | `/v1/ingest` | Queue a source for extraction into the inbox (202, a job) |
-| `GET` | `/v1/ingest/jobs`, `/v1/ingest/jobs/{id}` | Ingest jobs and their progress; `DELETE` cancels |
-| `GET` | `/v1/graph` | Entries and the wikilinks between them |
-| `GET` `PUT` | `/v1/notifications/preferences` | Reminder settings |
-| `GET` `POST` | `/v1/reminders` | Sent reminders and how they were delivered; set a reminder (`in`, `at`, `cron` or a deadline `due`) |
-| `GET` | `/v1/reminders/upcoming` | Reminders and deadlines to come (`?link=` for one entry's); `POST /v1/reminders/upcoming/{id}/done` finishes one, `DELETE` cancels it |
-| `POST` | `/v1/reminders/{event_id}/snooze`, `/v1/reminders/{event_id}/done` | Snooze or finish a sent reminder |
-| `GET` | `/v1/admin` | Configuration (never secrets) |
-| `POST` | `/v1/admin/actions` | One change, such as `{"action": "set_owner_names", "names": ["Alice"]}` |
-| `GET` | `/v1/admin/providers/{provider}/models` | The models a provider offers, to pick one for a task |
-| `GET` | `/v1/admin/history` | Configuration revisions |
+| Group | Endpoints |
+|---|---|
+| Health & session | `GET /healthz`, `GET /v1/session` |
+| Entries & entities | `POST /v1/entries`, `GET/PATCH/DELETE /v1/entries/{entry_id}`, `GET /v1/entities/resolve`, `POST /v1/entities/merge`, `GET /v1/entities/{entry_id}/history`, `GET /v1/entities/{entry_id}/dossier` |
+| Relational tables | `GET/POST /v1/tables`, `GET/PATCH/DELETE /v1/tables/{slug}`, `POST /v1/tables/{slug}/rows`, `GET/PATCH/DELETE /v1/tables/{slug}/rows/{row_id}`, `POST /v1/tables/query` |
+| Attachments | `POST /v1/attachments`, `GET /v1/attachments/{sha256}` |
+| Capture & ChangeSets | `POST /v1/capture`, `GET /v1/changesets`, `GET /v1/changesets/{changeset_id}`, `POST /v1/changesets/{changeset_id}/{resolve,commit,reject,revert}` |
+| Search, graph & Q&A | `POST /v1/search`, `GET /v1/graph`, `POST /v1/ask`, `POST /v1/analyze`, `POST /v1/converse` |
+| Triggers, briefing & reminders | `GET/POST /v1/triggers`, `GET /v1/triggers/{trigger_id}`, `POST /v1/triggers/{trigger_id}/{done,snooze,dismiss}`, `GET /v1/briefing`, `GET/PUT /v1/notifications/preferences`, `GET/POST /v1/reminders`, `GET /v1/reminders/upcoming`, `POST /v1/reminders/upcoming/{id}/done`, `DELETE /v1/reminders/upcoming/{id}`, `POST /v1/reminders/{event_id}/{snooze,done}` |
+| Ingest & transcribe | `POST /v1/ingest`, `POST /v1/ingest/file`, `POST /v1/transcribe`, `GET /v1/ingest/jobs`, `GET/DELETE /v1/ingest/jobs/{job_id}` |
+| Export | `POST /v1/export/obsidian`, `POST /v1/export/json` |
+| Admin | `GET /v1/admin`, `POST /v1/admin/actions`, `GET /v1/admin/history`, `GET /v1/admin/providers/{provider}/models` |
 
-The MCP endpoint `/mcp` serves the tools `converse`, `search`, `read`, `update_entry`, `delete_entry`, `remember`, `ingest`, `ingest_file`, `transcribe`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `graph`, `review_inbox`, `whoami`, `reminder_settings`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `finish_reminder`, `snooze_reminder`, `reminder_done`, `admin_overview`, `administer`, `provider_models` and `admin_history`, with the same token. Every REST function has an MCP tool and the other way round (only `/healthz` is REST-only); a test in `crates/mnemosyne-server/src/parity.rs` fails when a route is added without its counterpart.
-
-The admin actions are `put_model_provider`, `remove_model_provider`, `route_task`, `put_channel`, `remove_channel`, `set_reminder_schedule`, `set_ingest_settings`, `set_committer`, `set_owner_names`, `put_entry_type` and `remove_entry_type`; the MCP `administer` tool describes the fields of each. Secrets go in as `"api_key": {"set": "..."}` (or `"clear"`) and never come back out.
+Every REST operation (except `/healthz`) has a matching MCP tool on `POST /mcp`, enforced by `crates/mnemosyne-server/src/parity.rs`.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `crates/mnemosyne-core` | Domain types: entry kinds, lifecycle, claim attribution (no I/O) |
-| `crates/mnemosyne-okf` | Parse and render OKF Markdown, wikilinks; unknown frontmatter keys survive a round trip |
-| `crates/mnemosyne-store` | The git-backed vault: batch commits, archive, `hard_forget`, raw source archive |
-| `crates/mnemosyne-index` | Turso index: full-text, vectors, link graph, rebuilds |
-| `crates/mnemosyne-llm` | Routes each model task to a provider (OpenAI-compatible, Anthropic); `HashingEmbedder` and `ScriptedChatModel` are test doubles |
-| `crates/mnemosyne-ingest` | Ingestion pipeline: secret scan, extraction with verified quotes, dedupe, conflict check |
-| `crates/mnemosyne-config` | Versioned configuration revisions and secrets sealed with the master key (`config.turso`) |
-| `crates/mnemosyne-notify` | Reminder planner, reminder and delivery log, delivery channels, the owner's preference |
-| `crates/mnemosyne-server` | `mnemosyne-server`: REST, MCP, owner token, admin API, live reconfiguration, reminder scheduler |
+| `crates/mnemosyne-core` | Pure domain types: checked newtypes, entry types & tracked fields, lifecycle, claim attribution, `ChangeSet`, `Trigger` primitives (zero I/O) |
+| `crates/mnemosyne-tables` | Pure relational table schema, 12 column types, row validator, and parameterized `QuerySpec` SQL compiler (zero I/O) |
+| `crates/mnemosyne-okf` | OKF Markdown + YAML frontmatter serializer/parser and `[[wikilink]]` parser/rewriter for interchange & Obsidian export |
+| `crates/mnemosyne-store` | Turso-canonical `MemoryStore` (`memory.turso`), `AttachmentStore` (`attachments/`), `RawArchive` (`raw/`), BM25 + vector search, dynamic `tbl_<slug>` tables, `ChangeSet` undo log, triggers & briefing |
+| `crates/mnemosyne-llm` | Model router (`chat`, `sensitive_chat`, `agent`, `embed`, `transcribe`), adapters (`openai-compatible`, `anthropic`), capture/query/synthesis prompts, shared assistant loop, test doubles |
+| `crates/mnemosyne-ingest` | `CapturePipeline` (`ChangeSet` extraction, quote verification, entity disambiguation), file/PDF/DOCX/audio handling, secret scan, background ingest queue |
+| `crates/mnemosyne-config` | Append-only configuration revisions and AES-256-GCM sealed secrets (`config.turso` + `master.key`) |
+| `crates/mnemosyne-notify` | Unified `Trigger` evaluation & briefing math, `DeliveryChannel` (`log`, `webhook`), reminder planner & Turso log |
+| `crates/mnemosyne-server` | `mnemosyne-server`: REST, MCP, owner token, admin API, live reconfiguration, scheduler, ask/analyze, Obsidian & JSON export |
 | `crates/mnemosyne-cli` | `mnemosyne-cli` |
-| `crates/mnemosyne-web` | `mnemosyne-web`: the web UI (static app in `assets/`, no build step) and its API pass-through |
-| `crates/mnemosyne-telegram` | `mnemosyne-telegram`: the Telegram bot, a REST client with its own page and API (token, pairing, settings) that also receives reminder pushes |
-| `migrations/` | SQL migrations for the Turso databases |
-| `deploy/` | Nix package, NixOS module (`mnemosyne.nix`), VM test, hermetic workspace check |
-| `docs/` | Architecture, implementation plan, user guide |
+| `crates/mnemosyne-web` | `mnemosyne-web`: static SPA (`assets/`, no build step) and `/api/*` pass-through |
+| `crates/mnemosyne-telegram` | `mnemosyne-telegram`: thin Telegram bot client with its own setup page/state and reminder push endpoint |
+| `migrations/` | SQL migrations (`0001_memory_v2.sql`, `0005_configuration.sql`) |
+| `deploy/` | Nix package, NixOS module (`mnemosyne.nix`), VM test (`vm-test.nix`), hermetic workspace check |
+| `docs/` | Architecture, implementation plan, world-model plan, passive connector contract, user guide |
 
 ## Development
 
 ```bash
-nix develop --command bash -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets && cargo test --workspace'
+nix develop --command bash -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace'
+git diff --check
 nix flake check
 ```
 
-Tests never call real model providers: they use scripted models, the hashing test embedder, or loopback fake servers. Agents working in this repository should read [`AGENTS.md`](AGENTS.md) first.
+Tests never call real model providers: they use `ScriptedChatModel`, `HashingEmbedder`, or loopback fake servers. Agents working in this repository should read [`AGENTS.md`](AGENTS.md) first.

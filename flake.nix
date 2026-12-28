@@ -1,5 +1,5 @@
 {
-  description = "Mnemosyne: an always-on memory and knowledge-sharing service (OKF in git, Rust)";
+  description = "Mnemosyne: an always-on Personal World Model service (Turso SQLite, Rust)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";

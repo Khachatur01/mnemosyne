@@ -1,88 +1,91 @@
 # Mnemosyne: Architecture
 
 ## 1. Guiding principles
-1. **Files are the source of truth, and the index is disposable.** OKF Markdown in git is canonical. Everything else (search, vectors, graph) is a rebuildable cache.
-2. **The service is the only writer.** Clients never touch the repo directly, so validation and provenance are always applied.
-3. **Nothing enters the KB unreviewed at first.** Everything lands in an inbox with provenance, and promotion is a separate step.
-4. **Provenance on every claim.** Each claim records its source, who said it, and whether it was stated or AI-inferred.
-5. **One owner, one vault.** The service serves one person. All knowledge is one git repository (the vault), and one owner token opens everything; there is no access control inside.
+1. **Turso SQLite (`memory.turso`) is the single canonical ACID store.** Entities, knowledge notes, links, BM25 terms, dense vectors, dynamic relational tables (`tbl_<slug>`), cross-references (`table_refs`), `ChangeSet`s, and unified `Trigger`s all live in one ACID database under `<state-dir>`. There is no git vault and no separate disposable index cache.
+2. **OKF / Obsidian is an interchange format.** OKF Markdown with YAML frontmatter and `[[wikilinks]]` is parsed for body links and materialized on demand (`POST /v1/export/obsidian`) alongside RFC-4180 CSV table exports and canonical JSON snapshots (`POST /v1/export/json`).
+3. **The service is the only writer.** Clients interact strictly through the authenticated REST (`/v1/*`) and MCP (`/mcp`) gateway so schema validation, quote verification, temporal history tracking, and transactional `table_refs`/`DataDateRelative` updates always hold.
+4. **Atomic `ChangeSet` capture with review & 1-call undo.** Natural-language captures and passive connector events go through nonce-fenced extraction and deterministic validation into a `ChangeSet` (`needs_clarification`, `pending_review`, or `applied` for `auto_apply` tables from owner-direct sources), with inverse snapshots (`undo_log_json`) for atomic 1-call `revert`.
+5. **Provenance & privacy boundaries.** Every entry and table row records its sources/attribution; extracted items require verbatim quotes verified against the archived raw source. Reads touching `sensitive: true` entries or tables route strictly to `ModelRoute::SensitiveChat` (local/self-hosted only, never falling back to cloud `chat`).
+6. **One owner.** The service serves one person via `<state-dir>/admin.token`; there are no users, roles, scopes, or inner access control.
 
 ## 2. Component overview
 
 ```mermaid
-flowchart LR
-  subgraph Clients
-    MCP[AI clients via MCP]
-    WEB[Web UI / PWA]
-    CLI[CLI]
-    TG[Telegram bot]
+flowchart TB
+  subgraph Clients["External Thin Clients (Zero Routing Logic)"]
+    TG[mnemosyne-telegram]
+    WEB[mnemosyne-web SPA]
+    CLI[mnemosyne-cli]
+    MCP_C[MCP Agents]
+    CONN[Passive Connectors]
   end
-  subgraph Service["Rust service (single binary)"]
-    GW[API gateway: REST + MCP + owner token]
-    CORE[Knowledge core: read, write, promote]
-    PIPE[Ingestion pipeline]
-    SCHED[Scheduler: pollers, reminders, staleness]
-    IDX[Index: FTS + vectors + link graph]
+
+  subgraph Server["mnemosyne-server (REST /v1/* + MCP /mcp)"]
+    CRUD[Entries, Entities & Tables API]
+    CAP[Capture Router -> Atomic ChangeSet]
+    TRIG[Unified Trigger & Attention Engine]
+    ASK[Query & Analysis Planner: SQL + Dossier + Search]
+    EXP[Obsidian / OKF / CSV / JSON Exporter]
   end
-  subgraph Storage
-    RAW[(Raw archive)]
-    INBOX[(Inbox queue)]
-    REPOS[(Vault: one git repo, OKF)]
-    DB[(Turso: index, jobs, reminders, config)]
+
+  subgraph StateDir["Single Canonical State Directory (<state-dir>)"]
+    DB[(memory.turso — Single ACID Store:\nentries + entity_aliases + entity_field_history + entry_links\n+ entry_terms + entry_embeddings + table_schemas + tbl_<slug> + table_refs\n+ changesets + triggers + attention_events + delivery_attempts)]
+    CFG[(config.turso + master.key + admin.token)]
+    AUX[(notify.turso + jobs.turso)]
+    ATTACH[(attachments/<sha256[0..2]>/<sha256>.<ext>)]
+    RAW[(raw/<sha256[0..2]>/<sha256>)]
   end
-  subgraph Sources
-    CHAT[Chat exports / agent pushes]
-    GCAL[Google Calendar + Gmail]
-    MSG[Telegram / Slack / others]
-  end
-  Clients --> GW --> CORE
-  Sources --> PIPE --> INBOX --> CORE
-  PIPE --> RAW
-  CORE --> REPOS
-  CORE --> IDX --> DB
-  SCHED --> PIPE
-  SCHED --> TG
+
+  Clients --> CRUD & CAP & ASK & EXP
+  CAP --> RAW & DB
+  CRUD --> DB & ATTACH
+  ASK --> DB
+  TRIG --> DB
+  TRIG -- AttentionEvent / Reminder webhook --> Clients
+  EXP --> DB
 ```
 
 | Component | Responsibility |
 |---|---|
-| Gateway | REST and MCP (HTTP) endpoints; accepts the owner token (`admin.token`) and nothing else |
-| Knowledge core | CRUD on OKF documents, git commits, link maintenance, promotion and archive |
-| Ingestion pipeline | normalize → extract (LLM) → dedupe → conflict-check → inbox |
-| Index | Full-text, embeddings, backlink graph, rebuilt from the repos at any time |
-| Scheduler | Pollers, reminders (once, repeating, and deadlines with lead-day, due-day and overdue notices; entries carry no dates), `stale_after` sweeps, digests |
-| LLM router | Config maps four routes (`chat`, `agent`, `embed` and `transcribe`) to local or cloud models; chat models also hold conversations with tool calls |
-| Assistant | `POST /v1/converse`: a stateless tool loop on the `agent` model over a read-and-propose subset of the MCP tools (no direct edits or administration); clients send the conversation |
-| Files and speech | `POST /v1/ingest/file` takes any file and decides: text, Markdown and chat JSON as they are, PDF and DOCX for their text (`mnemosyne_ingest::files`), audio through the `transcribe` route (an OpenAI-compatible `/audio/transcriptions` adapter), anything else refused; the text then goes through ingest as usual |
+| Gateway (`mnemosyne-server`) | REST (`/v1/*`) and MCP Streamable HTTP (`/mcp`) endpoints enforcing strict parity (`parity.rs`) and owner-token auth |
+| `MemoryStore` (`mnemosyne-store`) | Single ACID store over `memory.turso`: entity/note CRUD, `resolve_entity`, atomic `merge_entities`, `entity_field_history`, `entity_dossier`, dynamic `tbl_<slug>` tables, `table_refs`, BM25 + vector hybrid search, `ChangeSet` commit/revert, triggers & briefing |
+| Relational Tables (`mnemosyne-tables`) | Pure schema & column type system (12 types), row validation, and parameterized `QuerySpec` SQL compiler (zero raw SQL interpolation) |
+| Capture Pipeline (`mnemosyne-ingest`) | Raw archive -> secret scan -> catalog load -> nonce-fenced LLM multi-op extraction -> verbatim quote verification -> entity disambiguation & schema check -> `ChangeSet` |
+| Unified Trigger & Attention Engine (`mnemosyne-notify` + scheduler) | Evaluates `Once`, `Cron`, `Deadline`, `DataDateRelative` (reactively updated on table row edits), `DataThreshold`, `Drift`, and `Context` (`PullOnly`) triggers; delivers `Push` and batched `Digest` `AttentionEvent`s over `DeliveryChannel`s (`log`, `webhook`) and builds `BriefingReport`s |
+| Query & Analysis Planner (`ask` / `analyze`) | Plans deterministic `QuerySpec`s, `EntityDossier`s, `BriefingReport`s, and hybrid searches; runs math in SQLite; synthesizes cited prose (`[row:row_...]`, `[entry:ent_...]`) with strict `SensitiveChat` isolation |
+| LLM Router (`mnemosyne-llm`) | Routes five tasks (`chat`, `sensitive_chat`, `agent`, `embed`, `transcribe`) to `openai-compatible` or `anthropic` adapters; hosts the shared assistant loop (`POST /v1/converse`) |
+| Exporter (`service/export.rs`) | On-demand Obsidian/OKF Markdown (`[[Human Title]]` links + related table slices) + RFC-4180 CSV (`tables/<slug>.csv`) and canonical JSON v2 snapshot |
 
-## 3. Storage & hybrid model
-- **Canonical storage:** OKF in git (one repository, the vault at `<state-dir>/vault`, outside this project), with a Turso (embedded, SQLite-compatible) index alongside.
-- **Vault layout:** `index.md` at the root; entries under `entries/<type folder>/`; proposals in `inbox/`; archived entries in `archive/entries/` and rejected proposals in `archive/inbox/`. Type folders live only under `entries/`, so they never meet the service's own folders.
-- **Commit rate:** batch writes and commit per logical operation rather than per fact.
-- **Hard-forget:** raw material lives outside git in `RawArchive`. Forgetting an entry performs an explicit history and ODB rewrite of the vault plus index/raw purge.
-- **Hybrid model:** typed facts carry `type` and frontmatter fields (Knowledge Base side); free-form concept notes link via `[[wikilinks]]` (Second Brain side) in the same OKF format.
+## 3. Canonical state directory (`<state-dir>`)
 
-## 4. Knowledge model
-- **Typed entries:** commitment, decision, person, preference, project, event, reference, concept, sensitive (plus arbitrary custom OKF types).
-- **Lifecycle states:** `inbox → active → contested → stale → archived`.
-- **Claim attribution:** `stated-by-owner`, `stated-by-other`, `ai-inferred`. Inferred claims are visibly marked.
-- **Progressive disclosure:** `index.md` per folder, which agents read first before drilling down.
-- **Links:** `[[entries/people/sam]]` names an entry by its path without `.md`. A link by a unique file name (`[[sam]]`) is written out as the full path when the entry is saved.
+```text
+<state-dir>/
+├── admin.token                        # Single-owner bearer token (0640)
+├── master.key                         # 32-byte AES-256-GCM key for sealing secrets (0600)
+├── config.turso                       # Append-only configuration revisions + sealed secrets
+├── memory.turso                       # Canonical ACID database (0001_memory_v2.sql)
+├── notify.turso                       # Legacy reminder state & delivery log
+├── jobs.turso                         # Background ingest queue
+├── attachments/<xx>/<sha256>.<ext>    # Content-addressed binary files (max 25 MiB)
+└── raw/<xx>/<sha256>                  # Immutable raw capture/ingest archive
+```
+
+- **Real `hard_forget`:** Deleting an entry or row permanently removes its database rows (`DELETE` + `VACUUM`-compatible SQL cleanup) without needing git history/ODB rewrites.
+- **No `git2` or `index.turso`:** Links, BM25 terms, embeddings, and `table_refs` are updated atomically inside the same SQLite transaction as every entry/table mutation.
+
+## 4. Knowledge & relational data model
+- **Entities (`is_entity = 1`):** Default seed types `person`, `organization`, `project`, `place`, `asset` (plus custom `identifiable: true` types). Carry immutable `ent_<26-char-ulid>` IDs, optional `slug`, `aliases`, arbitrary `fields_json`, and `tracked_fields` (`track_history` writes `entity_field_history` intervals; `match_key` populates `entity_aliases`).
+- **Knowledge Notes (`is_entity = 0`):** Default seed types `decision`, `preference`, `concept`, `event`, `reference`, `sensitive` (`extractable: false`). Carry `body` Markdown with `[[ent_<ulid>]]` or `[[ent_<ulid>|Label]]` wikilinks tracked in `entry_links`.
+- **Lifecycle states:** `active`, `contested`, `stale`, `archived` (with `inbox` retained in core lifecycle parsing for compatibility).
+- **Claim attribution:** `stated-by-owner`, `stated-by-other`, `ai-inferred`.
+- **Relational Tables:** User-defined schemas stored in `table_schemas`, backed by `tbl_<slug_underscored>` tables with system columns (`_row_id` as `row_<ulid>`, `_status`, `_created_at`, `_updated_at`, `_source`) and typed user columns (`text`, `integer`, `decimal`, `money`, `bool`, `date`, `datetime`, `enum`, `entity_ref`, `row_ref`, `multi_entity_ref`, `attachment`). Every `EntityRef`, `MultiEntityRef`, and `RowRef` is reverse-indexed in `table_refs` inside the row-write transaction.
 
 ## 5. Owner and access
-- **One owner.** The service has one user. On first start it writes a random owner token to `<state-dir>/admin.token` (mode 0640). Every client (web UI, CLI, MCP agents, the Telegram bot) presents that token and may do everything; anything else gets 401. `reset-admin-token` writes a new one.
-- **Owner names** in the configuration tell extraction which speakers are the owner, so their statements are `stated-by-owner`.
-- **No inner access control.** There are no users, agents, roles, scopes or audit log. Whoever should not see everything should not hold the token.
+- **One owner.** On first start `mnemosyne-server` writes a random bearer token to `<state-dir>/admin.token` (mode 0640). Every client presents that token and may do everything; anything else gets 401. `mnemosyne-server --state-dir ... reset-admin-token` writes a new token.
+- **Owner names** in configuration identify which speakers in captured/ingested sources receive `stated-by-owner` attribution.
+- **Privacy routing:** `sensitive_chat` never falls back to `chat`, ensuring sensitive entries (`sensitive: true` or type `sensitive`) and sensitive tables (`sensitive: true`) are never sent to cloud chat models during `ask` or `analyze`.
 
-## 6. Deployment (NixOS)
-- Ships as a Nix package and NixOS module from this repository (same pattern as `anning` and `lamy`), imported into `hosts/ephen/apps.nix` in the `infrastructure` repo behind Caddy (`memory.ephen.net` placeholder) on a loopback port.
-- The vault, raw archive, and Turso databases live in the state directory (`/var/lib/mnemosyne`), outside this project.
-
-## 7. Telegram (M5 design)
-- **Separate service `mnemosyne-telegram`**, a client of the REST gateway like `mnemosyne-web` and the CLI, with its own page and API (`/api/v1/*`, the owner token checked against the server) for its Telegram token, pairing chats, conversation settings and optionally a model of its own (it then runs the shared assistant loop itself, calling the server's MCP tools), and its own state directory (secrets sealed under its own key). It is an optional systemd unit; it never touches the server's state files or the vault, so untrusted Telegram input stays away from the server's `master.key` and the repository.
-- **Bot token** is held only by the bot process. It is not stored in the service configuration.
-- **Reminders (outbound):** an ordinary `webhook` channel POSTs the `ReminderEvent` to a local endpoint on the bot, authenticated with a shared bearer secret (sealed in configuration, as webhook tokens are). The bot formats the message, adds inline buttons, and sends it to every linked chat. The scheduler's retry and abandon rules apply unchanged. The bot is down means the delivery fails and retries on later ticks.
-- **Pairing:** the bot pairs chats itself, with its own page and API; the service knows nothing about chats.
-- **Inbound (capture and review):** the bot acts with the owner token. Free text and forwarded messages go to `ingest`; `/inbox` lists proposals with accept/reject buttons through the existing review calls.
-- **Planned — conversational agent mode:** today the bot is a thin command/ingest surface over the REST API. Next, it should run an interactive tool-calling chat loop (like Claude Code, Codex, or Antigravity) so the owner can talk to it naturally and the model decides when to search/read for recall, when to propose knowledge notes (`remember` / `ingest`) or set reminders and deadlines, and when to just answer.
-- **Polling:** only the bot calls `getUpdates` (or receives the webhook).
+## 6. Deployment (NixOS) & external clients
+- **NixOS module (`deploy/mnemosyne.nix`):** Runs `mnemosyne-server` as a hardened systemd unit (`StateDirectory = "mnemosyne"`, `ProtectSystem = "strict"`, `MemoryDenyWriteExecute = true`, etc.) with state in `/var/lib/mnemosyne`, plus optional `mnemosyne-web` and `mnemosyne-telegram` units.
+- **`mnemosyne-web`:** Optional static SPA + `/api/*` pass-through to `mnemosyne-server`. Holds no state or secrets and enforces a strict CSP.
+- **`mnemosyne-telegram`:** Optional external bot with its own state directory (`/var/lib/mnemosyne-telegram`), web setup page/API, sealed secrets (`state.json` + `master.key`), and `POST /reminders` push receiver. Forwards text/voice/files to `POST /v1/capture` / `/v1/ingest/file`, renders `ChangeSet` states (Undo / Clarification buttons / Commit & Reject), delivers `AttentionEvent`s, and runs the assistant loop over MCP.
