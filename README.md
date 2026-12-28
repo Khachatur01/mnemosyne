@@ -105,7 +105,7 @@ mnemosyne-cli admin apply '{"action": "set_owner_names", "names": ["Alice"]}'
 mnemosyne-web --listen 127.0.0.1:8081 --upstream http://127.0.0.1:8080
 ```
 
-Views: **Today** (Quick Capture, ChangeSets, Briefing & Triggers), **Ask** (Ask, Analyze & Chat), **Knowledge** (Search, List/Graph & Entity Dossiers), **Tables** (Typed SQL Tables & Queries), and **Settings** (Models & Routes, Triggers & Notifications, Entry Types, Export & Capture Jobs, General & History).
+Views: **Today** (Quick Capture, ChangeSets, Briefing & Triggers), **Ask** (Ask, Analyze & Chat), **Knowledge** (Search, List/Graph & Entity Dossiers), **Tables** (Typed SQL Tables & Queries), **Capture Jobs** (Bulk File Capture & Job Queue), **Export** (Obsidian `.tar`/`.json` & JSON Backup), and **Settings** (Models & Routes, Triggers & Notifications, Entry Types, General & History).
 
 ## NixOS
 

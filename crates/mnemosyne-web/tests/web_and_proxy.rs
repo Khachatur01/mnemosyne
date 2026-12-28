@@ -74,6 +74,8 @@ async fn serves_the_app_and_passes_api_calls_through() {
         ("/views/knowledge.js", "text/javascript"),
         ("/views/graph.js", "text/javascript"),
         ("/views/tables.js", "text/javascript"),
+        ("/views/jobs.js", "text/javascript"),
+        ("/views/export.js", "text/javascript"),
         ("/views/settings.js", "text/javascript"),
         ("/style.css", "text/css"),
         ("/icon.svg", "image/svg+xml"),
@@ -524,6 +526,8 @@ fn js_assets_avoid_inline_styles_raw_replace_children_and_missing_core_imports()
         "views/knowledge.js",
         "views/graph.js",
         "views/tables.js",
+        "views/jobs.js",
+        "views/export.js",
         "views/settings.js",
     ];
 

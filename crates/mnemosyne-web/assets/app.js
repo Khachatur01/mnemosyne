@@ -1,4 +1,4 @@
-// Mnemosyne v2 Web UI entry point: boot, sign-in, 5-item shell, hash router,
+// Mnemosyne v2 Web UI entry point: boot, sign-in, 7-item shell, hash router,
 // live Today pending badge, and global Cmd/Ctrl+K quick search palette.
 
 import {
@@ -32,6 +32,8 @@ import { todayView } from "./views/today.js";
 import { askView } from "./views/ask.js";
 import { entryDetailView, knowledgeView } from "./views/knowledge.js";
 import { tablesView } from "./views/tables.js";
+import { jobsView } from "./views/jobs.js";
+import { exportView } from "./views/export.js";
 import { settingsView } from "./views/settings.js";
 
 const NAV_ITEMS = [
@@ -39,6 +41,8 @@ const NAV_ITEMS = [
   ["ask", "Ask", "ask"],
   ["knowledge", "Knowledge", "knowledge"],
   ["tables", "Tables", "tables"],
+  ["jobs", "Capture Jobs", "upload"],
+  ["export", "Export", "download"],
   ["settings", "Settings", "settings"],
 ];
 
@@ -48,6 +52,8 @@ const VIEWS = {
   knowledge: { render: knowledgeView, wide: false, nav: "knowledge", title: "Knowledge" },
   entry: { render: entryDetailView, wide: true, nav: "knowledge", title: "Knowledge" },
   tables: { render: tablesView, wide: true, nav: "tables", title: "Tables" },
+  jobs: { render: jobsView, wide: false, nav: "jobs", title: "Capture Jobs" },
+  export: { render: exportView, wide: false, nav: "export", title: "Export" },
   settings: { render: settingsView, wide: false, nav: "settings", title: "Settings" },
 };
 

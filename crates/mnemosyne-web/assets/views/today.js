@@ -364,7 +364,7 @@ function quickCaptureCard(onCaptured) {
             notice(
               "success",
               `Queued ${file.name} (${res.read_as}) for background capture. `,
-              el("a", { href: "#/settings/export" }, "View jobs"),
+              el("a", { href: "#/jobs" }, "View jobs"),
             ),
           );
         } catch (error) {

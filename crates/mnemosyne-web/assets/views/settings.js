@@ -1,39 +1,30 @@
-// View 5: Settings — 5 clean sub-tabs:
+// View 7: Settings — 4 clean sub-tabs:
 //   1. Models & Routes (providers with allow_sensitive + 8 explicit ordered routes + live model fetch)
 //   2. Triggers & Notifications (owner prefs + delivery channels + scheduler tick + attention events)
 //   3. Entry Types (identifiable + tracked_fields)
-//   4. Export & Capture Jobs (Obsidian bundle/tar + JSON snapshot + capture jobs + bulk file capture)
-//   5. General & History (owner names + instructions + capture settings + config revisions)
+//   4. General & History (owner names + instructions + capture settings + config revisions)
 
 import {
-  MAX_FILE_BYTES,
   MAX_LEAD_DAYS,
   api,
-  apiUpload,
   badge,
   browserTimeZone,
-  buildTarArchive,
   busy,
   checkbox,
   confirmDialog,
   details,
-  downloadBlob,
   el,
   emptyState,
   errorNotice,
-  formatFileSize,
   formatTimestamp,
-  isAudioFile,
   labelled,
   listEditor,
-  localToday,
   notice,
   offsetFrom,
   openModal,
   pager,
   select,
   setChildren,
-  spinnerNotice,
   state,
   svgIcon,
   toast,
@@ -44,7 +35,6 @@ const SETTINGS_TABS = [
   ["models", "Models & Routes"],
   ["notifications", "Triggers & Notifications"],
   ["types", "Entry Types"],
-  ["export", "Export & Capture Jobs"],
   ["general", "General & History"],
 ];
 
@@ -836,166 +826,7 @@ function typesTab(overview) {
 }
 
 // ---------------------------------------------------------------------------
-// Sub-tab 4: Export & Capture Jobs
-
-async function exportTab() {
-  const includeArchived = checkbox("Include archived entries & tables", false);
-  const expMsg = el("div");
-  const obsidianTarBtn = el("button", { type: "button", class: "primary small" }, svgIcon("download", 13), "Download Obsidian Archive (.tar)");
-  const obsidianJsonBtn = el("button", { type: "button", class: "small" }, svgIcon("download", 13), "Download Obsidian Bundle (.json)");
-  const jsonBtn = el("button", { type: "button", class: "small" }, svgIcon("download", 13), "Download Full JSON Backup");
-
-  obsidianTarBtn.addEventListener("click", () =>
-    busy(obsidianTarBtn, expMsg, async () => {
-      const bundle = await api("POST", "/v1/export/obsidian", { include_archived: includeArchived.input.checked });
-      const tar = buildTarArchive(bundle.files || []);
-      downloadBlob(`mnemosyne-obsidian-${localToday()}.tar`, tar, "application/x-tar");
-      toast("success", `Exported ${bundle.entry_count} entries and ${bundle.table_count} tables.`);
-    }),
-  );
-  obsidianJsonBtn.addEventListener("click", () =>
-    busy(obsidianJsonBtn, expMsg, async () => {
-      const bundle = await api("POST", "/v1/export/obsidian", { include_archived: includeArchived.input.checked });
-      downloadBlob(`mnemosyne-obsidian-${localToday()}.json`, JSON.stringify(bundle, null, 2), "application/json");
-      toast("success", `Downloaded Obsidian bundle (${bundle.files.length} files).`);
-    }),
-  );
-  jsonBtn.addEventListener("click", () =>
-    busy(jsonBtn, expMsg, async () => {
-      const snap = await api("POST", "/v1/export/json", { include_archived: includeArchived.input.checked });
-      downloadBlob(`mnemosyne-backup-${localToday()}.json`, JSON.stringify(snap, null, 2), "application/json");
-      toast("success", `Exported JSON snapshot v${snap.version}.`);
-    }),
-  );
-
-  const exportCard = el(
-    "section",
-    { class: "card stack" },
-    el("h3", null, "Portable Exports"),
-    el("p", { class: "hint m-0" }, "Export your entire world model on demand as Obsidian Markdown + CSV tables or a canonical JSON backup."),
-    includeArchived.label,
-    el("div", { class: "actions" }, obsidianTarBtn, obsidianJsonBtn, jsonBtn),
-    expMsg,
-  );
-
-  // Bulk File Capture drawer + Jobs list
-  const jobsHost = el("div", { class: "stack-sm" });
-  let refreshTimer = null;
-  const loadJobs = async () => {
-    clearTimeout(refreshTimer);
-    try {
-      const res = await api("GET", "/v1/capture/jobs?limit=20&offset=0");
-      const jobs = res.jobs || [];
-      if (!jobs.length) {
-        setChildren(jobsHost, emptyState("No background capture jobs", "Upload PDFs, DOCX files, or chat exports via Today or below."));
-        return;
-      }
-      setChildren(
-        jobsHost,
-        jobs.map((job) => {
-          const tone = { queued: "", running: "accent", done: "success", failed: "danger", cancelled: "warning" }[job.state];
-          const cancelBtn =
-            job.state === "queued" || (job.state === "running" && !job.cancel_requested)
-              ? el(
-                  "button",
-                  {
-                    type: "button",
-                    class: "small danger",
-                    onclick: async () => {
-                      await api("DELETE", `/v1/capture/jobs/${encodeURIComponent(job.job_id)}`);
-                      loadJobs();
-                    },
-                  },
-                  "Cancel",
-                )
-              : null;
-          const retryBtn = job.retryable
-            ? el(
-                "button",
-                {
-                  type: "button",
-                  class: "small primary",
-                  onclick: (event) =>
-                    busy(event.currentTarget, null, async () => {
-                      await api("POST", `/v1/capture/jobs/${encodeURIComponent(job.job_id)}/retry`);
-                      toast("success", "Capture job queued for retry.");
-                      loadJobs();
-                    }),
-                },
-                "Retry",
-              )
-            : null;
-          const retryHint =
-            (job.state === "failed" || job.state === "cancelled") && !job.retryable
-              ? el("span", { class: "hint" }, "Re-upload to retry")
-              : null;
-          const csCount = job.report?.changeset_ids?.length || 0;
-          const changesetLink = csCount
-            ? el(
-                "a",
-                { href: "#/today", class: "badge accent" },
-                `Created ${csCount} ${csCount === 1 ? "ChangeSet" : "ChangeSets"} → Review in Today`,
-              )
-            : null;
-          return el(
-            "article",
-            { class: "card stack-sm" },
-            el(
-              "div",
-              { class: "row-inline between" },
-              el("strong", null, job.source_reference),
-              el("div", { class: "row-inline" }, badge(job.state, tone), cancelBtn, retryBtn, retryHint),
-            ),
-            el("div", { class: "meta" }, el("span", null, `${job.source_kind}`), el("span", null, `${job.parts_done}/${job.parts_total} parts`), el("span", null, formatTimestamp(job.created_at))),
-            changesetLink ? el("div", { class: "row-inline" }, changesetLink) : null,
-            job.error ? errorNotice(new Error(job.error)) : null,
-          );
-        }),
-      );
-      if (jobs.some((j) => j.state === "queued" || j.state === "running") && jobsHost.isConnected) {
-        refreshTimer = setTimeout(loadJobs, 2500);
-      }
-    } catch (err) {
-      setChildren(jobsHost, errorNotice(err));
-    }
-  };
-
-  // Optional file capture upload
-  const fileInput = el("input", { type: "file", multiple: true });
-  const captureMsg = el("div");
-  const uploadBtn = el("button", { type: "button", class: "small primary" }, "Queue File Capture");
-  uploadBtn.addEventListener("click", () =>
-    busy(uploadBtn, captureMsg, async () => {
-      const files = [...fileInput.files];
-      if (!files.length) throw new Error("Choose one or more files first.");
-      for (const f of files) {
-        if (f.size > MAX_FILE_BYTES) throw new Error(`${f.name} (${formatFileSize(f.size)}) exceeds 25 MiB limit.`);
-        const q = new URLSearchParams({ file_name: f.name, source_kind: "web", source_reference: f.name });
-        await apiUpload(`/v1/capture/file?${q}`, f);
-      }
-      fileInput.value = "";
-      toast("success", `Queued ${files.length} file(s) for background capture.`);
-      loadJobs();
-    }),
-  );
-
-  loadJobs();
-
-  return [
-    exportCard,
-    details(
-      "Bulk File Capture (.txt, .md, .json, .pdf, .docx, audio)",
-      false,
-      el("div", { class: "row-inline" }, fileInput, uploadBtn),
-      captureMsg,
-    ),
-    el("div", { class: "section-head" }, el("h3", null, "Capture Jobs")),
-    jobsHost,
-  ];
-}
-
-// ---------------------------------------------------------------------------
-// Sub-tab 5: General & Revision History
+// Sub-tab 4: General & Revision History
 
 async function generalTab(overview, route) {
   const settings = overview.settings;
@@ -1112,13 +943,12 @@ export async function settingsView(route) {
   if (tab === "models") body = modelsTab(overview);
   else if (tab === "notifications") body = await notificationsTab(overview);
   else if (tab === "types") body = typesTab(overview);
-  else if (tab === "export") body = await exportTab();
   else body = await generalTab(overview, route);
 
   return el(
     "div",
     { class: "stack" },
-    viewHeader("Settings", `Configure providers, explicit routes, notifications, entry types, and exports (rev #${overview.revision.revision}).`),
+    viewHeader("Settings", `Configure providers, explicit routes, notifications, and entry types (rev #${overview.revision.revision}).`),
     overview.problems && overview.problems.length
       ? notice("warning", "Startup configuration warnings: ", overview.problems.join("; "))
       : null,

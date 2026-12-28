@@ -26,6 +26,8 @@ const ASK_JS: &str = include_str!("../assets/views/ask.js");
 const KNOWLEDGE_JS: &str = include_str!("../assets/views/knowledge.js");
 const GRAPH_JS: &str = include_str!("../assets/views/graph.js");
 const TABLES_JS: &str = include_str!("../assets/views/tables.js");
+const JOBS_JS: &str = include_str!("../assets/views/jobs.js");
+const EXPORT_JS: &str = include_str!("../assets/views/export.js");
 const SETTINGS_JS: &str = include_str!("../assets/views/settings.js");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
 const ICON_SVG: &str = include_str!("../assets/icon.svg");
@@ -112,6 +114,8 @@ pub fn build_router(config: WebConfig) -> Result<Router, WebError> {
         .route("/views/knowledge.js", get(knowledge_script))
         .route("/views/graph.js", get(graph_script))
         .route("/views/tables.js", get(tables_script))
+        .route("/views/jobs.js", get(jobs_script))
+        .route("/views/export.js", get(export_script))
         .route("/views/settings.js", get(settings_script))
         .route("/style.css", get(stylesheet))
         .route("/icon.svg", get(icon))
@@ -152,6 +156,14 @@ async fn graph_script() -> Response {
 
 async fn tables_script() -> Response {
     asset("text/javascript; charset=utf-8", TABLES_JS)
+}
+
+async fn jobs_script() -> Response {
+    asset("text/javascript; charset=utf-8", JOBS_JS)
+}
+
+async fn export_script() -> Response {
+    asset("text/javascript; charset=utf-8", EXPORT_JS)
 }
 
 async fn settings_script() -> Response {

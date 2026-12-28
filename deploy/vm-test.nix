@@ -190,7 +190,7 @@ pkgs.testers.runNixOSTest {
         index = machine.succeed("curl -fsS -D - http://127.0.0.1:8081/")
         assert "app.js" in index
         assert "content-security-policy" in index.lower()
-        for asset in ["/core.js", "/views/today.js", "/views/ask.js", "/views/knowledge.js", "/views/graph.js", "/views/tables.js", "/views/settings.js"]:
+        for asset in ["/core.js", "/views/today.js", "/views/ask.js", "/views/knowledge.js", "/views/graph.js", "/views/tables.js", "/views/jobs.js", "/views/export.js", "/views/settings.js"]:
             machine.succeed(f"curl -fsS http://127.0.0.1:8081{asset} > /dev/null")
         owner = machine.succeed("cat /var/lib/mnemosyne/admin.token").strip()
         session = json.loads(machine.succeed(
