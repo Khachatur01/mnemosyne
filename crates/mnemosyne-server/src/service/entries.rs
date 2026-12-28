@@ -9,7 +9,7 @@ use mnemosyne_store::{
 };
 use serde_json::Value;
 
-use super::{MnemosyneService, OWNER};
+use super::{MnemosyneService, OWNER, embed_text_with_router};
 use crate::api_types::{
     CreateEntryRequest, DeleteEntryMode, DeleteEntryQuery, DeleteEntryResponse, EntityHistoryQuery,
     EntityHistoryResponse, EntryView, MergeEntitiesRequest, MergeEntitiesResponse, Patch,
@@ -44,7 +44,10 @@ impl MnemosyneService {
             &raw_fields,
             &fields.body,
         );
-        let embedding = self.embed_text_best_effort(&embed_input).await;
+        let is_sensitive = fields.sensitive || fields.entry_type.as_str() == "sensitive";
+        let embedding = self
+            .embed_text_best_effort(&embed_input, is_sensitive)
+            .await;
 
         let created = self
             .memory
@@ -137,7 +140,12 @@ impl MnemosyneService {
             &projected_fields,
             &projected_body,
         );
-        let embedding = self.embed_text_best_effort(&embed_input).await;
+        let projected_sensitive = fields.sensitive.unwrap_or(existing.sensitive);
+        let projected_type = fields.entry_type.as_ref().unwrap_or(&existing.entry_type);
+        let is_sensitive = projected_sensitive || projected_type.as_str() == "sensitive";
+        let embedding = self
+            .embed_text_best_effort(&embed_input, is_sensitive)
+            .await;
 
         let update = EntryUpdate {
             slug: fields.slug.map(|patch| match patch {
@@ -239,7 +247,13 @@ impl MnemosyneService {
             &target.fields,
             &projected_body,
         );
-        let embedding = self.embed_text_best_effort(&embed_input).await;
+        let is_sensitive = target.sensitive
+            || source.sensitive
+            || target.entry_type.as_str() == "sensitive"
+            || source.entry_type.as_str() == "sensitive";
+        let embedding = self
+            .embed_text_best_effort(&embed_input, is_sensitive)
+            .await;
 
         let report = self
             .memory
@@ -281,9 +295,13 @@ impl MnemosyneService {
         })
     }
 
-    pub(crate) async fn embed_text_best_effort(&self, text: &str) -> Option<Vec<f32>> {
-        let embedder = self.runtime().embedder.clone()?;
-        embedder.embed(text).await.ok()
+    pub(crate) async fn embed_text_best_effort(
+        &self,
+        text: &str,
+        sensitive: bool,
+    ) -> Option<Vec<f32>> {
+        let router = self.runtime().router.clone();
+        embed_text_with_router(&router, text, sensitive).await
     }
 }
 

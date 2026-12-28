@@ -7,14 +7,14 @@ use mnemosyne_config::{
     ConfigChange, ConfigStore, MasterKey, Revision, SecretChange, StoredConfiguration,
 };
 use mnemosyne_core::EntryTypeCatalog;
-use mnemosyne_ingest::{CapturePipeline, IndexEmbedder, IngestPipeline, TursoJobQueue};
-use mnemosyne_llm::ModelRouter;
+use mnemosyne_ingest::{CapturePipeline, IngestPipeline, TursoJobQueue};
+use mnemosyne_llm::{EmbeddingModel, ModelRouter};
 use mnemosyne_notify::{
     Deadline, DeliveryChannel, DeliveryReport, DeliverySettings, ManualReminderState,
     NotificationPreference, NotifyStorage, PreferenceSource, TursoNotifyStore, deliver_pending,
     manual_event, next_delivery_time, plan_reminder,
 };
-use mnemosyne_store::{AttachmentStore, MemoryStore, RawArchive, SearchQuery, TextEmbedder};
+use mnemosyne_store::{AttachmentStore, MemoryStore, RawArchive, SearchQuery};
 
 use crate::api_types::{
     DEFAULT_PAGE_SIZE, ListRemindersResponse, NotificationPreferenceUpdate,
@@ -61,13 +61,27 @@ fn earliest(left: Option<DateTime<Utc>>, right: Option<DateTime<Utc>>) -> Option
 pub(crate) struct Runtime {
     pub(crate) revision: Revision,
     pub(crate) settings: ServiceSettings,
-    /// The embedding model of the `embed` route.
-    pub(crate) embedder: Option<Arc<dyn TextEmbedder>>,
     pub(crate) router: ModelRouter,
     pub(crate) channels: BTreeMap<String, Arc<dyn DeliveryChannel>>,
     pub(crate) catalog: EntryTypeCatalog,
     /// Parts of the configuration that could not be put to use at startup.
     pub(crate) problems: Vec<String>,
+}
+
+pub(crate) async fn embed_text_with_router(
+    router: &ModelRouter,
+    text: &str,
+    sensitive: bool,
+) -> Option<Vec<f32>> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let embedder = router.embed_for(sensitive).ok()?;
+    embedder
+        .embed_batch(&[text.to_owned()])
+        .await
+        .ok()
+        .and_then(|mut vectors| vectors.pop())
 }
 
 /// The operations REST endpoints and MCP tools share, for the one owner.
@@ -292,7 +306,6 @@ impl MnemosyneService {
             memory.clone(),
             runtime.settings.ingest.clone(),
             runtime.catalog.clone(),
-            runtime.embedder.clone(),
         );
 
         Ok(Self {
@@ -382,7 +395,6 @@ impl MnemosyneService {
             next.router.clone(),
             next.settings.ingest.clone(),
             next.catalog.clone(),
-            next.embedder.clone(),
         );
         *self.runtime.write().expect("runtime lock poisoned") = Arc::new(next);
         self.revision_changes.send_replace(revision.revision);
@@ -424,12 +436,7 @@ impl MnemosyneService {
         let page = Page::new(request.offset, request.limit, DEFAULT_SEARCH_LIMIT);
 
         let runtime = self.runtime();
-        let query_embedding = match &runtime.embedder {
-            Some(embedder) if !request.query.trim().is_empty() => {
-                embedder.embed(&request.query).await.ok()
-            }
-            _ => None,
-        };
+        let query_embedding = embed_text_with_router(&runtime.router, &request.query, false).await;
 
         let mut search_query = SearchQuery::new(request.query, as_of_date);
         search_query.query_embedding = query_embedding;
@@ -731,10 +738,6 @@ fn build_runtime(
             Err(error) => return Err(ServerError::BadRequest(format!("models: {error}"))),
         },
     };
-    let embedder = router
-        .embedder()
-        .map(|model| Arc::new(IndexEmbedder::new(model)) as Arc<dyn TextEmbedder>);
-
     let mut channels = BTreeMap::new();
     for channel in &resolved.reminders.channels {
         match channel.build() {
@@ -758,7 +761,6 @@ fn build_runtime(
         revision,
         catalog: EntryTypeCatalog::new(settings.entry_types.clone()),
         settings,
-        embedder,
         router,
         channels,
         problems,

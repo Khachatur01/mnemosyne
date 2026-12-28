@@ -1366,6 +1366,7 @@ function rememberView() {
     value: `web-${localToday()}`,
     required: true,
   });
+  const sensitiveBox = checkbox("Sensitive (routes only to allow_sensitive models; skips untrusted embedder)", false);
   const captureResult = element("div");
   const captureSubmit = element("button", { type: "submit", class: "primary" }, "Capture");
   const captureForm = element(
@@ -1379,6 +1380,7 @@ function rememberView() {
             source_kind: "web",
             source_reference: refInput.value.trim() || `web-${localToday()}`,
             content: captureInput.value,
+            sensitive: sensitiveBox.input.checked,
           });
           captureInput.value = "";
           captureResult.replaceChildren(
@@ -1390,6 +1392,7 @@ function rememberView() {
     },
     labelled("Capture text", captureInput, "Routed atomically into Entities, Notes, Table rows, and Triggers via a ChangeSet."),
     labelled("Source reference", refInput),
+    sensitiveBox.label,
     element("div", { class: "actions" }, captureSubmit),
   );
 

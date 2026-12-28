@@ -3,10 +3,14 @@
 //! in-process through the same service calls (and checks) as an MCP
 //! client's.
 
+use std::collections::BTreeSet;
+
 use chrono::Utc;
+use mnemosyne_core::EntryId;
 use mnemosyne_llm::ConversationMessage;
 use mnemosyne_llm::agent::{
-    AssistantContext, PromptEntryType, ToolFuture, ToolRunner, assistant_tools, run_assistant,
+    AssistantContext, PromptEntryType, RoutedToolFuture, RoutedToolOutcome, RoutedToolRunner,
+    assistant_tools, run_assistant_routed,
 };
 use serde_json::Value;
 
@@ -14,15 +18,69 @@ use super::{MnemosyneService, Runtime};
 use crate::api_types::{AgentActionView, ConverseRequest, ConverseResponse, ConverseRole};
 use crate::error::ServerError;
 
-/// Runs tools with the caller's token.
+/// Runs tools with the caller's token and detects when any returned record is sensitive.
 struct ServiceTools<'a> {
     service: &'a MnemosyneService,
     raw_token: Option<&'a str>,
 }
 
-impl ToolRunner for ServiceTools<'_> {
-    fn run<'a>(&'a self, name: &'a str, input: Value) -> ToolFuture<'a> {
-        crate::mcp::call_tool(self.service, self.raw_token, name, input)
+impl RoutedToolRunner for ServiceTools<'_> {
+    fn run<'a>(&'a self, name: &'a str, input: Value) -> RoutedToolFuture<'a> {
+        Box::pin(async move {
+            let value = crate::mcp::call_tool(self.service, self.raw_token, name, input).await;
+            let sensitive_touched = match &value {
+                Ok(payload) => tool_payload_is_sensitive(self.service, payload).await,
+                Err(_) => false,
+            };
+            RoutedToolOutcome {
+                value,
+                sensitive_touched,
+            }
+        })
+    }
+}
+
+async fn tool_payload_is_sensitive(service: &MnemosyneService, payload: &Value) -> bool {
+    let mut entry_ids = BTreeSet::new();
+    if scan_value_for_sensitivity(payload, &mut entry_ids) {
+        return true;
+    }
+    for raw_id in entry_ids {
+        if let Ok(entry_id) = EntryId::new(&raw_id)
+            && let Ok(entry) = service.memory.get_entry(&entry_id).await
+            && (entry.sensitive || entry.entry_type.as_str() == "sensitive")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_value_for_sensitivity(value: &Value, entry_ids: &mut BTreeSet<String>) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.get("sensitive").and_then(Value::as_bool) == Some(true)
+                || map.get("entry_type").and_then(Value::as_str) == Some("sensitive")
+            {
+                return true;
+            }
+            for child in map.values() {
+                if scan_value_for_sensitivity(child, entry_ids) {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|item| scan_value_for_sensitivity(item, entry_ids)),
+        Value::String(text) => {
+            if text.starts_with("ent_") && text.len() <= 40 {
+                entry_ids.insert(text.clone());
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -35,10 +93,10 @@ impl MnemosyneService {
     ) -> Result<ConverseResponse, ServerError> {
         self.authenticate(raw_token)?;
         let runtime = self.runtime();
-        let model = runtime.router.agent_model()?;
         let context = self.assistant_context(&runtime).await;
-        let answer = run_assistant(
-            model.as_ref(),
+        let answer = run_assistant_routed(
+            &runtime.router,
+            false,
             &context,
             conversation_of(&request),
             assistant_tools(&crate::mcp::tool_definitions()),

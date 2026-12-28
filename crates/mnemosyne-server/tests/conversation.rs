@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use mnemosyne_cli::{CliConverseTurn, CliCreateEntryRequest, MnemosyneRestClient};
 use mnemosyne_llm::{
-    ConversationMessage, HashingEmbedder, ModelRouter, ScriptedChatModel, ToolCall,
+    ConversationMessage, HashingEmbedder, LlmTask, ModelRouter, ScriptedChatModel, ToolCall,
 };
 use mnemosyne_server::{MnemosyneService, ServerConfig, build_router};
 use serde_json::json;
@@ -32,8 +32,8 @@ async fn the_assistant_answers_from_memory_and_is_restricted_to_safe_tools() {
 
     let agent = Arc::new(ScriptedChatModel::new("agent", []));
     let router = ModelRouter::default()
-        .with_agent_model(agent.clone())
-        .with_embedder(Arc::new(HashingEmbedder::new(256)));
+        .with_chat_model(LlmTask::Agent, agent.clone(), false)
+        .with_embedder(Arc::new(HashingEmbedder::new(256)), false);
     let service = Arc::new(
         MnemosyneService::from_config_with_models(&config, router)
             .await
@@ -275,4 +275,77 @@ async fn the_assistant_answers_from_memory_and_is_restricted_to_safe_tools() {
         )
         .await;
     assert!(refused.is_err());
+}
+
+#[tokio::test]
+async fn converse_reroutes_or_refuses_when_tool_reads_sensitive_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path().join("state");
+    let mut config = ServerConfig::in_state_dir(&state);
+    config.owner_token = Some(OWNER_TOKEN.to_owned());
+
+    let untrusted = Arc::new(ScriptedChatModel::new("untrusted", []));
+    let trusted = Arc::new(ScriptedChatModel::new("trusted", []));
+    let router = ModelRouter::default().with_chat_route(
+        LlmTask::Agent,
+        [
+            (
+                untrusted.clone() as Arc<dyn mnemosyne_llm::ChatModel>,
+                false,
+            ),
+            (trusted.clone() as Arc<dyn mnemosyne_llm::ChatModel>, true),
+        ],
+    );
+    let service = Arc::new(
+        MnemosyneService::from_config_with_models(&config, router)
+            .await
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = build_router(service.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = MnemosyneRestClient::new(format!("http://{address}"), OWNER_TOKEN).unwrap();
+
+    let secret = client
+        .create_entry(&CliCreateEntryRequest {
+            entry_type: "person".to_owned(),
+            title: "Secret Contact".to_owned(),
+            slug: None,
+            body: "Top secret phone number 555-0199.".to_owned(),
+            status: None,
+            sensitive: true,
+            attribution: None,
+            author: None,
+            stale_after: None,
+            fields: Default::default(),
+            sources: Vec::new(),
+            aliases: Vec::new(),
+            valid_from: None,
+        })
+        .await
+        .unwrap();
+
+    untrusted.push_turn(
+        "",
+        vec![call(
+            "s1",
+            "get_entry",
+            json!({ "entry_id": secret.entry_id }),
+        )],
+    );
+    trusted.push_turn("Read securely.", vec![]);
+    let answer = client
+        .converse(&[CliConverseTurn::owner("Check Secret Contact")])
+        .await
+        .unwrap();
+    assert_eq!(answer.reply, "Read securely.");
+    assert_eq!(untrusted.conversations().len(), 1);
+    assert_eq!(trusted.conversations().len(), 1);
+    assert!(
+        trusted.conversations()[0]
+            .messages
+            .iter()
+            .any(|msg| matches!(msg, ConversationMessage::ToolResults(res) if res[0].content.contains("555-0199")))
+    );
 }

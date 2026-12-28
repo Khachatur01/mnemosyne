@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use mnemosyne_core::{Line, Text};
 use mnemosyne_ingest::SourceFormat;
 use mnemosyne_ingest::files::{FileKind, FileReading, read_file};
-use mnemosyne_llm::{AudioInput, Transcript};
+use mnemosyne_llm::{AudioInput, Transcript, TranscriptionModel};
 use serde::{Deserialize, Serialize};
 
 use super::MnemosyneService;
@@ -41,6 +41,8 @@ pub struct IngestFileParams {
     pub captured_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub force: bool,
+    #[serde(default)]
+    pub sensitive: Option<bool>,
 }
 
 /// For `POST /v1/transcribe` (the audio is the body).
@@ -48,6 +50,8 @@ pub struct IngestFileParams {
 #[serde(deny_unknown_fields)]
 pub struct TranscribeParams {
     pub file_name: Line,
+    #[serde(default)]
+    pub sensitive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +83,7 @@ impl MnemosyneService {
     ) -> Result<IngestFileResponse, ServerError> {
         self.authenticate(raw_token)?;
         check_size(&upload)?;
+        let sensitive = params.sensitive.unwrap_or(false);
         let file_name = upload.file_name.to_string();
         let (read_as, format, text, transcript) =
             match read_file(&file_name, upload.media_type.as_deref(), &upload.bytes) {
@@ -88,11 +93,14 @@ impl MnemosyneService {
                     media_type,
                 } => {
                     let transcript = self
-                        .transcribe_audio(AudioInput {
-                            bytes: upload.bytes,
-                            file_name: audio_name,
-                            media_type,
-                        })
+                        .transcribe_audio(
+                            AudioInput {
+                                bytes: upload.bytes,
+                                file_name: audio_name,
+                                media_type,
+                            },
+                            sensitive,
+                        )
                         .await?;
                     (
                         FileKind::Audio,
@@ -138,6 +146,7 @@ impl MnemosyneService {
     pub async fn transcribe(
         &self,
         raw_token: Option<&str>,
+        sensitive: bool,
         upload: FileUpload,
     ) -> Result<TranscribeResponse, ServerError> {
         self.authenticate(raw_token)?;
@@ -149,11 +158,14 @@ impl MnemosyneService {
                 media_type,
             } => {
                 let transcript = self
-                    .transcribe_audio(AudioInput {
-                        bytes: upload.bytes,
-                        file_name,
-                        media_type,
-                    })
+                    .transcribe_audio(
+                        AudioInput {
+                            bytes: upload.bytes,
+                            file_name,
+                            media_type,
+                        },
+                        sensitive,
+                    )
                     .await?;
                 Ok(TranscribeResponse {
                     transcribed_by: format!("{}/{}", transcript.provider, transcript.model),
@@ -167,8 +179,12 @@ impl MnemosyneService {
         }
     }
 
-    async fn transcribe_audio(&self, audio: AudioInput) -> Result<Transcript, ServerError> {
-        let transcriber = self.runtime().router.transcriber()?;
+    async fn transcribe_audio(
+        &self,
+        audio: AudioInput,
+        sensitive: bool,
+    ) -> Result<Transcript, ServerError> {
+        let transcriber = self.runtime().router.transcribe_for(sensitive)?;
         let transcript = transcriber.transcribe(&audio).await?;
         if transcript.text.trim().is_empty() {
             return Err(ServerError::Unsupported(

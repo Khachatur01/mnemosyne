@@ -430,6 +430,54 @@ Implement strictly in order; pass the full validation gate (`cargo fmt`, `cargo 
 
 ---
 
+### Milestone M8: Explicit Ordered Model Routes & User-Controlled Sensitivity
+
+**Goal:** Remove artificial `self_hosted_capable` adapter restrictions and implicit `chat`/`sensitive_chat` fallbacks; replace with **8 explicit routes** (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`), each configured as an **ordered list of `ModelTarget`s**, plus a user-controlled `allow_sensitive: bool` flag on each provider.
+
+#### 1. Model & Config Changes (`mnemosyne-llm`, `mnemosyne-config`)
+- **Drop `self_hosted_capable` from `AdapterDescriptor`.** Replace with user-controlled `allow_sensitive: bool` (default `false`) on `ProviderConfig` / `StoredProvider` (editable via `put_provider` / Web UI Admin → Models).
+- **Replace `LlmTask` with 8 explicit variants (no `Chat`, no `SensitiveChat`, zero implicit cross-route fallbacks):**
+  - `Capture`, `Plan`, `Ask`, `Analyze`, `Agent`, `Vision`, `Transcribe`, `Embed`.
+- **Ordered model list per route (`TaskRoutes`):**
+  - Each route maps to `Vec<ModelTarget>` (ordered list: `[{ provider, model, max_output_tokens?, reasoning_effort?, dimensions? }, ...]`).
+  - `ModelRouter::chat_for(task, sensitive: bool)` / `embed_for(sensitive: bool)` / `transcribe_for(sensitive: bool)`:
+    - Takes the ordered list for `task`.
+    - When `sensitive == true`, filters candidates to those whose provider has `allow_sensitive == true`.
+    - If the resulting list is empty: returns `Err(LlmError::SensitiveModelRequired)` (when `sensitive == true` and unfiltered list was non-empty) or `Err(LlmError::NotConfigured(task))`.
+    - Wraps the eligible ordered list in a `FallbackChatModel` / `FallbackEmbeddingModel` / `FallbackTranscriptionModel` that tries candidates strictly in order on retryable/provider failures (timeout, `429`, `5xx`, network error, provider error) and returns an explicit error if all fail.
+- **No implicit fallbacks:** `agent` does NOT fall back to `chat`; `analyze` does NOT fall back to `ask`; empty list = explicit error.
+
+#### 2. Server & Sensitivity Propagation (`mnemosyne-server`, `mnemosyne-ingest`)
+- **Reads (`ask`, `analyze`, `agent`):**
+  - `ask`: Planner uses `LlmTask::Plan` (`sensitive = request.sensitive.unwrap_or(false)`). After deterministic retrieval, `is_sensitive_data_present` checks retrieved entries/tables -> Synthesizer uses `LlmTask::Ask` with `sensitive = sensitive_touched`.
+  - `analyze`: Synthesizer uses `LlmTask::Analyze` with `sensitive = sensitive_touched`.
+  - `converse` (`agent`): uses `LlmTask::Agent` (if tool call returns a `sensitive: true` entry/table during a conversation turn, enforce `allow_sensitive` or refuse before sending tool output to a non-sensitive model!).
+- **Writes & Raw Inputs (`capture`, `vision`, `transcribe`, `embed`):**
+  - Add optional `sensitive: bool` (default `false`) on `POST /v1/capture` and `POST /v1/transcribe`.
+  - `capture` uses `LlmTask::Capture` with `sensitive = request.sensitive`.
+  - `transcribe` uses `LlmTask::Transcribe` with `sensitive = request.sensitive`.
+  - `embed`: for `sensitive: true` entries, call `embed_for(true)` (skip embedding silently if no `allow_sensitive` embedder is configured rather than leaking sensitive text to an untrusted embedder).
+- **Admin API (`put_provider`, `route_task`):**
+  - `put_provider` accepts `allow_sensitive: bool`.
+  - `route_task` accepts `{ task: LlmTask, targets: Vec<ModelTarget> }` (empty `targets` clears the route).
+
+#### 3. Client & Docs Updates (`mnemosyne-cli`, `mnemosyne-web`, `docs/`)
+- **`mnemosyne-web` Admin → Models:** add `Allow sensitive data` checkbox on providers; render ordered model list editor (add/remove/move up/move down) for each of the 8 routes (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`).
+- **`mnemosyne-cli`:** add `--sensitive` flag on `capture` and `transcribe`; update `admin show` output for ordered route lists + `allow_sensitive`.
+- **Docs:** update `README.md`, `AGENTS.md`, `docs/architecture.md`, `docs/user-guide.md`, `docs/connectors.md`, and `deploy/vm-test.nix`.
+
+#### 4. Acceptance Tests (M8)
+1. **Ordered failover:** route `ask = [failing_provider, working_provider]` -> tries #1, fails over cleanly to #2; when both fail -> returns explicit error.
+2. **Empty route = explicit error:** unconfigured `analyze` route returns explicit error even when `ask` is configured (zero implicit fallback).
+3. **Owner-controlled `allow_sensitive`:**
+   - `anthropic` provider with `allow_sensitive: true` IS allowed for sensitive `ask`/`analyze` (no artificial `self_hosted_capable` rejection!).
+   - `ask = [untrusted_fast (allow_sensitive=false), trusted_claude (allow_sensitive=true)]` -> normal query hits `untrusted_fast`; sensitive query skips `untrusted_fast` and hits `trusted_claude`!
+   - When no candidate in the route has `allow_sensitive: true` -> returns `403` (`sensitive_model_required`) or raw data when `allow_raw_fallback: true`.
+4. **Raw capture & embed sensitivity:** `POST /v1/capture` with `sensitive: true` routes only to `allow_sensitive: true` providers; sensitive entry skips non-sensitive embedder.
+5. Full validation: `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test --workspace`, `git diff --check`, and `nix flake check`.
+
+---
+
 ## 4. Guardrails for the Implementation Agent
 
 1. **One milestone = one reviewable step:** report decisions and test results after each milestone; never push unasked.

@@ -5,7 +5,7 @@
 2. **OKF / Obsidian is an interchange format.** OKF Markdown with YAML frontmatter and `[[wikilinks]]` is parsed for body links and materialized on demand (`POST /v1/export/obsidian`) alongside RFC-4180 CSV table exports and canonical JSON snapshots (`POST /v1/export/json`).
 3. **The service is the only writer.** Clients interact strictly through the authenticated REST (`/v1/*`) and MCP (`/mcp`) gateway so schema validation, quote verification, temporal history tracking, and transactional `table_refs`/`DataDateRelative` updates always hold.
 4. **Atomic `ChangeSet` capture with review & 1-call undo.** Natural-language captures and passive connector events go through nonce-fenced extraction and deterministic validation into a `ChangeSet` (`needs_clarification`, `pending_review`, or `applied` for `auto_apply` tables from owner-direct sources), with inverse snapshots (`undo_log_json`) for atomic 1-call `revert`.
-5. **Provenance & privacy boundaries.** Every entry and table row records its sources/attribution; extracted items require verbatim quotes verified against the archived raw source. Reads touching `sensitive: true` entries or tables route strictly to `ModelRoute::SensitiveChat` (local/self-hosted only, never falling back to cloud `chat`).
+5. **Provenance & privacy boundaries.** Every entry and table row records its sources/attribution; extracted items require verbatim quotes verified against the archived raw source. Sensitive operations (`sensitive: true` entries, tables, captures, queries, or audio) filter the explicit route's ordered candidates to providers marked `allow_sensitive: true` by the owner, with zero implicit cross-route fallback.
 6. **One owner.** The service serves one person via `<state-dir>/admin.token`; there are no users, roles, scopes, or inner access control.
 
 ## 2. Component overview
@@ -52,8 +52,8 @@ flowchart TB
 | Relational Tables (`mnemosyne-tables`) | Pure schema & column type system (12 types), row validation, and parameterized `QuerySpec` SQL compiler (zero raw SQL interpolation) |
 | Capture Pipeline (`mnemosyne-ingest`) | Raw archive -> secret scan -> catalog load -> nonce-fenced LLM multi-op extraction -> verbatim quote verification -> entity disambiguation & schema check -> `ChangeSet` |
 | Unified Trigger & Attention Engine (`mnemosyne-notify` + scheduler) | Evaluates `Once`, `Cron`, `Deadline`, `DataDateRelative` (reactively updated on table row edits), `DataThreshold`, `Drift`, and `Context` (`PullOnly`) triggers; delivers `Push` and batched `Digest` `AttentionEvent`s over `DeliveryChannel`s (`log`, `webhook`) and builds `BriefingReport`s |
-| Query & Analysis Planner (`ask` / `analyze`) | Plans deterministic `QuerySpec`s, `EntityDossier`s, `BriefingReport`s, and hybrid searches; runs math in SQLite; synthesizes cited prose (`[row:row_...]`, `[entry:ent_...]`) with strict `SensitiveChat` isolation |
-| LLM Router (`mnemosyne-llm`) | Routes five tasks (`chat`, `sensitive_chat`, `agent`, `embed`, `transcribe`) to `openai-compatible` or `anthropic` adapters; hosts the shared assistant loop (`POST /v1/converse`) |
+| Query & Analysis Planner (`ask` / `analyze`) | Plans deterministic `QuerySpec`s (`plan` route), runs math in SQLite, and synthesizes cited prose (`[row:row_...]`, `[entry:ent_...]`) on `ask` / `analyze` with owner-controlled `allow_sensitive` filtering |
+| LLM Router (`mnemosyne-llm`) | Routes 8 explicit tasks (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`) over ordered `ModelTarget` chains with `allow_sensitive` filtering; hosts the shared assistant loop (`POST /v1/converse`) |
 | Exporter (`service/export.rs`) | On-demand Obsidian/OKF Markdown (`[[Human Title]]` links + related table slices) + RFC-4180 CSV (`tables/<slug>.csv`) and canonical JSON v2 snapshot |
 
 ## 3. Canonical state directory (`<state-dir>`)
@@ -83,7 +83,7 @@ flowchart TB
 ## 5. Owner and access
 - **One owner.** On first start `mnemosyne-server` writes a random bearer token to `<state-dir>/admin.token` (mode 0640). Every client presents that token and may do everything; anything else gets 401. `mnemosyne-server --state-dir ... reset-admin-token` writes a new token.
 - **Owner names** in configuration identify which speakers in captured/ingested sources receive `stated-by-owner` attribution.
-- **Privacy routing:** `sensitive_chat` never falls back to `chat`, ensuring sensitive entries (`sensitive: true` or type `sensitive`) and sensitive tables (`sensitive: true`) are never sent to cloud chat models during `ask` or `analyze`.
+- **Privacy routing:** Each of the 8 explicit routes holds an ordered `Vec<ModelTarget>` with zero implicit cross-route fallback. When sensitive entries (`sensitive: true` or type `sensitive`), sensitive tables, sensitive captures/transcriptions, or sensitive `converse` tool results are touched, only candidates whose provider has `allow_sensitive: true` are eligible (`403 sensitive_model_required`, `allow_raw_fallback`, or skipped untrusted embedding if none is eligible).
 
 ## 6. Deployment (NixOS) & external clients
 - **NixOS module (`deploy/mnemosyne.nix`):** Runs `mnemosyne-server` as a hardened systemd unit (`StateDirectory = "mnemosyne"`, `ProtectSystem = "strict"`, `MemoryDenyWriteExecute = true`, etc.) with state in `/var/lib/mnemosyne`, plus optional `mnemosyne-web` and `mnemosyne-telegram` units.

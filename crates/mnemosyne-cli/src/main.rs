@@ -310,7 +310,11 @@ enum Command {
     },
 
     /// Print what is said in an audio file (nothing is stored).
-    Transcribe { path: PathBuf },
+    Transcribe {
+        path: PathBuf,
+        #[arg(long)]
+        sensitive: bool,
+    },
 
     /// The knowledge graph: entries and the wikilinks between them.
     Graph {
@@ -432,6 +436,8 @@ enum Command {
         owner_names: Vec<String>,
         #[arg(long)]
         captured_at: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long)]
+        sensitive: bool,
     },
 
     /// Inspect, resolve, commit, reject, or revert ChangeSets.
@@ -461,6 +467,8 @@ enum Command {
         as_of: Option<NaiveDate>,
         #[arg(long)]
         allow_raw_fallback: bool,
+        #[arg(long)]
+        sensitive: bool,
     },
 
     /// Run a deterministic analysis preset (`entity_dossier_brief`, `budget_vs_actual`, `self_patterns`).
@@ -1078,8 +1086,8 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 );
             }
         }
-        Command::Transcribe { path } => {
-            let transcript = client.transcribe(file_at(&path)?).await?;
+        Command::Transcribe { path, sensitive } => {
+            let transcript = client.transcribe(file_at(&path)?, sensitive).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&transcript)?);
             } else {
@@ -1703,6 +1711,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             attachment_refs,
             owner_names,
             captured_at,
+            sensitive,
         } => {
             let content = if let Some(inline) = text {
                 inline
@@ -1739,6 +1748,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     attachment_refs,
                     captured_at,
                     owner_names,
+                    sensitive,
                 })
                 .await?;
             if output_json {
@@ -1938,6 +1948,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             question,
             as_of,
             allow_raw_fallback,
+            sensitive,
         } => {
             let q = question.join(" ");
             if q.trim().is_empty() {
@@ -1947,6 +1958,9 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 "question": q,
                 "allow_raw_fallback": allow_raw_fallback,
             });
+            if sensitive {
+                body["sensitive"] = serde_json::json!(true);
+            }
             if let Some(date) = as_of {
                 body["as_of"] = serde_json::json!(date);
             }
@@ -2466,32 +2480,42 @@ fn print_admin_overview(overview: &serde_json::Value) {
             let has_key = stored.contains(&serde_json::Value::String(format!(
                 "provider:{name}:api_key"
             )));
+            let allow_sensitive = provider["allow_sensitive"] == true;
             println!(
-                "  provider {name}: {}{}{}",
+                "  provider {name}: {}{}{}{}",
                 text_of(&provider["adapter"]),
                 provider["base_url"]
                     .as_str()
                     .map(|url| format!(" at {url}"))
                     .unwrap_or_default(),
+                if allow_sensitive {
+                    ", allow_sensitive"
+                } else {
+                    ""
+                },
                 if has_key { ", API key stored" } else { "" }
             );
         }
     }
-    if let Some(tasks) = settings["llm"]["tasks"].as_object() {
-        for (task, routes) in tasks {
-            let routes: Vec<String> = list(routes)
-                .iter()
-                .map(|route| {
-                    format!(
-                        "{} / {}",
-                        text_of(&route["provider"]),
-                        text_of(&route["model"])
-                    )
-                })
-                .collect();
-            if !routes.is_empty() {
-                println!("  {task} -> {}", routes.join(", then "));
-            }
+    let tasks = &settings["llm"]["tasks"];
+    for task_val in list(&overview["catalog"]["tasks"]) {
+        let Some(task) = task_val.as_str() else {
+            continue;
+        };
+        let targets: Vec<String> = list(&tasks[task])
+            .iter()
+            .map(|target| {
+                format!(
+                    "{} / {}",
+                    text_of(&target["provider"]),
+                    text_of(&target["model"])
+                )
+            })
+            .collect();
+        if targets.is_empty() {
+            println!("  {task} -> (not configured)");
+        } else {
+            println!("  {task} -> {}", targets.join(", then "));
         }
     }
 
@@ -2879,10 +2903,37 @@ mod tests {
             }
         ));
         assert!(matches!(
-            CliArgs::try_parse_from(["mnemosyne-cli", "capture", "--text", "Paid Aram $50"])
+            CliArgs::try_parse_from([
+                "mnemosyne-cli",
+                "capture",
+                "--text",
+                "Paid Aram $50",
+                "--sensitive",
+            ])
+            .unwrap()
+            .command,
+            Command::Capture {
+                sensitive: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "transcribe", "voice.ogg", "--sensitive"])
                 .unwrap()
                 .command,
-            Command::Capture { .. }
+            Command::Transcribe {
+                sensitive: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "ask", "--sensitive", "Secret?"])
+                .unwrap()
+                .command,
+            Command::Ask {
+                sensitive: true,
+                ..
+            }
         ));
         let resolve = CliArgs::try_parse_from([
             "mnemosyne-cli",

@@ -36,7 +36,7 @@ Examples use a standalone server at `http://127.0.0.1:8080` and web UI at `http:
 
 **Entry types.** A new server starts with 11 seed types (`person`, `organization`, `project`, `place`, `asset` with `identifiable: true`; `decision`, `preference`, `concept`, `event`, `reference`, `sensitive` with `extractable: false`). You can edit, add, or remove types at any time in **Admin → Entry types**.
 
-**Lifecycle & provenance.** Every entry has a `status` (`active`, `contested`, `stale`, `archived`), `sources`, optional `author`, and `attribution` (`stated-by-owner`, `stated-by-other`, or `ai-inferred`). Entries and tables marked `sensitive: true` (or type `sensitive`) are protected by strict local-only read routing (`sensitive_chat`).
+**Lifecycle & provenance.** Every entry has a `status` (`active`, `contested`, `stale`, `archived`), `sources`, optional `author`, and `attribution` (`stated-by-owner`, `stated-by-other`, or `ai-inferred`). Entries and tables marked `sensitive: true` (or type `sensitive`) are only sent to providers whose `allow_sensitive` flag is enabled by the owner.
 
 **Relational tables.** Structured, repeatable records (expenses, salary history, memberships, vacations, budgets, todos) live in user-defined typed tables (`tbl_<slug>`) inside `memory.turso` with 12 column types (including `money`, `enum`, `entity_ref`, `row_ref`, `multi_entity_ref`, and `attachment`). Every `entity_ref` / `row_ref` is reverse-indexed in `table_refs` so **Entity Dossiers** load all related rows in one query.
 
@@ -80,12 +80,15 @@ The server prints where it wrote `admin.token`.
 
 Open the web UI, sign in with the owner token, and go to **Admin**:
 
-1. **Models → Add a provider.** Add an `openai-compatible` provider (e.g. local Ollama at `http://127.0.0.1:11434/v1` or llama.cpp) or an `anthropic` provider. Route:
-   - `chat` for capture extraction, query planning, and non-sensitive synthesis.
-   - `sensitive_chat` to a **local/self-hosted** provider if you store sensitive entries or tables (`ask`/`analyze` will refuse to fall back to `chat`).
-   - `embed` to an embedding model (e.g. `nomic-embed-text`) for semantic search.
-   - `agent` (optional; falls back to `chat`) for the tool-calling Assistant.
-   - `transcribe` (optional) for audio/voice transcription.
+1. **Models → Add a provider.** Add an `openai-compatible` provider (e.g. local Ollama at `http://127.0.0.1:11434/v1` or llama.cpp) or an `anthropic` provider, and enable **Allow sensitive data** (`allow_sensitive: true`) only on providers you trust with sensitive entries, tables, captures, or audio. Configure ordered fallback lists for whichever of the 8 explicit routes you use (there are no implicit cross-route fallbacks):
+   - `capture` for `POST /v1/capture` extraction into `ChangeSet`s.
+   - `plan` for planning deterministic retrieval in `POST /v1/ask`.
+   - `ask` for synthesizing cited answers in `POST /v1/ask`.
+   - `analyze` for synthesizing presets in `POST /v1/analyze`.
+   - `agent` for the tool-calling Assistant (`POST /v1/converse`, Telegram bot).
+   - `vision` for visual/image tasks.
+   - `transcribe` for audio/voice transcription (`POST /v1/transcribe`, audio `ingest_file`).
+   - `embed` for vector embeddings (search and indexing; skipped for sensitive items if no `allow_sensitive` embedder is listed).
 2. **General → Owner names.** Set the names you go by in notes and transcripts so capture/ingest attributes your statements as `stated-by-owner`.
 3. **Reminders → Add a channel.** Add a `log` channel (e.g. `journal`) or a `webhook` channel, and configure reminder/trigger tick intervals.
 4. Optionally connect AI agents ([MCP](#11-connecting-ai-agents-mcp)) and the [Telegram bot](#telegram-bot).
@@ -112,7 +115,7 @@ Sign in with the owner token (`admin.token`). Tick **Keep me signed in on this d
 | **Ingest** | Paste text or upload files (`.txt`, `.md`, `.json`, `.pdf`, `.docx`, audio) to queue background ingest jobs |
 | **Reminders** | Manage legacy reminders & deadlines (`upcoming`, `sent`, `snooze`, `done`) |
 | **Settings** | Your notification preferences (enabled, channels, lead days, delivery time, timezone) |
-| **Admin** | Entry types (including `identifiable` & `tracked_fields`), models & 5 routes (`chat`, `sensitive_chat`, `agent`, `embed`, `transcribe`), channels & schedule, instructions, general settings, and revision history |
+| **Admin** | Entry types (including `identifiable` & `tracked_fields`), providers (`allow_sensitive`), ordered routes for 8 tasks (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`), channels & schedule, instructions, general settings, and revision history |
 
 The web UI sets a strict Content Security Policy (`default-src 'none'`; scripts/styles `'self'`) and renders all untrusted text via DOM text nodes rather than `innerHTML`.
 
@@ -171,7 +174,7 @@ Create typed SQL tables stored directly as `tbl_<slug_underscored>` in `memory.t
 - **Valid column types:** `text`, `integer`, `decimal` (`scale`), `money` (`default_currency`), `bool`, `date`, `datetime`, `enum` (`values`), `entity_ref` (`target_types`), `row_ref` (`target_table`), `multi_entity_ref` (`target_types`), `attachment`.
 - **System columns** automatically managed on every row: `_row_id` (`row_<ulid>`), `_status` (`active` / `archived`), `_created_at`, `_updated_at`, `_source`.
 - **Review policy:** Each table has `review_policy`: `pending_review` (default) or `auto_apply` (allows owner-direct captures to apply immediately with 1-call `revert`).
-- **Sensitivity:** Marking a table `sensitive: true` enforces local-only `sensitive_chat` routing in `ask`/`analyze`.
+- **Sensitivity:** Marking a table `sensitive: true` restricts `ask`/`analyze` (and `converse` tool reads) to providers with `allow_sensitive: true`.
 
 ```bash
 # Example schema JSON
@@ -249,7 +252,7 @@ For bulk multi-part documents or audio/PDF/DOCX files (max 25 MiB), `mnemosyne-c
   1. The planner generates a `RetrievalPlan` (`QuerySpec`s, entity lookups, briefings, hybrid searches).
   2. The server runs all queries/aggregations deterministically in `memory.turso`.
   3. The synthesizer writes cited prose (`[row:row_...]`, `[entry:ent_...]`).
-  4. **Privacy routing:** If any retrieved entry or table is `sensitive: true` (or type `sensitive`), synthesis **must** use `sensitive_chat` (local-only, never `chat`). If `sensitive_chat` is unconfigured, the server returns `403` (or raw deterministic retrieval data without LLM prose when `--allow-raw-fallback` / `allow_raw_fallback: true` is passed).
+  4. **Privacy routing:** If any retrieved entry or table is `sensitive: true` (or type `sensitive`), or `sensitive: true` was passed on `ask`, `plan`/`ask`/`analyze` filter strictly to candidates whose provider has `allow_sensitive: true`. If no eligible candidate exists, the server returns `403` (`sensitive_model_required`) — or raw deterministic retrieval data without LLM prose when `--allow-raw-fallback` / `allow_raw_fallback: true` is passed.
 - **Presets (`POST /v1/analyze`, `mnemosyne-cli analyze`):**
   - `entity_dossier_brief` (`--entity ent_...`)
   - `budget_vs_actual` (via `--file` or `--json-body` specifying `payments_table`, `budget_table`, `group_by_column`, `amount_column`, `budget_column`)
@@ -293,7 +296,7 @@ The scheduler continues to run legacy `notify.turso` reminders (`mnemosyne-cli r
 `mnemosyne-telegram` runs as an optional standalone service with its own state directory (`/var/lib/mnemosyne-telegram`), web setup page (`http://127.0.0.1:8082/`), and sealed secrets:
 
 1. Sign in with the server's `admin.token`, set the `@BotFather` token, and generate a one-time pairing code (`/link CODE`).
-2. Plain messages talk to the assistant (`agent` / `chat` or the bot's own configured model); voice messages and files are forwarded to Mnemosyne.
+2. Plain messages talk to the assistant (`agent` route or the bot's own configured model); voice messages and files are forwarded to Mnemosyne.
 3. `/capture TEXT` calls `POST /v1/capture` and renders interactive inline buttons for all 3 `ChangeSet` states (1-click **Revert/Undo** when `applied`, inline clarification buttons when `needs_clarification`, **Commit** / **Reject** when `pending_review`).
 4. Pushed `AttentionEvent`s and reminders arrive at `POST /reminders` (authenticated with the shared push secret) with **Done** and **Snooze** buttons.
 
@@ -341,9 +344,9 @@ Configuration lives in `<state-dir>/config.turso` (with API keys and webhook tok
 
 | Action | Purpose |
 |---|---|
-| `put_model_provider` | Add/update an `openai-compatible` or `anthropic` provider (`base_url`, `api_key`, `timeout_seconds` / `no_timeout`, `max_retries`, `options`) |
+| `put_model_provider` | Add/update an `openai-compatible` or `anthropic` provider (`base_url`, `allow_sensitive`, `api_key`, `timeout_seconds` / `no_timeout`, `max_retries`, `options`) |
 | `remove_model_provider` | Remove an unused provider and its stored key |
-| `route_task` | Assign ordered fallback routes for `chat`, `sensitive_chat`, `agent`, `embed` (max 1 model), or `transcribe` |
+| `route_task` | Assign ordered `targets` for `capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, or `embed` (empty `targets` clears the route) |
 | `put_channel` | Add/update a `log` or `webhook` (`url`, `timeout_seconds`, `bearer_token`) channel |
 | `remove_channel` | Remove a delivery channel |
 | `set_reminder_schedule` | Set `tick_seconds`, `max_attempts`, `max_delivery_age_hours` |
@@ -394,8 +397,8 @@ cat /var/lib/mnemosyne/admin.token
 | Symptom | Cause and fix |
 |---|---|
 | HTTP 401 / "That token was not accepted" | Use the current token from `<state-dir>/admin.token` (`mnemosyne-cli whoami`) |
-| `403` on `ask` or `analyze` touching sensitive data | Sensitive entries/tables require `sensitive_chat` routed to a local/self-hosted model; either configure `sensitive_chat` or pass `allow_raw_fallback: true` (`--allow-raw-fallback`) for deterministic data without LLM synthesis |
-| "Not available on this server: no model is routed for task `chat`" | Route `chat` in **Admin → Models** |
+| `403` on `ask`, `analyze`, `capture`, `converse`, or `transcribe` touching sensitive data | No provider in the route's ordered `targets` has `allow_sensitive: true`; enable **Allow sensitive data** on a trusted provider (or pass `allow_raw_fallback: true` / `--allow-raw-fallback` on `ask`/`analyze` for deterministic data without LLM synthesis) |
+| "Not available on this server: no model is routed for task `…`" | Configure at least one target for that explicit task in **Admin → Models** (there are no cross-route fallbacks) |
 | HTTP 409 on `changeset revert` | An entry or row touched by the `ChangeSet` was modified after commit; inspect and edit manually instead |
 | HTTP 409 on admin change | Another change committed first; reload and retry |
 | "contains what looks like a … key; remove it" | Capture/ingest detected an API key or private key and refused to store it |
@@ -415,17 +418,17 @@ cat /var/lib/mnemosyne/admin.token
 | `entity {resolve,merge,dossier,history}` | Entity disambiguation, atomic merge, dossier, temporal field history |
 | `table {list,create,get,insert,update,archive,query}` | Relational table schemas, rows, and `QuerySpec` queries |
 | `attach {put,get}` | Upload/download content-addressed attachments |
-| `capture [FILE\|-] [--text TEXT] [--attach REF]...` | Capture into an atomic `ChangeSet` |
+| `capture [FILE\|-] [--text TEXT] [--attach REF]... [--sensitive]` | Capture into an atomic `ChangeSet` (`--sensitive` routes to `allow_sensitive` models and skips untrusted embedders) |
 | `changeset {list,get,resolve,commit,reject,revert}` | Inspect and act on `ChangeSet`s |
 | `trigger {list,create,get,done,snooze,dismiss}` | Manage unified triggers |
 | `brief [--scope today\|week\|context] [--entity ID]` | Pull attention briefing |
-| `ask <question...> [--as-of D] [--allow-raw-fallback]` | Privacy-aware Q&A |
-| `analyze [--preset P] [--entity ID] [--file F\|--json-body J]` | Run `entity_dossier_brief`, `budget_vs_actual`, or `self_patterns` |
+| `ask <question...> [--as-of D] [--allow-raw-fallback] [--sensitive]` | Privacy-aware Q&A (`plan` + `ask` routes) |
+| `analyze [--preset P] [--entity ID] [--file F\|--json-body J]` | Run `entity_dossier_brief`, `budget_vs_actual`, or `self_patterns` (`analyze` route) |
 | `export obsidian <dir> [--include-archived]` | Export OKF `.md` + `tables/*.csv` bundle |
 | `export json <file\|-> [--include-archived]` | Export canonical JSON v2 snapshot |
 | `graph [--include-archived]` | Knowledge graph nodes & edges |
-| `chat [message...]` | Interactive assistant (`POST /v1/converse`) |
-| `ingest`, `ingest-file`, `transcribe`, `ingest-jobs`, `ingest-job`, `cancel-ingest` | Background ingest queue and audio transcription |
+| `chat [message...]` | Interactive assistant (`POST /v1/converse`, `agent` route) |
+| `ingest`, `ingest-file`, `transcribe [--sensitive]`, `ingest-jobs`, `ingest-job`, `cancel-ingest` | Background ingest queue and audio transcription (`transcribe` route) |
 | `remind`, `upcoming`, `finish`, `cancel-reminder`, `reminders`, `snooze`, `done`, `notify {show,set}` | Legacy reminder management & notification preferences |
 | `admin {show,apply,models,history}` | Live server configuration |
 

@@ -711,6 +711,7 @@ impl Bot {
             attachment_refs: Vec::new(),
             captured_at: None,
             owner_names: Vec::new(),
+            sensitive: false,
         };
         let typing = self.keep_typing(chat_id);
         let outcome = client.capture(&request).await;
@@ -786,6 +787,7 @@ impl Bot {
             attachment_refs: vec![attachment.attachment_ref],
             captured_at: None,
             owner_names: Vec::new(),
+            sensitive: false,
         };
         let outcome = client.capture(&request).await;
         typing.abort();
@@ -842,7 +844,7 @@ impl Bot {
         let reference = format!("chat-{chat_id}/message-{}", message.message_id);
 
         if message.voice.is_some() || message.audio.is_some() {
-            let transcript = match client.transcribe(upload).await {
+            let transcript = match client.transcribe(upload, false).await {
                 Ok(t) => t,
                 Err(error) => {
                     typing.abort();
@@ -869,6 +871,7 @@ impl Bot {
                     attachment_refs: Vec::new(),
                     captured_at: None,
                     owner_names: Vec::new(),
+                    sensitive: false,
                 })
                 .await;
             typing.abort();

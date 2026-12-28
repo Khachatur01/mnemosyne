@@ -10,7 +10,7 @@ Builds on [`docs/architecture.md`](architecture.md) and [`docs/world-model-plan.
 | `mnemosyne-tables` | Pure relational table schema, 12 `ColumnType`s, `TableRow`/`CellValue` validation, and parameterized `QuerySpec` SQL compiler (zero I/O) |
 | `mnemosyne-okf` | OKF Markdown + YAML frontmatter serializer/parser and `[[wikilink]]` parser/rewriter for interchange & Obsidian export |
 | `mnemosyne-store` | Turso-canonical `MemoryStore` (`memory.turso`, `migrations/0001_memory_v2.sql`), `AttachmentStore` (`attachments/`), `RawArchive` (`raw/`), BM25 tokenizer/ranking & vector search, dynamic `tbl_<slug>` tables + `table_refs`, `ChangeSet` undo log, atomic `merge_entities`, unified triggers & briefing |
-| `mnemosyne-llm` | Model router (`chat`, `sensitive_chat`, `agent`, `embed`, `transcribe`), adapters (`openai-compatible`, `anthropic`), capture/query/synthesis prompts, shared `agent` tool loop, and test doubles (`HashingEmbedder`, `ScriptedChatModel`) |
+| `mnemosyne-llm` | Explicit 8-route ordered model router (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`), `allow_sensitive` filtering, adapters (`openai-compatible`, `anthropic`), capture/query/synthesis prompts, shared `agent` tool loop, and test doubles (`HashingEmbedder`, `ScriptedChatModel`) |
 | `mnemosyne-ingest` | `CapturePipeline` (`ChangeSet` extraction, quote verification, entity disambiguation, schema validation), file/PDF/DOCX/audio handling, secret scan, background ingest queue (`jobs.turso`) |
 | `mnemosyne-config` | Append-only configuration revisions and AES-256-GCM sealed secrets (`config.turso` + `master.key`) |
 | `mnemosyne-notify` | Unified `Trigger` condition validation and schedule/briefing math (`Once`, `Cron`, `Deadline`, `DataDateRelative`, `DataThreshold`, `Drift`, `Context`), `DeliveryChannel` (`log`, `webhook`), legacy reminder planner & `notify.turso` |
@@ -46,8 +46,7 @@ Mnemosyne was rebuilt from the v1 git-vault design (archived in earlier mileston
   - *Verified:* `crates/mnemosyne-store/tests/triggers_v2.rs`, `crates/mnemosyne-server/tests/triggers_and_briefing.rs`.
 
 - **M5 — Unified Query, Analysis & Privacy-Aware Read Routing (Complete):**
-  - Added `ModelRoute::SensitiveChat` (`sensitive_chat`), strictly restricted to local/self-hosted providers with zero fallback to `chat`.
-  - Implemented `POST /v1/ask` and `POST /v1/analyze` (`entity_dossier_brief`, `budget_vs_actual`, `self_patterns`): Retrieval Planner generates deterministic `QuerySpec`/dossier/briefing/search calls, server executes all queries/math in SQLite, Synthesizer produces cited prose (`[row:row_...]`, `[entry:ent_...]`) routed to `sensitive_chat` whenever any touched table or entry is sensitive (or returning deterministic raw data with `allow_raw_fallback: true` / `403` when unconfigured).
+  - Implemented `POST /v1/ask` and `POST /v1/analyze` (`entity_dossier_brief`, `budget_vs_actual`, `self_patterns`): Retrieval Planner generates deterministic `QuerySpec`/dossier/briefing/search calls, server executes all queries/math in SQLite, Synthesizer produces cited prose (`[row:row_...]`, `[entry:ent_...]`) with privacy gating whenever any touched table or entry is sensitive (or returning deterministic raw data with `allow_raw_fallback: true` / `403` when no sensitive-capable model is eligible).
   - *Verified:* `crates/mnemosyne-server/tests/ask_and_analyze.rs`.
 
 - **M6 — Obsidian / OKF Export & Thin External Clients (Complete):**
@@ -59,3 +58,9 @@ Mnemosyne was rebuilt from the v1 git-vault design (archived in earlier mileston
 - **M7 — Documentation & NixOS VM Verification (Complete):**
   - Updated `AGENTS.md`, `README.md`, `docs/architecture.md`, `docs/implementation-plan.md`, and `docs/user-guide.md` to reflect the Turso-canonical single-`<state-dir>` architecture.
   - Updated `flake.nix`, `deploy/package.nix`, `deploy/mnemosyne.nix`, and `deploy/vm-test.nix` to remove obsolete `vault/`/`git` assumptions and exercise the v2 end-to-end flow under systemd hardening.
+
+- **M8 — Explicit Ordered Model Routes & User-Controlled Sensitivity (Complete):**
+  - Removed adapter-level `self_hosted_capable` restrictions; added owner-controlled `allow_sensitive: bool` (default `false`) to `ProviderConfig` and `put_model_provider`.
+  - Replaced `LlmTask::Chat` / `SensitiveChat` with 8 explicit ordered `Vec<ModelTarget>` routes (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`) with zero implicit cross-route fallback and `FallbackChatModel`/`FallbackEmbeddingModel`/`FallbackTranscriptionModel`.
+  - Wired explicit sensitivity enforcement across `/v1/capture`, `/v1/ask`, `/v1/analyze`, `/v1/converse` (re-routing/refusal before leaking sensitive tool outputs), `/v1/transcribe`, and embeddings (skipping non-`allow_sensitive` embedders), plus `mnemosyne-cli` (`--sensitive`, `admin show`), `mnemosyne-web` Admin UI, docs, and `deploy/vm-test.nix`.
+  - *Verified:* `crates/mnemosyne-llm/tests/providers.rs`, `crates/mnemosyne-ingest/src/capture.rs`, `crates/mnemosyne-server/tests/{administration,ask_and_analyze,capture_and_changesets,conversation}.rs`.

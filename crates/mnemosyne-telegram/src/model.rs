@@ -37,6 +37,8 @@ pub struct ProviderRequest {
     pub adapter: String,
     #[serde(default)]
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub allow_sensitive: bool,
     /// Absent keeps the stored key.
     #[serde(default)]
     pub api_key: Option<ApiKeyChange>,
@@ -61,6 +63,7 @@ pub struct ProviderView {
     pub name: String,
     pub adapter: String,
     pub base_url: Option<String>,
+    pub allow_sensitive: bool,
     pub has_api_key: bool,
     pub timeout_seconds: Option<u64>,
     pub options: BTreeMap<String, bool>,
@@ -105,6 +108,7 @@ pub fn view(state: &BotState) -> ModelView {
                 name,
                 adapter: provider.adapter,
                 base_url: provider.base_url,
+                allow_sensitive: provider.allow_sensitive,
                 has_api_key: provider.api_key.is_some(),
                 timeout_seconds: provider.timeout_seconds,
                 options: provider.options,
@@ -193,6 +197,7 @@ pub fn put_provider(
         StoredProvider {
             adapter: request.adapter,
             base_url,
+            allow_sensitive: request.allow_sensitive,
             api_key,
             timeout_seconds,
             options: request.options,
@@ -236,6 +241,7 @@ pub fn provider_config(
         .map_err(|error| ModelError::Invalid(error.to_string()))?;
     let mut config = ProviderConfig::new(adapter);
     config.base_url = provider.base_url.clone();
+    config.allow_sensitive = provider.allow_sensitive;
     config.api_key = provider
         .api_key
         .as_deref()
@@ -275,11 +281,10 @@ pub fn build(
     config.tasks.agent = routes.to_vec();
     let router = ModelRouter::from_config(&config)
         .map_err(|error| ModelError::Invalid(error.to_string()))?;
-    Ok(Some(
-        router
-            .agent_model()
-            .map_err(|error| ModelError::Invalid(error.to_string()))?,
-    ))
+    let model = router
+        .chat_for(LlmTask::Agent, false)
+        .map_err(|error| ModelError::Invalid(error.to_string()))?;
+    Ok(Some(Arc::new(model)))
 }
 
 /// The model the stored settings give.

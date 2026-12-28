@@ -230,11 +230,18 @@ fn without_retired_providers(mut llm: Value) -> Value {
         });
     }
     if let Some(tasks) = llm.get_mut("tasks").and_then(Value::as_object_mut) {
-        tasks.retain(|_, route| {
-            !route
+        let is_retired = |route: &Value| {
+            route
                 .get("provider")
                 .and_then(Value::as_str)
                 .is_some_and(|provider| retired.iter().any(|name| name == provider))
+        };
+        tasks.retain(|_, route| match route {
+            Value::Array(items) => {
+                items.retain(|item| !is_retired(item));
+                !items.is_empty()
+            }
+            _ => !is_retired(route),
         });
     }
     llm
@@ -390,13 +397,13 @@ mod tests {
                 },
                 "tasks": {
                     "embed": { "provider": "offline", "model": "hashing" },
-                    "extract": { "provider": "local", "model": "qwen3" }
+                    "capture": { "provider": "local", "model": "qwen3" }
                 }
             }
         }))
         .unwrap();
         assert_eq!(earlier.llm.providers.keys().collect::<Vec<_>>(), ["local"]);
-        assert!(earlier.llm.tasks.embed.is_none());
-        assert_eq!(earlier.llm.tasks.chat[0].model, "qwen3");
+        assert!(earlier.llm.tasks.embed.is_empty());
+        assert_eq!(earlier.llm.tasks.capture[0].model, "qwen3");
     }
 }

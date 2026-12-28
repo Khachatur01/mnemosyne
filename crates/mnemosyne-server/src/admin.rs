@@ -16,8 +16,8 @@ use mnemosyne_config::{Revision, SecretChange};
 use mnemosyne_core::{ChannelName, EntryType, EntryTypeName, HttpUrl, Line, ProviderName};
 use mnemosyne_ingest::IngestSettings;
 use mnemosyne_llm::{
-    AdapterDescriptor, AdapterId, LlmTask, ProviderConfig, ReasoningEffort, Requirement, TaskRoute,
-    adapter_descriptors, check_provider,
+    AdapterDescriptor, AdapterId, LlmTask, ModelTarget, ProviderConfig, ReasoningEffort,
+    Requirement, adapter_descriptors, check_provider,
 };
 use mnemosyne_notify::{ChannelConfig, ChannelKind};
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,7 @@ pub struct ProviderSpec {
     pub name: ProviderName,
     pub adapter: AdapterId,
     pub base_url: Option<HttpUrl>,
+    pub allow_sensitive: bool,
     pub connection: Connection,
     pub api_key: Option<SecretUpdate>,
     pub options: BTreeMap<String, bool>,
@@ -120,6 +121,8 @@ pub struct ProviderFields {
     pub adapter: AdapterId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<HttpUrl>,
+    #[serde(default)]
+    pub allow_sensitive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<NonZeroU64>,
     /// Wait for answers as long as the model needs.
@@ -172,6 +175,7 @@ impl TryFrom<ProviderFields> for ProviderSpec {
             name: fields.name,
             adapter: fields.adapter,
             base_url: fields.base_url,
+            allow_sensitive: fields.allow_sensitive,
             connection,
             api_key: fields.api_key,
             options: fields.options,
@@ -185,6 +189,7 @@ impl From<ProviderSpec> for ProviderFields {
             name: spec.name,
             adapter: spec.adapter,
             base_url: spec.base_url,
+            allow_sensitive: spec.allow_sensitive,
             timeout_seconds: match spec.connection.timeout {
                 Some(AnswerTimeout::After(seconds)) => Some(seconds),
                 _ => None,
@@ -215,14 +220,13 @@ pub struct RouteSpec {
     pub dimensions: Option<NonZeroUsize>,
 }
 
-/// A task's models in order: the first that answers serves it, the rest are
-/// fallbacks. No models leaves the task unrouted; `embed` takes at most one,
-/// since vectors from different models cannot be compared.
+/// A task's ordered model targets: candidates are tried in sequence; an empty
+/// list clears the route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "TaskRoutingFields", into = "TaskRoutingFields")]
 pub struct TaskRouting {
     task: LlmTask,
-    routes: Vec<RouteSpec>,
+    targets: Vec<RouteSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,33 +234,27 @@ pub struct TaskRouting {
 struct TaskRoutingFields {
     task: LlmTask,
     #[serde(default)]
-    routes: Vec<RouteSpec>,
+    targets: Vec<RouteSpec>,
 }
 
 impl TryFrom<TaskRoutingFields> for TaskRouting {
     type Error = String;
 
     fn try_from(fields: TaskRoutingFields) -> Result<Self, Self::Error> {
-        if fields.task.is_embed() && fields.routes.len() > 1 {
-            return Err(format!(
-                "`{}` takes one model: vectors from different models cannot be compared",
-                fields.task
-            ));
-        }
-        for (index, route) in fields.routes.iter().enumerate() {
-            if fields.routes[..index]
+        for (index, target) in fields.targets.iter().enumerate() {
+            if fields.targets[..index]
                 .iter()
-                .any(|earlier| earlier.provider == route.provider && earlier.model == route.model)
+                .any(|earlier| earlier.provider == target.provider && earlier.model == target.model)
             {
                 return Err(format!(
                     "`{}` model `{}` is listed twice",
-                    route.provider, route.model
+                    target.provider, target.model
                 ));
             }
         }
         Ok(Self {
             task: fields.task,
-            routes: fields.routes,
+            targets: fields.targets,
         })
     }
 }
@@ -265,18 +263,18 @@ impl From<TaskRouting> for TaskRoutingFields {
     fn from(routing: TaskRouting) -> Self {
         Self {
             task: routing.task,
-            routes: routing.routes,
+            targets: routing.targets,
         }
     }
 }
 
-impl From<RouteSpec> for TaskRoute {
+impl From<RouteSpec> for ModelTarget {
     fn from(spec: RouteSpec) -> Self {
-        let mut route = TaskRoute::new(spec.provider.as_str(), spec.model.as_str());
-        route.max_output_tokens = spec.max_output_tokens.map(NonZeroU32::get);
-        route.reasoning_effort = spec.reasoning_effort;
-        route.dimensions = spec.dimensions.map(NonZeroUsize::get);
-        route
+        let mut target = ModelTarget::new(spec.provider.as_str(), spec.model.as_str());
+        target.max_output_tokens = spec.max_output_tokens.map(NonZeroU32::get);
+        target.reasoning_effort = spec.reasoning_effort;
+        target.dimensions = spec.dimensions.map(NonZeroUsize::get);
+        target
     }
 }
 
@@ -418,8 +416,8 @@ pub enum AdminAction {
     RemoveModelProvider {
         name: ProviderName,
     },
-    /// Routes a task to models in order (fallbacks after the first); no
-    /// `routes` leaves it unrouted.
+    /// Routes a task to ordered model targets; an empty `targets` list clears
+    /// the route.
     RouteTask(TaskRouting),
     PutChannel(ChannelSpec),
     RemoveChannel {
@@ -651,6 +649,7 @@ impl MnemosyneService {
                     .filter(|provider| provider.adapter == spec.adapter)
                     .unwrap_or_else(|| ProviderConfig::new(spec.adapter.clone()));
                 provider.base_url = spec.base_url.map(String::from);
+                provider.allow_sensitive = spec.allow_sensitive;
                 match spec.connection.timeout {
                     Some(AnswerTimeout::After(seconds)) => {
                         provider.timeout_seconds = Some(seconds.get());
@@ -717,13 +716,13 @@ impl MnemosyneService {
                 Ok(config_outcome(summary, revision))
             }
 
-            AdminAction::RouteTask(TaskRouting { task, routes }) => {
-                let named: Vec<String> = routes
+            AdminAction::RouteTask(TaskRouting { task, targets }) => {
+                let named: Vec<String> = targets
                     .iter()
-                    .map(|route| format!("`{}` model `{}`", route.provider, route.model))
+                    .map(|target| format!("`{}` model `{}`", target.provider, target.model))
                     .collect();
                 let summary = if named.is_empty() {
-                    format!("Leave `{task}` unrouted")
+                    format!("Clear `{task}` route")
                 } else {
                     format!("Route `{task}` to {}", named.join(", then "))
                 };
@@ -732,8 +731,8 @@ impl MnemosyneService {
                         settings
                             .llm
                             .tasks
-                            .set(task, routes.into_iter().map(TaskRoute::from).collect())
-                            .map_err(|error| invalid(error.to_string()))
+                            .set(task, targets.into_iter().map(ModelTarget::from).collect());
+                        Ok(())
                     })
                     .await?;
                 Ok(config_outcome(summary, revision))
@@ -989,11 +988,11 @@ mod tests {
             json!({"action": "set_owner_names", "names": [""]}),
             json!({"action": "put_space", "space_id": "family"}),
             json!({"action": "issue_token", "principal_id": "anna", "all_spaces": true, "operations": ["read"]}),
-            json!({"action": "route_task", "task": "chat", "routes": [{"provider": "a", "model": " ", "reasoning_effort": "medium"}]}),
-            json!({"action": "route_task", "task": "chat", "routes": [{"provider": "a", "model": "m", "reasoning_effort": "huge"}]}),
-            json!({"action": "route_task", "task": "embed", "routes": [{"provider": "a", "model": "m"}, {"provider": "b", "model": "m"}]}),
-            json!({"action": "route_task", "task": "chat", "routes": [{"provider": "a", "model": "m"}, {"provider": "a", "model": "m"}]}),
-            json!({"action": "route_task", "task": "chat", "route": {"provider": "a", "model": "m"}}),
+            json!({"action": "route_task", "task": "capture", "targets": [{"provider": "a", "model": " ", "reasoning_effort": "medium"}]}),
+            json!({"action": "route_task", "task": "capture", "targets": [{"provider": "a", "model": "m", "reasoning_effort": "huge"}]}),
+            json!({"action": "route_task", "task": "chat", "targets": [{"provider": "a", "model": "m"}]}),
+            json!({"action": "route_task", "task": "ask", "targets": [{"provider": "a", "model": "m"}, {"provider": "a", "model": "m"}]}),
+            json!({"action": "route_task", "task": "ask", "route": {"provider": "a", "model": "m"}}),
             json!({"action": "put_entry_type", "name": "howto", "folder": "../etc", "description": "x"}),
             json!({"action": "put_entry_type", "name": "chore", "folder": "chores", "description": "x", "due_dates": true}),
         ];
@@ -1019,12 +1018,16 @@ mod tests {
         };
         assert_eq!(spec.adapter.as_str(), "openai-compatible");
         let with_option = parse(
-            json!({"action": "put_model_provider", "name": "cloud", "adapter": "anthropic", "options": {"server_fallbacks": false}}),
+            json!({"action": "put_model_provider", "name": "cloud", "adapter": "anthropic", "allow_sensitive": true, "options": {"server_fallbacks": false}}),
         );
         assert!(
             with_option.is_ok(),
-            "an adapter's declared option is accepted"
+            "an adapter's declared option and allow_sensitive are accepted"
         );
+        let embed_ordered = parse(
+            json!({"action": "route_task", "task": "embed", "targets": [{"provider": "a", "model": "m1"}, {"provider": "b", "model": "m2"}]}),
+        );
+        assert!(embed_ordered.is_ok(), "embed accepts ordered targets");
         let channel = parse(json!({"action": "put_channel", "name": "phone", "kind": "webhook", "url": "https://hooks.example.org/x", "bearer_token": {"set": "t0k"}})).unwrap();
         let AdminAction::PutChannel(ChannelSpec {
             setup: ChannelSetup::Webhook { bearer_token, .. },

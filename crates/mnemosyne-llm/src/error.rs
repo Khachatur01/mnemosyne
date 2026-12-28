@@ -6,7 +6,10 @@ pub enum LlmError {
     Config(String),
 
     #[error("no model is routed for task `{0}`")]
-    Unrouted(LlmTask),
+    NotConfigured(LlmTask),
+
+    #[error("a provider with `allow_sensitive: true` is required for this sensitive operation")]
+    SensitiveModelRequired,
 
     #[error("request to `{provider}` failed: {message}")]
     Transport { provider: String, message: String },

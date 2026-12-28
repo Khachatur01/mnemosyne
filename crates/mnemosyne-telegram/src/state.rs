@@ -191,6 +191,8 @@ pub struct StoredProvider {
     pub adapter: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub allow_sensitive: bool,
     /// Sealed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,

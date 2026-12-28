@@ -133,7 +133,7 @@ api_key_file = "/run/secrets/anthropic"
 kind = "openai-compatible"
 base_url = "http://127.0.0.1:11434/v1"
 
-[llm.tasks.extract]
+[llm.tasks.capture]
 provider = "anthropic"
 model = "claude-opus-5-5"
 effort = "medium"
@@ -150,10 +150,10 @@ duplicate_similarity = 0.93
     fn parses_ingestion_settings() {
         let parsed = ServerConfig::parse_toml(INGESTION_TOML).unwrap();
         assert_eq!(parsed.owner_names, ["Khachatur", "Khach"]);
-        let chat = &parsed.llm.tasks.chat[0];
-        assert_eq!(chat.model, "claude-opus-5-5");
+        let capture = &parsed.llm.tasks.capture[0];
+        assert_eq!(capture.model, "claude-opus-5-5");
         assert_eq!(
-            chat.reasoning_effort,
+            capture.reasoning_effort,
             Some(mnemosyne_llm::ReasoningEffort::Medium)
         );
         assert_eq!(parsed.llm.providers.len(), 2);

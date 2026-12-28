@@ -1071,13 +1071,21 @@ impl MnemosyneRestClient {
     }
 
     /// What is said in an audio file.
-    pub async fn transcribe(&self, file: CliFile) -> Result<CliTranscript, CliError> {
+    pub async fn transcribe(
+        &self,
+        file: CliFile,
+        sensitive: bool,
+    ) -> Result<CliTranscript, CliError> {
         let endpoint = format!("{}/v1/transcribe", self.base_url);
+        let mut query_pairs = vec![("file_name", file.file_name.as_str())];
+        if sensitive {
+            query_pairs.push(("sensitive", "true"));
+        }
         let response = self
             .http
             .post(endpoint)
             .bearer_auth(&self.bearer_token)
-            .query(&[("file_name", file.file_name.as_str())])
+            .query(&query_pairs)
             .header(
                 reqwest::header::CONTENT_TYPE,
                 file.media_type
@@ -1108,6 +1116,8 @@ pub struct CliCaptureRequest {
     pub captured_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_names: Vec<String>,
+    #[serde(default)]
+    pub sensitive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

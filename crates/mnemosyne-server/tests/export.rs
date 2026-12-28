@@ -38,7 +38,11 @@ async fn start_server() -> RunningServer {
         })
         .to_string()],
     ));
-    let router_models = ModelRouter::default().with_chat_model(chat as Arc<dyn ChatModel>);
+    let router_models = ModelRouter::default().with_chat_model(
+        mnemosyne_llm::LlmTask::Capture,
+        chat as Arc<dyn ChatModel>,
+        true,
+    );
     let service = Arc::new(
         MnemosyneService::from_config_with_models(&config, router_models)
             .await

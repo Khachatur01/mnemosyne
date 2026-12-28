@@ -88,7 +88,11 @@ async fn start_server(chat: Option<Arc<ScriptedChatModel>>) -> RunningServer {
         journal.clone() as Arc<dyn DeliveryChannel>,
     )]);
     let router_models = match chat {
-        Some(c) => ModelRouter::default().with_chat_model(c as Arc<dyn ChatModel>),
+        Some(c) => ModelRouter::default().with_chat_model(
+            mnemosyne_llm::LlmTask::Capture,
+            c as Arc<dyn ChatModel>,
+            true,
+        ),
         None => ModelRouter::default(),
     };
     let service = Arc::new(

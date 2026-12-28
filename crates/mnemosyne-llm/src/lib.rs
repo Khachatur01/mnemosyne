@@ -27,7 +27,9 @@ pub use adapter::{
     check_provider, check_route, find_adapter,
 };
 pub use anthropic::{AnthropicChatModel, DEFAULT_ANTHROPIC_BASE_URL};
-pub use config::{AdapterId, LlmConfig, ProviderConfig, ReasoningEffort, TaskRoute, TaskRoutes};
+pub use config::{
+    AdapterId, LlmConfig, ModelTarget, ProviderConfig, ReasoningEffort, TaskRoute, TaskRoutes,
+};
 pub use error::LlmError;
 pub use hashing::{DEFAULT_HASHING_DIMENSIONS, HashingEmbedder};
 pub use http::CONNECT_TIMEOUT_SECONDS;
@@ -39,5 +41,7 @@ pub use model::{
 pub use openai_compatible::{
     OpenAiCompatibleChatModel, OpenAiCompatibleEmbedder, OpenAiCompatibleTranscriber,
 };
-pub use router::ModelRouter;
+pub use router::{
+    FallbackChatModel, FallbackEmbeddingModel, FallbackTranscriptionModel, ModelRouter,
+};
 pub use scripted::{ScriptedChatModel, ScriptedReaderAndJudge, ScriptedTranscriber};

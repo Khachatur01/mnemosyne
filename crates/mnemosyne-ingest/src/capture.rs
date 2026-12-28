@@ -13,14 +13,14 @@ use mnemosyne_core::{
     EntryTypeCatalog, EntryTypeName, FieldName, Line, LinkedRowTarget, RowTarget, TableSlug,
     TempRef, normalize_alias,
 };
-use mnemosyne_llm::ModelRouter;
 use mnemosyne_llm::capture::{
     CaptureCandidateOp, CaptureContext, CaptureEntityMention, CaptureEntityType, CaptureTable,
     CaptureTableColumn, capture_request, parse_capture_routing,
 };
+use mnemosyne_llm::{ChatModel, EmbeddingModel, LlmTask, ModelRouter};
 use mnemosyne_okf::rewrite_links;
 use mnemosyne_store::{
-    EntityCandidate, MemoryStore, RawArchive, ResolveEntityOutcome, TextEmbedder, new_changeset_id,
+    EntityCandidate, MemoryStore, RawArchive, ResolveEntityOutcome, new_changeset_id,
 };
 use mnemosyne_tables::{CellValue, ColumnType, TableReviewPolicy, TableSchema};
 use serde_json::Value;
@@ -63,6 +63,7 @@ pub struct CaptureInput {
     pub captured_at: DateTime<Utc>,
     pub owner_names: Vec<String>,
     pub instructions: Option<String>,
+    pub sensitive: bool,
 }
 
 pub struct CapturePipeline {
@@ -71,7 +72,6 @@ pub struct CapturePipeline {
     memory: Arc<MemoryStore>,
     settings: RwLock<IngestSettings>,
     entry_types: RwLock<EntryTypeCatalog>,
-    embedder: RwLock<Option<Arc<dyn TextEmbedder>>>,
 }
 
 impl CapturePipeline {
@@ -81,7 +81,6 @@ impl CapturePipeline {
         memory: Arc<MemoryStore>,
         settings: IngestSettings,
         entry_types: EntryTypeCatalog,
-        embedder: Option<Arc<dyn TextEmbedder>>,
     ) -> Self {
         Self {
             raw_archive,
@@ -89,7 +88,6 @@ impl CapturePipeline {
             memory,
             settings: RwLock::new(settings),
             entry_types: RwLock::new(entry_types),
-            embedder: RwLock::new(embedder),
         }
     }
 
@@ -98,12 +96,10 @@ impl CapturePipeline {
         router: ModelRouter,
         settings: IngestSettings,
         entry_types: EntryTypeCatalog,
-        embedder: Option<Arc<dyn TextEmbedder>>,
     ) {
         *self.router.write().expect("router lock poisoned") = router;
         *self.settings.write().expect("settings lock poisoned") = settings;
         *self.entry_types.write().expect("entry type lock poisoned") = entry_types;
-        *self.embedder.write().expect("embedder lock poisoned") = embedder;
     }
 
     fn router(&self) -> ModelRouter {
@@ -121,13 +117,6 @@ impl CapturePipeline {
         self.entry_types
             .read()
             .expect("entry type lock poisoned")
-            .clone()
-    }
-
-    fn embedder(&self) -> Option<Arc<dyn TextEmbedder>> {
-        self.embedder
-            .read()
-            .expect("embedder lock poisoned")
             .clone()
     }
 
@@ -189,7 +178,7 @@ impl CapturePipeline {
             .collect();
 
         // 4. Call ChatModel with nonce-fenced prompt + verify verbatim quotes.
-        let chat_model = self.router().chat_model()?;
+        let chat_model = self.router().chat_for(LlmTask::Capture, input.sensitive)?;
         let captured_on = input.captured_at.date_naive();
         let source_label = format!("{}:{}", input.source_kind, input.source_reference);
         let attachment_strings: Vec<String> = input
@@ -338,7 +327,7 @@ impl CapturePipeline {
                         title: parsed_title,
                         slug: None,
                         body,
-                        sensitive: false,
+                        sensitive: input.sensitive,
                         attribution: parsed_attribution,
                         author: speaker.as_deref().and_then(|s| Line::new(s).ok()),
                         stale_after: None,
@@ -385,7 +374,7 @@ impl CapturePipeline {
                         title: None,
                         body_append,
                         body_replace: None,
-                        sensitive: None,
+                        sensitive: input.sensitive.then_some(true),
                         stale_after: None,
                         fields: parsed_fields,
                         add_aliases: parsed_aliases,
@@ -463,7 +452,7 @@ impl CapturePipeline {
                         title: parsed_title,
                         slug: None,
                         body: resolved_body,
-                        sensitive: false,
+                        sensitive: input.sensitive,
                         attribution: parsed_attribution,
                         author: speaker.as_deref().and_then(|s| Line::new(s).ok()),
                         stale_after: parsed_stale_after,
@@ -856,13 +845,28 @@ impl CapturePipeline {
                         "{}:{}",
                         changeset.source_kind, changeset.source_reference
                     ))?;
+                    let changeset_sensitive = changeset.operations.iter().any(|op| {
+                        matches!(
+                            op,
+                            ChangeOp::CreateEntity {
+                                sensitive: true,
+                                ..
+                            } | ChangeOp::CreateNote {
+                                sensitive: true,
+                                ..
+                            } | ChangeOp::UpdateEntity {
+                                sensitive: Some(true),
+                                ..
+                            }
+                        )
+                    });
                     prepended_entities.push(ChangeOp::CreateEntity {
                         temp_ref: Some(temp_ref.clone()),
                         entry_type: entity_type,
                         title: entity_title,
                         slug: None,
                         body: String::new(),
-                        sensitive: false,
+                        sensitive: changeset_sensitive,
                         attribution: ClaimAttribution::StatedByOwner,
                         author: None,
                         stale_after: None,
@@ -998,53 +1002,73 @@ impl CapturePipeline {
 
     async fn compute_op_embeddings(&self, operations: &[ChangeOp]) -> BTreeMap<usize, Vec<f32>> {
         let mut embeddings = BTreeMap::new();
-        let Some(embedder) = self.embedder() else {
-            return embeddings;
-        };
+        let router = self.router();
+        let normal_embedder = router.embed_for(false).ok();
+        let sensitive_embedder = router.embed_for(true).ok();
         for (idx, op) in operations.iter().enumerate() {
             let input = match op {
                 ChangeOp::CreateEntity {
+                    entry_type,
                     title,
                     aliases,
                     fields,
                     body,
+                    sensitive,
                     ..
                 } => {
+                    let is_sensitive = *sensitive || entry_type.as_str() == "sensitive";
                     let alias_strs: Vec<String> = aliases.iter().map(|a| a.normalized()).collect();
                     let field_map: BTreeMap<String, Value> = fields
                         .iter()
                         .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
                         .collect();
-                    Some(mnemosyne_store::embedding_input_for_entry(
-                        title.as_str(),
-                        &alias_strs,
-                        &field_map,
-                        body,
+                    Some((
+                        is_sensitive,
+                        mnemosyne_store::embedding_input_for_entry(
+                            title.as_str(),
+                            &alias_strs,
+                            &field_map,
+                            body,
+                        ),
                     ))
                 }
                 ChangeOp::CreateNote {
+                    entry_type,
                     title,
                     fields,
                     body,
+                    sensitive,
                     ..
                 } => {
+                    let is_sensitive = *sensitive || entry_type.as_str() == "sensitive";
                     let field_map: BTreeMap<String, Value> = fields
                         .iter()
                         .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
                         .collect();
-                    Some(mnemosyne_store::embedding_input_for_entry(
-                        title.as_str(),
-                        &[],
-                        &field_map,
-                        body,
+                    Some((
+                        is_sensitive,
+                        mnemosyne_store::embedding_input_for_entry(
+                            title.as_str(),
+                            &[],
+                            &field_map,
+                            body,
+                        ),
                     ))
                 }
                 _ => None,
             };
-            if let Some(text) = input
-                && let Ok(vec) = embedder.embed(&text).await
-            {
-                embeddings.insert(idx, vec);
+            if let Some((is_sensitive, text)) = input {
+                let embedder = if is_sensitive {
+                    sensitive_embedder.as_ref()
+                } else {
+                    normal_embedder.as_ref()
+                };
+                if let Some(embedder) = embedder
+                    && let Ok(mut vectors) = embedder.embed_batch(&[text]).await
+                    && let Some(vec) = vectors.pop()
+                {
+                    embeddings.insert(idx, vec);
+                }
             }
         }
         embeddings
@@ -1815,14 +1839,13 @@ mod tests {
         let raw = Arc::new(RawArchive::open(&dir.path().join("raw")).unwrap());
         let chat: Arc<dyn mnemosyne_llm::ChatModel> =
             Arc::new(ScriptedChatModel::new("scripted/test", scripted_answers));
-        let router = ModelRouter::default().with_chat_model(chat);
+        let router = ModelRouter::default().with_chat_model(LlmTask::Capture, chat, true);
         let pipeline = CapturePipeline::new(
             Some(raw),
             router,
             store.clone(),
             IngestSettings::default(),
             EntryTypeCatalog::new(seed_types()),
-            None,
         );
         (dir, store, pipeline)
     }
@@ -1840,6 +1863,7 @@ mod tests {
                 captured_at: Utc::now(),
                 owner_names: Vec::new(),
                 instructions: None,
+                sensitive: false,
             })
             .await
             .unwrap_err();
@@ -1938,6 +1962,7 @@ mod tests {
                 captured_at: Utc::now(),
                 owner_names: Vec::new(),
                 instructions: None,
+                sensitive: false,
             })
             .await
             .unwrap();
@@ -1965,5 +1990,119 @@ mod tests {
         assert_eq!(committed.status, ChangeSetStatus::Applied);
         let dossier = store.entity_dossier(&aram.entry_id).await.unwrap();
         assert_eq!(dossier.table_slices[0].rows.len(), 1);
+    }
+
+    struct RecordingEmbedder(std::sync::Mutex<Vec<String>>);
+
+    impl EmbeddingModel for RecordingEmbedder {
+        fn describe(&self) -> String {
+            "recording".to_owned()
+        }
+
+        fn embed_batch<'a>(
+            &'a self,
+            texts: &'a [String],
+        ) -> mnemosyne_llm::LlmFuture<'a, Vec<Vec<f32>>> {
+            Box::pin(async move {
+                self.0.lock().unwrap().extend(texts.iter().cloned());
+                Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn sensitive_capture_requires_allow_sensitive_chat_and_skips_untrusted_embedder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryStore::open_in_memory().await.unwrap());
+        store.migrate().await.unwrap();
+        let raw = Arc::new(RawArchive::open(&dir.path().join("raw")).unwrap());
+        let note_answer = json!({
+            "summary": "Sensitive health note",
+            "operations": [{
+                "op": "create_note",
+                "entry_type": "event",
+                "title": "Health appointment",
+                "body": "Medical checkup details.",
+                "attribution": "stated-by-owner",
+                "quotes": ["Medical checkup"]
+            }]
+        })
+        .to_string();
+        let untrusted_chat: Arc<dyn mnemosyne_llm::ChatModel> =
+            Arc::new(ScriptedChatModel::new("untrusted", [note_answer.clone()]));
+        let untrusted_embed = Arc::new(RecordingEmbedder(std::sync::Mutex::new(Vec::new())));
+
+        // Capture with untrusted chat + untrusted embed fails at capture step.
+        let pipeline_untrusted = CapturePipeline::new(
+            Some(raw.clone()),
+            ModelRouter::default()
+                .with_chat_model(LlmTask::Capture, untrusted_chat, false)
+                .with_embedder(untrusted_embed.clone(), false),
+            store.clone(),
+            IngestSettings::default(),
+            EntryTypeCatalog::new(seed_types()),
+        );
+        let err = pipeline_untrusted
+            .capture(CaptureInput {
+                source_kind: "cli".to_owned(),
+                source_reference: "s-deny".to_owned(),
+                format: SourceFormat::Text,
+                payload: b"Medical checkup tomorrow.".to_vec(),
+                attachment_refs: Vec::new(),
+                captured_at: Utc::now(),
+                owner_names: Vec::new(),
+                instructions: None,
+                sensitive: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            IngestError::Llm(mnemosyne_llm::LlmError::SensitiveModelRequired)
+        ));
+
+        // With trusted capture chat + untrusted embedder, capture succeeds and skips embedding!
+        let trusted_chat: Arc<dyn mnemosyne_llm::ChatModel> =
+            Arc::new(ScriptedChatModel::new("trusted", [note_answer]));
+        let pipeline_trusted = CapturePipeline::new(
+            Some(raw),
+            ModelRouter::default()
+                .with_chat_model(LlmTask::Capture, trusted_chat, true)
+                .with_embedder(untrusted_embed.clone(), false),
+            store.clone(),
+            IngestSettings::default(),
+            EntryTypeCatalog::new(seed_types()),
+        );
+        let cs = pipeline_trusted
+            .capture(CaptureInput {
+                source_kind: "cli".to_owned(),
+                source_reference: "s-ok".to_owned(),
+                format: SourceFormat::Text,
+                payload: b"Medical checkup tomorrow.".to_vec(),
+                attachment_refs: Vec::new(),
+                captured_at: Utc::now(),
+                owner_names: Vec::new(),
+                instructions: None,
+                sensitive: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cs.status, ChangeSetStatus::PendingReview);
+        assert!(matches!(
+            cs.operations[0],
+            ChangeOp::CreateNote {
+                sensitive: true,
+                ..
+            }
+        ));
+        let committed = pipeline_trusted
+            .commit_changeset(&cs.id, None)
+            .await
+            .unwrap();
+        assert_eq!(committed.status, ChangeSetStatus::Applied);
+        assert!(
+            untrusted_embed.0.lock().unwrap().is_empty(),
+            "untrusted embedder must not receive sensitive capture text"
+        );
     }
 }

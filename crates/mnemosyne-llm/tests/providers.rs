@@ -9,8 +9,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use mnemosyne_llm::{
-    ChatRequest, ConversationMessage, ConversationRequest, LlmConfig, LlmError, ModelRouter,
-    ToolCall, ToolResult, ToolSpec,
+    ChatModel, ChatRequest, ConversationMessage, ConversationRequest, EmbeddingModel, LlmConfig,
+    LlmError, LlmTask, ModelRouter, ToolCall, ToolResult, ToolSpec, TranscriptionModel,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -98,7 +98,7 @@ base_url = "{base_url}"
 api_key_env = "MNEMOSYNE_TEST_ANTHROPIC_KEY"
 max_retries = 1
 
-[tasks.chat]
+[tasks.capture]
 provider = "claude"
 model = "claude-opus-5-5"
 effort = "medium"
@@ -106,7 +106,7 @@ effort = "medium"
     )))
     .unwrap();
 
-    let model = router.chat_model().unwrap();
+    let model = router.chat_for(LlmTask::Capture, false).unwrap();
     assert_eq!(model.describe(), "claude/claude-opus-5-5");
     let response = model.complete(&extraction_request()).await.unwrap();
     assert_eq!(response.text, "{\"items\": []}");
@@ -147,14 +147,14 @@ base_url = "{base_url}"
 api_key_file = "{}"
 options = {{ server_fallbacks = false }}
 
-[tasks.chat]
+[tasks.capture]
 provider = "claude"
 model = "claude-haiku-5-5"
 "#,
         key_file.display()
     )))
     .unwrap();
-    let model = router.chat_model().unwrap();
+    let model = router.chat_for(LlmTask::Capture, false).unwrap();
     assert!(matches!(
         model.complete(&extraction_request()).await,
         Err(LlmError::Refusal { .. })
@@ -193,7 +193,7 @@ adapter = "openai-compatible"
 base_url = "{base_url}/v1/"
 max_retries = 3
 
-[tasks.private_chat]
+[tasks.capture]
 provider = "ollama"
 model = "qwen3"
 
@@ -204,14 +204,14 @@ model = "nomic-embed-text"
     )))
     .unwrap();
 
-    let chat = router.chat_model().unwrap();
+    let chat = router.chat_for(LlmTask::Capture, false).unwrap();
     assert_eq!(
         chat.complete(&extraction_request()).await.unwrap().model,
         "qwen3",
-        "a route saved as `private_chat` reads as `chat`"
+        "configured capture route uses qwen3"
     );
 
-    let embedder = router.embedder().unwrap();
+    let embedder = router.embed_for(false).unwrap();
     let vectors = embedder
         .embed_batch(&["first".to_owned(), "second".to_owned()])
         .await
@@ -316,14 +316,14 @@ base_url = "http://{address}/v1"
 timeout_seconds = 1
 max_retries = 2
 
-[tasks.chat]
+[tasks.ask]
 provider = "slow"
 model = "local"
 "#
     )))
     .unwrap();
     let error = router
-        .chat_model()
+        .chat_for(LlmTask::Ask, false)
         .unwrap()
         .complete(&extraction_request())
         .await
@@ -358,13 +358,13 @@ async fn without_a_timeout_a_slow_answer_is_awaited() {
             "base_url": format!("http://{address}/v1"),
             "timeout_seconds": null
         } },
-        "tasks": { "chat": { "provider": "slow", "model": "local" } }
+        "tasks": { "ask": { "provider": "slow", "model": "local" } }
     }))
     .unwrap();
     assert_eq!(config.providers["slow"].timeout_seconds, None);
     let response = ModelRouter::from_config(&config)
         .unwrap()
-        .chat_model()
+        .chat_for(LlmTask::Ask, false)
         .unwrap()
         .complete(&extraction_request())
         .await
@@ -452,13 +452,13 @@ base_url = "{base_url}/v1"
 
 [tasks]
 agent = [{{ provider = "claude", model = "claude-opus-5-5" }}]
-chat = [{{ provider = "local", model = "qwen3" }}]
+ask = [{{ provider = "local", model = "qwen3" }}]
 "#
     )))
     .unwrap();
     let request = conversation_so_far();
 
-    let claude = router.agent_model().unwrap();
+    let claude = router.chat_for(LlmTask::Agent, false).unwrap();
     assert_eq!(claude.describe(), "claude/claude-opus-5-5");
     let turn = claude.converse(&request).await.unwrap();
     assert_eq!(turn.text, "Reading.");
@@ -466,7 +466,7 @@ chat = [{{ provider = "local", model = "qwen3" }}]
     assert_eq!(turn.tool_calls[0].id, "toolu_2");
     assert_eq!(turn.tool_calls[0].input, json!({ "path": "people/sam.md" }));
 
-    let local = router.chat_model().unwrap();
+    let local = router.chat_for(LlmTask::Ask, false).unwrap();
     let turn = local.converse(&request).await.unwrap();
     assert_eq!(turn.text, "");
     assert_eq!(turn.tool_calls[0].input, json!({ "path": "people/sam.md" }));
@@ -502,14 +502,91 @@ chat = [{{ provider = "local", model = "qwen3" }}]
 }
 
 #[tokio::test]
-async fn an_unrouted_agent_uses_the_chat_route() {
-    let router = ModelRouter::default()
-        .with_chat_model(Arc::new(mnemosyne_llm::ScriptedChatModel::new("chat", [])));
-    assert_eq!(router.agent_model().unwrap().describe(), "chat");
+async fn an_unrouted_route_never_falls_back_to_another_route() {
+    let router = ModelRouter::default().with_chat_model(
+        LlmTask::Ask,
+        Arc::new(mnemosyne_llm::ScriptedChatModel::new("ask", [])),
+        true,
+    );
     assert!(matches!(
-        ModelRouter::default().agent_model(),
-        Err(LlmError::Unrouted(mnemosyne_llm::LlmTask::Agent))
+        router.chat_for(LlmTask::Agent, false),
+        Err(LlmError::NotConfigured(LlmTask::Agent))
     ));
+    assert!(matches!(
+        router.chat_for(LlmTask::Analyze, false),
+        Err(LlmError::NotConfigured(LlmTask::Analyze))
+    ));
+}
+
+#[tokio::test]
+async fn ordered_failover_and_owner_controlled_allow_sensitive_work_over_http() {
+    let (base_url, server) = start(vec![
+        (500, json!({ "error": "upstream down" })),
+        (
+            200,
+            json!({
+                "model": "qwen3",
+                "choices": [{ "finish_reason": "stop", "message": { "content": "{\"ok\": \"from_second\"}" } }]
+            }),
+        ),
+        (
+            200,
+            json!({
+                "model": "claude-sonnet-4",
+                "stop_reason": "end_turn",
+                "content": [{ "type": "text", "text": "{\"ok\": \"from_trusted_claude\"}" }]
+            }),
+        ),
+    ])
+    .await;
+    let mut cfg: LlmConfig = serde_json::from_value(json!({
+        "providers": {
+            "failing": { "adapter": "openai-compatible", "base_url": format!("{base_url}/failing/v1"), "max_retries": 0, "allow_sensitive": false },
+            "untrusted_fast": { "adapter": "openai-compatible", "base_url": format!("{base_url}/fast/v1"), "max_retries": 0, "allow_sensitive": false },
+            "trusted_claude": { "adapter": "anthropic", "base_url": base_url, "max_retries": 0, "allow_sensitive": true }
+        },
+        "tasks": {
+            "ask": [
+                { "provider": "failing", "model": "bad-model" },
+                { "provider": "untrusted_fast", "model": "qwen3" },
+                { "provider": "trusted_claude", "model": "claude-sonnet-4" }
+            ],
+            "analyze": [
+                { "provider": "trusted_claude", "model": "claude-sonnet-4" }
+            ]
+        }
+    }))
+    .unwrap();
+    cfg.providers.get_mut("trusted_claude").unwrap().api_key = Some("sk-trusted".to_owned());
+
+    let router = ModelRouter::from_config(&cfg).unwrap();
+
+    // Non-sensitive `ask` fails over from `failing` -> `untrusted_fast`.
+    let normal = router
+        .chat_for(LlmTask::Ask, false)
+        .unwrap()
+        .complete(&extraction_request())
+        .await
+        .unwrap();
+    assert_eq!(normal.text, "{\"ok\": \"from_second\"}");
+
+    // Sensitive `ask` skips `failing` and `untrusted_fast` and routes straight to `trusted_claude`.
+    let sensitive = router
+        .chat_for(LlmTask::Ask, true)
+        .unwrap()
+        .complete(&extraction_request())
+        .await
+        .unwrap();
+    assert_eq!(sensitive.text, "{\"ok\": \"from_trusted_claude\"}");
+
+    // `trusted_claude` (anthropic adapter) is allowed for sensitive `analyze`.
+    assert!(router.chat_for(LlmTask::Analyze, true).is_ok());
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].0, "/failing/v1/chat/completions");
+    assert_eq!(requests[1].0, "/fast/v1/chat/completions");
+    assert_eq!(requests[2].0, "/v1/messages");
 }
 
 #[tokio::test]
@@ -559,7 +636,7 @@ async fn openai_compatible_transcribes_audio_and_falls_back() {
     config.providers.get_mut("up").unwrap().api_key = Some("sk-audio".to_owned());
     let transcriber = ModelRouter::from_config(&config)
         .unwrap()
-        .transcriber()
+        .transcribe_for(false)
         .unwrap();
     let transcript = transcriber
         .transcribe(&mnemosyne_llm::AudioInput {
@@ -583,9 +660,9 @@ async fn openai_compatible_transcribes_audio_and_falls_back() {
     // Claude does not transcribe; the route says so.
     let refused = mnemosyne_llm::check_route(
         mnemosyne_llm::LlmTask::Transcribe,
-        &mnemosyne_llm::TaskRoute::new("claude", "claude-opus-5-5"),
+        &mnemosyne_llm::ModelTarget::new("claude", "claude-opus-5-5"),
         &config.providers["claude"],
     );
     assert!(refused.unwrap_err().contains("cannot transcribe"));
-    assert!(ModelRouter::default().transcriber().is_err());
+    assert!(ModelRouter::default().transcribe_for(false).is_err());
 }

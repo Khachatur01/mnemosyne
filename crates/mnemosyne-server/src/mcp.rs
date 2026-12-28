@@ -665,7 +665,9 @@ async fn handle_tool_call(
                     media_type,
                     bytes: content,
                 };
-                let response = service.transcribe(raw_token, upload).await?;
+                let response = service
+                    .transcribe(raw_token, params.sensitive.unwrap_or(false), upload)
+                    .await?;
                 return Ok(serde_json::to_value(response).expect("serializable transcript"));
             }
             fields
@@ -1290,7 +1292,8 @@ pub(crate) fn tool_definitions() -> Value {
                     "format": { "type": "string", "enum": ["text", "markdown", "chat-json"], "default": "text" },
                     "attachment_refs": { "type": "array", "items": { "type": "string" } },
                     "captured_at": { "type": "string", "format": "date-time" },
-                    "owner_names": { "type": "array", "items": { "type": "string" } }
+                    "owner_names": { "type": "array", "items": { "type": "string" } },
+                    "sensitive": { "type": "boolean", "default": false }
                 },
                 "required": ["content", "source_reference"]
             }
@@ -1419,7 +1422,8 @@ pub(crate) fn tool_definitions() -> Value {
                     "source_kind": { "type": "string" },
                     "source_reference": { "type": "string" },
                     "captured_at": { "type": "string", "format": "date-time" },
-                    "force": { "type": "boolean", "default": false }
+                    "force": { "type": "boolean", "default": false },
+                    "sensitive": { "type": "boolean", "default": false }
                 },
                 "required": ["file_name", "content_base64"]
             }
@@ -1432,7 +1436,8 @@ pub(crate) fn tool_definitions() -> Value {
                 "properties": {
                     "file_name": { "type": "string" },
                     "content_base64": { "type": "string" },
-                    "media_type": { "type": "string" }
+                    "media_type": { "type": "string" },
+                    "sensitive": { "type": "boolean", "default": false }
                 },
                 "required": ["file_name", "content_base64"]
             }
@@ -1656,20 +1661,21 @@ pub(crate) fn tool_definitions() -> Value {
         }),
         json!({
             "name": "ask_world",
-            "description": "Ask a natural-language question over relational tables, entity dossiers, briefings, and hybrid search with cited results and strict local-only privacy routing for sensitive data.",
+            "description": "Ask a natural-language question over relational tables, entity dossiers, briefings, and hybrid search with cited results and `allow_sensitive` routing for sensitive data.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "question": { "type": "string" },
                     "allow_raw_fallback": { "type": "boolean", "default": false },
-                    "as_of": { "type": "string", "format": "date" }
+                    "as_of": { "type": "string", "format": "date" },
+                    "sensitive": { "type": "boolean", "default": false }
                 },
                 "required": ["question"]
             }
         }),
         json!({
             "name": "analyze_world",
-            "description": "Run a deterministic analysis preset (`entity_dossier_brief`, `budget_vs_actual`, or `self_patterns`) with cited synthesis and strict local-only privacy routing for sensitive data.",
+            "description": "Run a deterministic analysis preset (`entity_dossier_brief`, `budget_vs_actual`, or `self_patterns`) with cited synthesis and `allow_sensitive` routing for sensitive data.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

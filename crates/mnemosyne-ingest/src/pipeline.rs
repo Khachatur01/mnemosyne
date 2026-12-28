@@ -225,7 +225,9 @@ impl IngestPipeline {
                 "no entry type may be extracted; mark one as extractable".to_owned(),
             ));
         }
-        let _ = self.router().chat_model()?;
+        let _ = self
+            .router()
+            .chat_for(mnemosyne_llm::LlmTask::Capture, false)?;
         Ok(parts.len())
     }
 

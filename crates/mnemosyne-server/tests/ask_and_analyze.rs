@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{Json, Router};
-use mnemosyne_llm::{ChatModel, ModelRouter, ScriptedChatModel};
+use mnemosyne_llm::{ChatModel, LlmTask, ModelRouter, ScriptedChatModel};
 use mnemosyne_server::{MnemosyneService, ServerConfig, ServiceOptions, build_router};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -268,9 +268,20 @@ async fn seed_world(http: &Client, base: &str) -> (String, String, String, Strin
 }
 
 #[tokio::test]
-async fn m5_sensitive_table_blocks_cloud_without_sensitive_chat_and_allows_raw_fallback() {
-    let cloud = Arc::new(ScriptedChatModel::new("cloud-anthropic", []));
-    let router = ModelRouter::default().with_chat_model(cloud.clone() as Arc<dyn ChatModel>);
+async fn m5_sensitive_table_blocks_untrusted_without_allow_sensitive_and_allows_raw_fallback() {
+    let untrusted = Arc::new(ScriptedChatModel::new("untrusted-anthropic", []));
+    let router = ModelRouter::default()
+        .with_chat_model(
+            LlmTask::Plan,
+            untrusted.clone() as Arc<dyn ChatModel>,
+            false,
+        )
+        .with_chat_model(LlmTask::Ask, untrusted.clone() as Arc<dyn ChatModel>, false)
+        .with_chat_model(
+            LlmTask::Analyze,
+            untrusted.clone() as Arc<dyn ChatModel>,
+            false,
+        );
     let server = start_with_router(router).await;
     let http = Client::new();
     let base = &server.base_url;
@@ -289,7 +300,7 @@ async fn m5_sensitive_table_blocks_cloud_without_sensitive_chat_and_allows_raw_f
     .to_string();
 
     // 1a. Without allow_raw_fallback -> 403 Forbidden over REST.
-    cloud.push_answer(salary_plan.clone());
+    untrusted.push_answer(salary_plan.clone());
     let (status, err) = rest(
         &http,
         base,
@@ -302,7 +313,7 @@ async fn m5_sensitive_table_blocks_cloud_without_sensitive_chat_and_allows_raw_f
     assert_eq!(err["code"], "sensitive_model_required");
 
     // 1b. Over MCP without allow_raw_fallback -> JSON-RPC error -32003.
-    cloud.push_answer(salary_plan.clone());
+    untrusted.push_answer(salary_plan.clone());
     let mcp_err = mcp_call(
         &http,
         base,
@@ -313,7 +324,7 @@ async fn m5_sensitive_table_blocks_cloud_without_sensitive_chat_and_allows_raw_f
     assert_eq!(mcp_err["error"]["code"], -32003, "{mcp_err}");
 
     // 1c. With allow_raw_fallback: true -> returns raw SQL rows with answer: null!
-    cloud.push_answer(salary_plan);
+    untrusted.push_answer(salary_plan);
     let (status, raw_resp) = rest(
         &http,
         base,
@@ -372,32 +383,92 @@ async fn m5_sensitive_table_blocks_cloud_without_sensitive_chat_and_allows_raw_f
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{dossier_err}");
 
-    // CRITICAL PRIVACY ASSERTION: cloud ScriptedChatModel NEVER received any sensitive row data or secret entry body!
-    for req in cloud.requests() {
+    // CRITICAL PRIVACY ASSERTION: untrusted ScriptedChatModel NEVER received any sensitive row data or secret entry body!
+    for req in untrusted.requests() {
         assert!(
             !req.user.contains("185000")
                 && !req.user.contains(&sal_row_id)
                 && !req.user.contains("Secret medical detail"),
-            "cloud model received sensitive data: {}",
+            "untrusted model received sensitive data: {}",
             req.user
         );
     }
 }
 
 #[tokio::test]
-async fn m5_sensitive_chat_routes_exclusively_to_local_model_and_admin_route_works() {
-    let cloud = Arc::new(ScriptedChatModel::new("cloud-anthropic", []));
-    let local_sensitive = Arc::new(ScriptedChatModel::new("local-ollama", []));
+async fn m8_ordered_routes_no_cross_fallback_and_owner_controlled_allow_sensitive() {
+    let untrusted_fast = Arc::new(ScriptedChatModel::new("untrusted-fast", []));
+    let trusted_claude = Arc::new(ScriptedChatModel::new("trusted-claude", []));
+    // `analyze` is intentionally left unconfigured to prove zero implicit cross-route fallback!
     let router = ModelRouter::default()
-        .with_chat_model(cloud.clone() as Arc<dyn ChatModel>)
-        .with_sensitive_chat_model(local_sensitive.clone() as Arc<dyn ChatModel>);
+        .with_chat_model(
+            LlmTask::Plan,
+            untrusted_fast.clone() as Arc<dyn ChatModel>,
+            false,
+        )
+        .with_chat_route(
+            LlmTask::Ask,
+            [
+                (untrusted_fast.clone() as Arc<dyn ChatModel>, false),
+                (trusted_claude.clone() as Arc<dyn ChatModel>, true),
+            ],
+        );
     let server = start_with_router(router).await;
     let http = Client::new();
     let base = &server.base_url;
 
-    let (_aram_id, _note_id, sal_row_id, _pay1, _pay2) = seed_world(&http, base).await;
+    let (aram_id, _note_id, sal_row_id, _pay1, _pay2) = seed_world(&http, base).await;
 
-    cloud.push_answer(
+    // Empty `analyze` fails with 503 NotConfigured even when `ask` and `plan` are configured.
+    let (status, unconfigured_err) = rest(
+        &http,
+        base,
+        reqwest::Method::POST,
+        "/v1/analyze",
+        Some(json!({
+            "preset": "entity_dossier_brief",
+            "entity_id": aram_id
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{unconfigured_err}"
+    );
+    assert_eq!(unconfigured_err["code"], "not_configured");
+
+    // Non-sensitive `ask` -> uses `untrusted_fast` (first in `ask`).
+    untrusted_fast.push_answer(
+        json!({
+            "table_queries": [{ "from": "renovation-budget", "select": [] }],
+            "entity_dossiers": [],
+            "briefings": [],
+            "searches": []
+        })
+        .to_string(),
+    );
+    untrusted_fast.push_answer(
+        json!({
+            "answer": "Budget retrieved using untrusted_fast.",
+            "cited_ids": []
+        })
+        .to_string(),
+    );
+    let (status, normal_resp) = rest(
+        &http,
+        base,
+        reqwest::Method::POST,
+        "/v1/ask",
+        Some(json!({ "question": "What is the renovation budget?" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{normal_resp}");
+    assert_eq!(normal_resp["sensitive_data_touched"], false);
+    assert_eq!(trusted_claude.requests().len(), 0);
+
+    // Sensitive `ask` -> skips `untrusted_fast` and routes to `trusted_claude`!
+    untrusted_fast.push_answer(
         json!({
             "table_queries": [{ "from": "salary-history", "select": [] }],
             "entity_dossiers": [],
@@ -406,7 +477,7 @@ async fn m5_sensitive_chat_routes_exclusively_to_local_model_and_admin_route_wor
         })
         .to_string(),
     );
-    local_sensitive.push_answer(
+    trusted_claude.push_answer(
         json!({
             "answer": format!("Aram's salary is $185,000 USD [row:{sal_row_id}]."),
             "cited_ids": [format!("row:{sal_row_id}")]
@@ -429,34 +500,32 @@ async fn m5_sensitive_chat_routes_exclusively_to_local_model_and_admin_route_wor
     assert_eq!(resp["citations"].as_array().unwrap().len(), 1);
     assert_eq!(resp["citations"][0]["id"], sal_row_id);
 
-    // Local sensitive model received the synthesis request; cloud did NOT!
-    assert_eq!(local_sensitive.requests().len(), 1);
-    assert!(local_sensitive.requests()[0].user.contains("185000"));
-    assert_eq!(cloud.requests().len(), 1);
-    assert!(!cloud.requests()[0].user.contains("185000"));
-
-    // Also verify dynamic admin configuration of `sensitive_chat` over HTTP against a loopback fake OpenAI-compatible server.
-    let seen_local_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    async fn fake_models() -> Json<Value> {
-        Json(json!({ "data": [{ "id": "qwen-local" }] }))
+    // `trusted_claude` received the sensitive synthesis request; `untrusted_fast` never saw 185000!
+    assert_eq!(trusted_claude.requests().len(), 1);
+    assert!(trusted_claude.requests()[0].user.contains("185000"));
+    for req in untrusted_fast.requests() {
+        assert!(!req.user.contains("185000"));
     }
-    async fn fake_chat(
+
+    // Dynamic admin test: `anthropic` adapter with `allow_sensitive: true` works for sensitive `analyze`!
+    let seen_anthropic_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    async fn fake_anthropic_messages(
         State(seen): State<Arc<Mutex<Vec<Value>>>>,
         Json(body): Json<Value>,
     ) -> Json<Value> {
         seen.lock().unwrap().push(body);
         Json(json!({
-            "model": "qwen-local",
-            "choices": [{
-                "finish_reason": "stop",
-                "message": { "content": "{\"answer\": \"Confidential brief via local model.\", \"cited_ids\": []}" }
+            "model": "claude-sonnet-4",
+            "stop_reason": "end_turn",
+            "content": [{
+                "type": "text",
+                "text": "{\"answer\": \"Confidential brief via owner-trusted Anthropic.\", \"cited_ids\": []}"
             }]
         }))
     }
     let fake_app = Router::new()
-        .route("/v1/models", get(fake_models))
-        .route("/v1/chat/completions", post(fake_chat))
-        .with_state(seen_local_calls.clone());
+        .route("/v1/messages", post(fake_anthropic_messages))
+        .with_state(seen_anthropic_calls.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fake_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -472,44 +541,15 @@ async fn m5_sensitive_chat_routes_exclusively_to_local_model_and_admin_route_wor
         "/v1/admin/actions",
         Some(json!({
             "action": "put_model_provider",
-            "name": "ollama",
-            "adapter": "openai-compatible",
-            "base_url": format!("http://{fake_addr}/v1")
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
-    // Cloud Anthropic adapter cannot be routed to sensitive_chat!
-    let (status, _) = rest(
-        &http,
-        dyn_base,
-        reqwest::Method::POST,
-        "/v1/admin/actions",
-        Some(json!({
-            "action": "put_model_provider",
-            "name": "anthropic",
+            "name": "trusted_anthropic",
             "adapter": "anthropic",
+            "base_url": format!("http://{fake_addr}"),
+            "allow_sensitive": true,
             "api_key": { "set": "sk-test" }
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, reject_cloud) = rest(
-        &http,
-        dyn_base,
-        reqwest::Method::POST,
-        "/v1/admin/actions",
-        Some(json!({
-            "action": "route_task",
-            "task": "sensitive_chat",
-            "routes": [{ "provider": "anthropic", "model": "claude-opus-5-5" }]
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{reject_cloud}");
-
-    // Routing sensitive_chat to local ollama succeeds and persists!
     let (status, route_ok) = rest(
         &http,
         dyn_base,
@@ -517,8 +557,8 @@ async fn m5_sensitive_chat_routes_exclusively_to_local_model_and_admin_route_wor
         "/v1/admin/actions",
         Some(json!({
             "action": "route_task",
-            "task": "sensitive_chat",
-            "routes": [{ "provider": "ollama", "model": "qwen-local" }]
+            "task": "analyze",
+            "targets": [{ "provider": "trusted_anthropic", "model": "claude-sonnet-4" }]
         })),
     )
     .await;
@@ -552,14 +592,20 @@ async fn m5_sensitive_chat_routes_exclusively_to_local_model_and_admin_route_wor
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{brief_res}");
-    assert_eq!(brief_res["answer"], "Confidential brief via local model.");
-    assert_eq!(seen_local_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        brief_res["answer"],
+        "Confidential brief via owner-trusted Anthropic."
+    );
+    assert_eq!(seen_anthropic_calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn m5_ask_world_sql_sum_and_analyze_world_presets_over_http_and_mcp() {
     let cloud = Arc::new(ScriptedChatModel::new("cloud-chat", []));
-    let router = ModelRouter::default().with_chat_model(cloud.clone() as Arc<dyn ChatModel>);
+    let router = ModelRouter::default()
+        .with_chat_model(LlmTask::Plan, cloud.clone() as Arc<dyn ChatModel>, false)
+        .with_chat_model(LlmTask::Ask, cloud.clone() as Arc<dyn ChatModel>, false)
+        .with_chat_model(LlmTask::Analyze, cloud.clone() as Arc<dyn ChatModel>, false);
     let server = start_with_router(router).await;
     let http = Client::new();
     let base = &server.base_url;

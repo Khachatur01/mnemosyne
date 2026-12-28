@@ -21,7 +21,8 @@ async fn start_server_with_chat(chat: Arc<ScriptedChatModel>) -> RunningServer {
     config.owner_token = Some(OWNER_TOKEN.to_owned());
 
     let chat_dyn: Arc<dyn ChatModel> = chat;
-    let router_models = ModelRouter::default().with_chat_model(chat_dyn);
+    let router_models =
+        ModelRouter::default().with_chat_model(mnemosyne_llm::LlmTask::Capture, chat_dyn, true);
     let service = Arc::new(
         MnemosyneService::from_config_with_models(&config, router_models)
             .await
@@ -833,4 +834,164 @@ async fn mcp_resolve_commit_edited_ops_and_revert_end_to_end() {
     )
     .await;
     assert_eq!(reverted["status"], "reverted");
+}
+
+#[tokio::test]
+async fn sensitive_capture_and_sensitive_entry_skip_untrusted_embedder() {
+    struct RecordingEmbedder(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl mnemosyne_llm::EmbeddingModel for RecordingEmbedder {
+        fn describe(&self) -> String {
+            "recording".to_owned()
+        }
+
+        fn embed_batch<'a>(
+            &'a self,
+            texts: &'a [String],
+        ) -> mnemosyne_llm::LlmFuture<'a, Vec<Vec<f32>>> {
+            Box::pin(async move {
+                self.0.lock().unwrap().extend(texts.iter().cloned());
+                Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+            })
+        }
+    }
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let state = temp_dir.path().join("state");
+    let mut config = ServerConfig::in_state_dir(&state);
+    config.raw_archive_path = Some(state.join("raw"));
+    config.owner_token = Some(OWNER_TOKEN.to_owned());
+
+    let embedded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let chat = Arc::new(ScriptedChatModel::new("trusted", []));
+    chat.push_answer(
+        json!({
+            "summary": "Sensitive note",
+            "operations": [{
+                "op": "create_note",
+                "entry_type": "event",
+                "title": "Confidential Appointment",
+                "body": "Private clinic appointment.",
+                "attribution": "stated-by-owner",
+                "quotes": ["Private clinic"]
+            }]
+        })
+        .to_string(),
+    );
+    let router = ModelRouter::default()
+        .with_chat_model(mnemosyne_llm::LlmTask::Capture, chat, true)
+        .with_embedder(Arc::new(RecordingEmbedder(embedded.clone())), false);
+    let service = Arc::new(
+        MnemosyneService::from_config_with_models(&config, router)
+            .await
+            .unwrap(),
+    );
+    let app = build_router(service);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = format!("http://{addr}");
+    let http = Client::new();
+
+    // Direct sensitive entry does not send text to untrusted embedder.
+    let resp = http
+        .post(format!("{base}/v1/entries"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "entry_type": "person",
+            "title": "Hidden Person",
+            "sensitive": true,
+            "body": "Top secret detail"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert!(embedded.lock().unwrap().is_empty());
+
+    // Capture with `sensitive: true` marks created note sensitive and skips untrusted embedder on commit.
+    let cs: Value = http
+        .post(format!("{base}/v1/capture"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "cli",
+            "source_reference": "sens-1",
+            "content": "Private clinic tomorrow.",
+            "sensitive": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cs["operations"][0]["sensitive"], true);
+    let cs_id = cs["id"].as_str().unwrap();
+    let commit = http
+        .post(format!("{base}/v1/changesets/{cs_id}/commit"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(commit.status(), StatusCode::OK);
+    assert!(embedded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn transcribe_respects_sensitive_flag_and_allow_sensitive() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let state = temp_dir.path().join("state");
+    let mut config = ServerConfig::in_state_dir(&state);
+    config.owner_token = Some(OWNER_TOKEN.to_owned());
+
+    let untrusted = Arc::new(mnemosyne_llm::ScriptedTranscriber::default());
+    untrusted.push_transcript("normal audio");
+    let trusted = Arc::new(mnemosyne_llm::ScriptedTranscriber::default());
+    trusted.push_transcript("sensitive audio");
+    let router = ModelRouter::default().with_transcribe_route([
+        (
+            untrusted as Arc<dyn mnemosyne_llm::TranscriptionModel>,
+            false,
+        ),
+        (trusted as Arc<dyn mnemosyne_llm::TranscriptionModel>, true),
+    ]);
+    let service = Arc::new(
+        MnemosyneService::from_config_with_models(&config, router)
+            .await
+            .unwrap(),
+    );
+    let app = build_router(service);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = format!("http://{addr}");
+    let http = Client::new();
+
+    let normal: Value = http
+        .post(format!("{base}/v1/transcribe?file_name=note.ogg"))
+        .bearer_auth(OWNER_TOKEN)
+        .header("content-type", "audio/ogg")
+        .body(b"OggS fake".to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(normal["text"], "normal audio");
+
+    let sensitive: Value = http
+        .post(format!(
+            "{base}/v1/transcribe?file_name=note.ogg&sensitive=true"
+        ))
+        .bearer_auth(OWNER_TOKEN)
+        .header("content-type", "audio/ogg")
+        .body(b"OggS fake".to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sensitive["text"], "sensitive audio");
 }

@@ -86,7 +86,10 @@ impl From<ConfigError> for ServerError {
 impl From<LlmError> for ServerError {
     fn from(error: LlmError) -> Self {
         match error {
-            LlmError::Unrouted(_) | LlmError::Config(_) => Self::NotConfigured(error.to_string()),
+            LlmError::NotConfigured(_) | LlmError::Config(_) => {
+                Self::NotConfigured(error.to_string())
+            }
+            LlmError::SensitiveModelRequired => Self::SensitiveModelRequired(error.to_string()),
             other => Self::Llm(other),
         }
     }

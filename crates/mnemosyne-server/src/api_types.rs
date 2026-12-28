@@ -1183,6 +1183,8 @@ pub struct CaptureRequest {
     pub captured_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub owner_names: Vec<Line>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1444,6 +1446,8 @@ pub struct AskRequest {
     pub allow_raw_fallback: bool,
     #[serde(default)]
     pub as_of: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -9,34 +9,39 @@ use crate::error::LlmError;
 
 pub type LlmFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, LlmError>> + Send + 'a>>;
 
-/// A model route. Chat models read text (extraction, duplicate and conflict
-/// checks, merge drafts, query planning and synthesis); `sensitive_chat`
-/// serves reads that touch sensitive data (local/self-hosted only, never falls
-/// back to `chat`); the agent model holds conversations and uses tools;
-/// embedding models turn text into vectors.
+/// An explicit model route. Every server operation targets its own route with
+/// zero implicit cross-route fallback:
+/// - `capture`: extraction and ChangeSet routing (`POST /v1/capture`, `ingest`)
+/// - `plan`: deterministic retrieval planning (`POST /v1/ask`)
+/// - `ask`: cited Q&A synthesis (`POST /v1/ask`)
+/// - `analyze`: cited analysis presets (`POST /v1/analyze`)
+/// - `agent`: tool-calling assistant (`POST /v1/converse`, Telegram bot)
+/// - `vision`: multimodal image/receipt extraction
+/// - `transcribe`: speech-to-text (`POST /v1/transcribe`, audio `ingest_file`)
+/// - `embed`: dense vector embeddings (`search`, `entries`, `capture`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmTask {
-    /// Reads text. (Was `extract`.)
-    #[serde(alias = "extract")]
-    Chat,
-    /// Local/self-hosted chat model for sensitive data; never falls back to `chat`.
-    SensitiveChat,
-    /// Conversations with tools (the chat bot); unrouted, it uses `chat`.
+    Capture,
+    Plan,
+    Ask,
+    Analyze,
     Agent,
-    /// Vectors: search by meaning, near duplicates.
-    Embed,
-    /// Speech to text: voice messages and audio files.
+    Vision,
     Transcribe,
+    Embed,
 }
 
 impl LlmTask {
-    pub const ALL: [Self; 5] = [
-        Self::Chat,
-        Self::SensitiveChat,
+    pub const ALL: [Self; 8] = [
+        Self::Capture,
+        Self::Plan,
+        Self::Ask,
+        Self::Analyze,
         Self::Agent,
-        Self::Embed,
+        Self::Vision,
         Self::Transcribe,
+        Self::Embed,
     ];
 
     pub fn is_embed(self) -> bool {
@@ -45,16 +50,22 @@ impl LlmTask {
 
     /// Whether chat models (with answer length and reasoning) serve it.
     pub fn is_chat(self) -> bool {
-        matches!(self, Self::Chat | Self::SensitiveChat | Self::Agent)
+        matches!(
+            self,
+            Self::Capture | Self::Plan | Self::Ask | Self::Analyze | Self::Agent | Self::Vision
+        )
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Chat => "chat",
-            Self::SensitiveChat => "sensitive_chat",
+            Self::Capture => "capture",
+            Self::Plan => "plan",
+            Self::Ask => "ask",
+            Self::Analyze => "analyze",
             Self::Agent => "agent",
-            Self::Embed => "embed",
+            Self::Vision => "vision",
             Self::Transcribe => "transcribe",
+            Self::Embed => "embed",
         }
     }
 }

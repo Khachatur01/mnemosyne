@@ -49,10 +49,10 @@ Blobs are content-addressed in `<state-dir>/attachments/<sha256[0..2]>/<sha256>.
 
 ### 1.2 Transcribe Audio (Optional)
 
-Connectors that receive raw audio without a transcript (such as a wearable recorder or voice memo daemon) can call `POST /v1/transcribe` before `POST /v1/capture`:
+Connectors that receive raw audio without a transcript (such as a wearable recorder or voice memo daemon) can call `POST /v1/transcribe` (adding `&sensitive=true` when the audio should only reach providers with `allow_sensitive: true`) before `POST /v1/capture`:
 
 ```http
-POST /v1/transcribe?file_name=wearable-20261228.ogg
+POST /v1/transcribe?file_name=wearable-20261228.ogg&sensitive=false
 Authorization: Bearer <MNEMOSYNE_OWNER_TOKEN>
 Content-Type: audio/ogg
 
@@ -89,6 +89,7 @@ Content-Type: application/json
 | `attachment_refs` | `string[]` | No | List of `"attachment:<sha256>"` strings returned by `POST /v1/attachments`. Injected into extraction context so operations can reference them. |
 | `captured_at` | RFC 3339 timestamp | No | Event capture timestamp in UTC. Defaults to server `Utc::now()`. Used as anchor for relative dates (`"yesterday"`, `"next Friday"`). |
 | `owner_names` | `string[]` | No | Override server `owner_names` for resolving first-person references (`"I"`, `"my"`). |
+| `sensitive` | `boolean` | No | When `true`, routes `capture` extraction only to `allow_sensitive: true` providers, marks created entries `sensitive: true`, and skips non-`allow_sensitive` embedders. |
 
 #### Review Policy & `ChangeSet` Lifecycle States
 
@@ -103,7 +104,8 @@ Content-Type: application/json
 
 - `400 Bad Request`: Empty content, invalid JSON / unknown field (`deny_unknown_fields`), secret detected in `content` (`"capture appears to contain ..."`), payload exceeds `max_source_bytes`, or extractor output failed quote verification.
 - `401 Unauthorized`: Missing or invalid bearer token.
-- `502` / `503`: Upstream extraction model unavailable or misconfigured (`route extract` in Admin). Connectors should retry `5xx` with bounded exponential backoff and avoid dropping `4xx` payloads without logging them locally.
+- `403 Forbidden`: `sensitive: true` requested, but no candidate on the `capture` route has `allow_sensitive: true`.
+- `502` / `503`: Upstream extraction model unavailable or misconfigured (route `capture` in Admin). Connectors should retry `5xx` with bounded exponential backoff and avoid dropping `4xx` payloads without logging them locally.
 
 ---
 

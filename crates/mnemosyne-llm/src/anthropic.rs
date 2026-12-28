@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 use crate::adapter::{Adapter, AdapterDescriptor, AdapterOption, Requirement};
-use crate::config::{ProviderConfig, ReasoningEffort, TaskRoute};
+use crate::config::{ModelTarget, ProviderConfig, ReasoningEffort};
 use crate::error::LlmError;
 use crate::http::{JsonTransport, join_url};
 use crate::model::{
@@ -29,7 +29,6 @@ static DESCRIPTOR: AdapterDescriptor = AdapterDescriptor {
     default_base_url: Some(DEFAULT_ANTHROPIC_BASE_URL),
     api_key: Requirement::Required,
     networked: true,
-    self_hosted_capable: false,
     max_output_tokens: true,
     reasoning_effort: true,
     dimensions: false,
@@ -53,7 +52,7 @@ impl Adapter for AnthropicAdapter {
         &self,
         provider_name: &str,
         provider: &ProviderConfig,
-        route: &TaskRoute,
+        route: &ModelTarget,
     ) -> Result<Arc<dyn ChatModel>, LlmError> {
         Ok(Arc::new(AnthropicChatModel::new(
             provider_name,
@@ -140,7 +139,7 @@ impl AnthropicChatModel {
     pub fn new(
         provider_name: &str,
         provider: &ProviderConfig,
-        route: &TaskRoute,
+        route: &ModelTarget,
     ) -> Result<Self, LlmError> {
         let Connection {
             transport,

@@ -368,7 +368,11 @@ async fn handle_transcribe(
         media_type: media_type_of(&headers),
         bytes: body.to_vec(),
     };
-    Ok(Json(service.transcribe(token, upload).await?))
+    Ok(Json(
+        service
+            .transcribe(token, params.sensitive.unwrap_or(false), upload)
+            .await?,
+    ))
 }
 
 async fn handle_ingest_jobs(

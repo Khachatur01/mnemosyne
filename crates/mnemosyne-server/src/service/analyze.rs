@@ -1,17 +1,17 @@
-//! Query & Analysis Planner (`ask_world` / `analyze_world`) with strict
-//! privacy-aware read routing (`SensitiveChat` for sensitive records).
+//! Query & Analysis Planner (`ask_world` / `analyze_world`) with explicit
+//! routes (`Plan`, `Ask`, `Analyze`) and owner-controlled sensitivity filtering.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{NaiveDate, Utc};
 use mnemosyne_core::{ColumnName, EntryId, EntryTypeCatalog, RowId};
-use mnemosyne_llm::LlmError;
 use mnemosyne_llm::analyze::{
     EntityLookup, PlannerBriefingScope, PlannerContext, PlannerTable, RetrievalPlan,
     SynthesisContext, parse_retrieval_plan, parse_synthesis_answer, plan_retrieval_request,
     synthesize_request,
 };
 use mnemosyne_llm::capture::{CaptureEntityType, CaptureTableColumn};
+use mnemosyne_llm::{ChatModel, LlmError, LlmTask};
 use mnemosyne_notify::{BriefingReport, BriefingScope, TriggerCondition};
 use mnemosyne_store::{EntityDossier, EntryRecord, ResolveEntityOutcome, SearchQuery};
 use mnemosyne_tables::{
@@ -117,10 +117,8 @@ impl MnemosyneService {
             .collect();
 
         // Step 2: Planner LLM call (nonce-fenced, structured JSON RetrievalPlan).
-        let planner_model = runtime
-            .router
-            .chat_model()
-            .or_else(|_| runtime.router.sensitive_chat_model())?;
+        let query_sensitive = request.sensitive.unwrap_or(false);
+        let planner_model = runtime.router.chat_for(LlmTask::Plan, query_sensitive)?;
         let planner_request = build_planner_request(
             &runtime.catalog,
             &active_tables,
@@ -138,6 +136,7 @@ impl MnemosyneService {
             &plan,
             &table_map,
             request.as_of.unwrap_or(today),
+            query_sensitive,
             &mut bundle,
         )
         .await?;
@@ -145,8 +144,10 @@ impl MnemosyneService {
         // Step 4 & 5: Privacy gate + Synthesizer LLM call (or raw fallback).
         self.synthesize_or_fallback(
             &runtime,
+            LlmTask::Ask,
             request.question.as_str(),
             today,
+            query_sensitive,
             request.allow_raw_fallback,
             bundle,
         )
@@ -238,8 +239,16 @@ impl MnemosyneService {
             }
         };
 
-        self.synthesize_or_fallback(&runtime, &goal, today, allow_raw_fallback, bundle)
-            .await
+        self.synthesize_or_fallback(
+            &runtime,
+            LlmTask::Analyze,
+            &goal,
+            today,
+            false,
+            allow_raw_fallback,
+            bundle,
+        )
+        .await
     }
 
     async fn execute_retrieval_plan(
@@ -247,6 +256,7 @@ impl MnemosyneService {
         plan: &RetrievalPlan,
         table_map: &BTreeMap<TableSlug, TableSchema>,
         as_of: NaiveDate,
+        query_sensitive: bool,
         bundle: &mut RetrievedBundle,
     ) -> Result<(), ServerError> {
         for spec in &plan.table_queries {
@@ -263,8 +273,16 @@ impl MnemosyneService {
                 }
                 None => {
                     let query_text = lookup_query_text(target);
-                    self.run_and_record_search(&query_text, Vec::new(), None, 5, as_of, bundle)
-                        .await?;
+                    self.run_and_record_search(
+                        &query_text,
+                        Vec::new(),
+                        None,
+                        5,
+                        as_of,
+                        query_sensitive,
+                        bundle,
+                    )
+                    .await?;
                 }
             }
         }
@@ -299,6 +317,7 @@ impl MnemosyneService {
                 search_lookup.is_entity,
                 limit,
                 as_of,
+                query_sensitive,
                 bundle,
             )
             .await?;
@@ -622,6 +641,7 @@ impl MnemosyneService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_and_record_search(
         &self,
         query_text: &str,
@@ -629,15 +649,12 @@ impl MnemosyneService {
         is_entity: Option<bool>,
         limit: usize,
         as_of: NaiveDate,
+        query_sensitive: bool,
         bundle: &mut RetrievedBundle,
     ) -> Result<(), ServerError> {
         let runtime = self.runtime();
-        let query_embedding = match &runtime.embedder {
-            Some(embedder) if !query_text.trim().is_empty() => {
-                embedder.embed(query_text).await.ok()
-            }
-            _ => None,
-        };
+        let query_embedding =
+            super::embed_text_with_router(&runtime.router, query_text, query_sensitive).await;
         let mut search_query = SearchQuery::new(query_text, as_of);
         search_query.query_embedding = query_embedding;
         search_query.entry_types = entry_types;
@@ -1054,42 +1071,37 @@ impl MnemosyneService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn synthesize_or_fallback(
         &self,
         runtime: &super::Runtime,
+        task: LlmTask,
         goal: &str,
         today: NaiveDate,
+        query_sensitive: bool,
         allow_raw_fallback: bool,
         bundle: RetrievedBundle,
     ) -> Result<WorldAnalysisResponse, ServerError> {
-        let sensitive_data_touched = bundle.is_sensitive();
+        let sensitive_data_touched = bundle.is_sensitive() || query_sensitive;
         let all_citations = bundle.all_citations();
-        let model = if sensitive_data_touched {
-            match runtime.router.sensitive_chat_model() {
-                Ok(model) => model,
-                Err(LlmError::Unrouted(_)) => {
-                    if allow_raw_fallback {
-                        return Ok(WorldAnalysisResponse {
-                            answer: None,
-                            citations: all_citations,
-                            retrieval_summary: bundle.summary,
-                            sensitive_data_touched: true,
-                            synthesis_skipped_reason: Some("sensitive_model_required".to_owned()),
-                            raw_results: bundle.raw_results,
-                        });
-                    }
-                    return Err(ServerError::SensitiveModelRequired(
-                        "retrieved sensitive data requires a configured `sensitive_chat` model route"
-                            .to_owned(),
-                    ));
+        let model = match runtime.router.chat_for(task, sensitive_data_touched) {
+            Ok(model) => model,
+            Err(LlmError::SensitiveModelRequired) => {
+                if allow_raw_fallback {
+                    return Ok(WorldAnalysisResponse {
+                        answer: None,
+                        citations: all_citations,
+                        retrieval_summary: bundle.summary,
+                        sensitive_data_touched: true,
+                        synthesis_skipped_reason: Some("sensitive_model_required".to_owned()),
+                        raw_results: bundle.raw_results,
+                    });
                 }
-                Err(err) => return Err(err.into()),
+                return Err(ServerError::SensitiveModelRequired(format!(
+                    "retrieved sensitive data requires a configured `allow_sensitive: true` model on the `{task}` route"
+                )));
             }
-        } else {
-            runtime
-                .router
-                .chat_model()
-                .or_else(|_| runtime.router.sensitive_chat_model())?
+            Err(err) => return Err(err.into()),
         };
 
         let retrieved_data = if bundle.prompt_sections.is_empty() {

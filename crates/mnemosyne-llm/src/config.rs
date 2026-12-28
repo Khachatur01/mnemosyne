@@ -29,8 +29,9 @@ fn default_max_retries() -> u32 {
 /// [llm.providers.local]
 /// adapter = "openai-compatible"
 /// base_url = "http://127.0.0.1:11434/v1"
+/// allow_sensitive = true
 ///
-/// [llm.tasks.chat]
+/// [llm.tasks.capture]
 /// provider = "cloud"
 /// model = "claude-opus-5-5"
 ///
@@ -106,6 +107,10 @@ pub struct ProviderConfig {
     pub adapter: AdapterId,
     #[serde(default)]
     pub base_url: Option<String>,
+    /// Whether the owner allows sensitive entries, captures, and tables to be
+    /// sent to this provider. Defaults to `false`.
+    #[serde(default)]
+    pub allow_sensitive: bool,
     /// Name of an environment variable holding the API key.
     #[serde(default)]
     pub api_key_env: Option<String>,
@@ -133,6 +138,7 @@ impl ProviderConfig {
         Self {
             adapter,
             base_url: None,
+            allow_sensitive: false,
             api_key_env: None,
             api_key_file: None,
             api_key: None,
@@ -181,126 +187,106 @@ impl ProviderConfig {
     }
 }
 
-/// Which models serve each route. A chat route takes an ordered list: the
-/// first model that answers wins, the rest are fallbacks. An embedding route
-/// takes one model, because vectors from different models cannot be
-/// compared. An empty list or no model leaves the route unavailable.
+/// Which models serve each explicit route. Every route holds an ordered list of
+/// [`ModelTarget`]s: the first eligible candidate that answers wins, the rest
+/// are tried strictly in order as fallbacks. There are no cross-route fallbacks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(from = "StoredTaskRoutes")]
 pub struct TaskRoutes {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub chat: Vec<TaskRoute>,
-    /// Local/self-hosted chat models for sensitive data; never falls back to `chat`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub sensitive_chat: Vec<TaskRoute>,
-    /// Conversations with tools; empty means they use `chat`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub agent: Vec<TaskRoute>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub embed: Option<TaskRoute>,
-    /// Speech to text, in fallback order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub transcribe: Vec<TaskRoute>,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub capture: Vec<ModelTarget>,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub plan: Vec<ModelTarget>,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub ask: Vec<ModelTarget>,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub analyze: Vec<ModelTarget>,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub agent: Vec<ModelTarget>,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub vision: Vec<ModelTarget>,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub transcribe: Vec<ModelTarget>,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub embed: Vec<ModelTarget>,
 }
 
-/// Routes as stored, including earlier task names: `extract` became `chat`
-/// (or `conflict_check`, when only that was set); `summarize` was never used.
-/// The private routes (`private_chat`, earlier `sensitive`, and
-/// `private_embed`) served private spaces. When set they win, so text that
-/// reached only the models chosen for private data still does.
-#[derive(Deserialize)]
-struct StoredTaskRoutes {
-    #[serde(default, deserialize_with = "one_or_many")]
-    chat: Vec<TaskRoute>,
-    #[serde(default, deserialize_with = "one_or_many")]
-    sensitive_chat: Vec<TaskRoute>,
-    #[serde(default, deserialize_with = "one_or_many")]
-    private_chat: Vec<TaskRoute>,
-    #[serde(default)]
-    agent: Vec<TaskRoute>,
-    #[serde(default)]
-    embed: Option<TaskRoute>,
-    #[serde(default)]
-    private_embed: Option<TaskRoute>,
-    #[serde(default)]
-    transcribe: Vec<TaskRoute>,
-    #[serde(default, deserialize_with = "one_or_many")]
-    extract: Vec<TaskRoute>,
-    #[serde(default, deserialize_with = "one_or_many")]
-    conflict_check: Vec<TaskRoute>,
-    #[serde(default, deserialize_with = "one_or_many")]
-    sensitive: Vec<TaskRoute>,
-    #[serde(default, rename = "summarize", deserialize_with = "one_or_many")]
-    _summarize: Vec<TaskRoute>,
-}
-
-impl From<StoredTaskRoutes> for TaskRoutes {
-    fn from(stored: StoredTaskRoutes) -> Self {
-        let first_set = |lists: [Vec<TaskRoute>; 3]| {
-            lists
-                .into_iter()
-                .find(|list| !list.is_empty())
-                .unwrap_or_default()
-        };
-        let ordinary_chat = first_set([stored.chat, stored.extract, stored.conflict_check]);
-        Self {
-            chat: first_set([stored.private_chat, stored.sensitive, ordinary_chat]),
-            sensitive_chat: stored.sensitive_chat,
-            agent: stored.agent,
-            embed: stored.private_embed.or(stored.embed),
-            transcribe: stored.transcribe,
-        }
-    }
-}
-
-/// Reads a route list, or one route as written before lists (or `null`).
-fn one_or_many<'de, D>(deserializer: D) -> Result<Vec<TaskRoute>, D::Error>
+/// Reads a target list, or a single target table (or `null`).
+fn one_or_many<'de, D>(deserializer: D) -> Result<Vec<ModelTarget>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum OneOrMany {
-        Many(Vec<TaskRoute>),
-        One(TaskRoute),
+        Many(Vec<ModelTarget>),
+        One(ModelTarget),
     }
     Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
         None => Vec::new(),
-        Some(OneOrMany::One(route)) => vec![route],
-        Some(OneOrMany::Many(routes)) => routes,
+        Some(OneOrMany::One(target)) => vec![target],
+        Some(OneOrMany::Many(targets)) => targets,
     })
 }
 
 impl TaskRoutes {
-    /// The routes of a chat route in order; an embedding route gives its one model.
-    pub fn routes(&self, task: LlmTask) -> &[TaskRoute] {
+    /// The ordered model targets configured for `task`.
+    pub fn routes(&self, task: LlmTask) -> &[ModelTarget] {
         match task {
-            LlmTask::Chat => &self.chat,
-            LlmTask::SensitiveChat => &self.sensitive_chat,
+            LlmTask::Capture => &self.capture,
+            LlmTask::Plan => &self.plan,
+            LlmTask::Ask => &self.ask,
+            LlmTask::Analyze => &self.analyze,
             LlmTask::Agent => &self.agent,
-            LlmTask::Embed => self.embed.as_slice(),
+            LlmTask::Vision => &self.vision,
             LlmTask::Transcribe => &self.transcribe,
+            LlmTask::Embed => &self.embed,
         }
     }
 
-    /// Routes `task` to `routes` in order; empty leaves it unrouted. An
-    /// embedding route refuses more than one model.
-    pub fn set(&mut self, task: LlmTask, routes: Vec<TaskRoute>) -> Result<(), LlmError> {
+    /// Sets the ordered model targets for `task`; an empty list clears the route.
+    pub fn set(&mut self, task: LlmTask, targets: Vec<ModelTarget>) {
         match task {
-            LlmTask::Embed => {
-                if routes.len() > 1 {
-                    return Err(LlmError::Config(format!(
-                        "`{task}` takes one model: vectors from different models cannot be compared"
-                    )));
-                }
-                self.embed = routes.into_iter().next();
-            }
-            LlmTask::Chat => self.chat = routes,
-            LlmTask::SensitiveChat => self.sensitive_chat = routes,
-            LlmTask::Agent => self.agent = routes,
-            LlmTask::Transcribe => self.transcribe = routes,
+            LlmTask::Capture => self.capture = targets,
+            LlmTask::Plan => self.plan = targets,
+            LlmTask::Ask => self.ask = targets,
+            LlmTask::Analyze => self.analyze = targets,
+            LlmTask::Agent => self.agent = targets,
+            LlmTask::Vision => self.vision = targets,
+            LlmTask::Transcribe => self.transcribe = targets,
+            LlmTask::Embed => self.embed = targets,
         }
-        Ok(())
     }
 
     /// Whether any task routes to `provider`.
@@ -308,7 +294,7 @@ impl TaskRoutes {
         LlmTask::ALL.iter().any(|task| {
             self.routes(*task)
                 .iter()
-                .any(|route| route.provider == provider)
+                .any(|target| target.provider == provider)
         })
     }
 }
@@ -335,8 +321,9 @@ impl ReasoningEffort {
     }
 }
 
+/// A single provider + model target in a task's ordered route list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TaskRoute {
+pub struct ModelTarget {
     pub provider: String,
     pub model: String,
     /// Longest answer, for chat tasks.
@@ -350,7 +337,10 @@ pub struct TaskRoute {
     pub dimensions: Option<usize>,
 }
 
-impl TaskRoute {
+/// Backwards-compatible type alias for [`ModelTarget`].
+pub type TaskRoute = ModelTarget;
+
+impl ModelTarget {
     pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             provider: provider.into(),

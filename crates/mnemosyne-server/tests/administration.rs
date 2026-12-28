@@ -184,7 +184,16 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     assert_eq!(overview["settings"]["owner_names"], json!([]));
     assert_eq!(
         overview["catalog"]["tasks"],
-        json!(["chat", "sensitive_chat", "agent", "embed", "transcribe"])
+        json!([
+            "capture",
+            "plan",
+            "ask",
+            "analyze",
+            "agent",
+            "vision",
+            "transcribe",
+            "embed"
+        ])
     );
 
     let outcome = server
@@ -244,7 +253,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     server
         .act_ok(
             &owner,
-            json!({ "action": "route_task", "task": "embed", "routes": [{ "provider": "local", "model": "fake-embed" }] }),
+            json!({ "action": "route_task", "task": "embed", "targets": [{ "provider": "local", "model": "fake-embed" }] }),
         )
         .await;
     let (_, search) = server
@@ -260,7 +269,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         .await;
     let revision_before = server.get(&owner, "/v1/admin").await.1["revision"]["revision"].clone();
     let (status, refused) = server
-        .act(&owner, json!({ "action": "route_task", "task": "chat", "routes": [{ "provider": "anthropic", "model": "claude-opus-5-5" }] }))
+        .act(&owner, json!({ "action": "route_task", "task": "capture", "targets": [{ "provider": "anthropic", "model": "claude-opus-5-5" }] }))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert_eq!(
@@ -269,10 +278,10 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         "a refused change writes no revision"
     );
     server
-        .act_ok(&owner, json!({ "action": "put_model_provider", "name": "anthropic", "adapter": "anthropic", "api_key": { "set": "sk-ant-test-secret" } }))
+        .act_ok(&owner, json!({ "action": "put_model_provider", "name": "anthropic", "adapter": "anthropic", "allow_sensitive": true, "api_key": { "set": "sk-ant-test-secret" } }))
         .await;
     server
-        .act_ok(&owner, json!({ "action": "route_task", "task": "chat", "routes": [{ "provider": "anthropic", "model": "claude-opus-5-5" }] }))
+        .act_ok(&owner, json!({ "action": "route_task", "task": "capture", "targets": [{ "provider": "anthropic", "model": "claude-opus-5-5" }] }))
         .await;
     let (status, _) = server
         .act(
@@ -289,9 +298,26 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     );
     assert!(!overview.to_string().contains("sk-ant-test-secret"));
     assert_eq!(
-        overview["settings"]["llm"]["tasks"]["chat"][0]["provider"],
+        overview["settings"]["llm"]["providers"]["anthropic"]["allow_sensitive"],
+        true
+    );
+    assert_eq!(
+        overview["settings"]["llm"]["tasks"]["capture"][0]["provider"],
         "anthropic"
     );
+
+    // Clearing a route with an empty `targets` list leaves it unconfigured.
+    server
+        .act_ok(
+            &owner,
+            json!({ "action": "route_task", "task": "capture", "targets": [] }),
+        )
+        .await;
+    let (_, cleared) = server.get(&owner, "/v1/admin").await;
+    assert!(cleared["settings"]["llm"]["tasks"].get("capture").is_none());
+    server
+        .act_ok(&owner, json!({ "action": "route_task", "task": "capture", "targets": [{ "provider": "anthropic", "model": "claude-opus-5-5" }] }))
+        .await;
 
     let (status, _) = server
         .act(
@@ -713,7 +739,7 @@ async fn ingest_jobs_queue_and_can_be_cancelled() {
         .act_ok(&owner, json!({ "action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": model_url }))
         .await;
     server
-        .act_ok(&owner, json!({ "action": "route_task", "task": "chat", "routes": [{ "provider": "local", "model": "fake-chat" }] }))
+        .act_ok(&owner, json!({ "action": "route_task", "task": "capture", "targets": [{ "provider": "local", "model": "fake-chat" }] }))
         .await;
 
     let submit = |reference: &'static str| {

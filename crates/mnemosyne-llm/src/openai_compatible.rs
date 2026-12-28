@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 use crate::adapter::{Adapter, AdapterDescriptor, Requirement};
-use crate::config::{ProviderConfig, ReasoningEffort, TaskRoute};
+use crate::config::{ModelTarget, ProviderConfig, ReasoningEffort};
 use crate::error::LlmError;
 use crate::http::{JsonTransport, join_url};
 use crate::model::{AudioInput, Transcript, TranscriptionModel};
@@ -27,7 +27,6 @@ static DESCRIPTOR: AdapterDescriptor = AdapterDescriptor {
     default_base_url: None,
     api_key: Requirement::Optional,
     networked: true,
-    self_hosted_capable: true,
     max_output_tokens: true,
     reasoning_effort: true,
     dimensions: true,
@@ -46,7 +45,7 @@ impl Adapter for OpenAiCompatibleAdapter {
         &self,
         provider_name: &str,
         provider: &ProviderConfig,
-        route: &TaskRoute,
+        route: &ModelTarget,
     ) -> Result<Arc<dyn ChatModel>, LlmError> {
         Ok(Arc::new(OpenAiCompatibleChatModel::new(
             provider_name,
@@ -59,7 +58,7 @@ impl Adapter for OpenAiCompatibleAdapter {
         &self,
         provider_name: &str,
         provider: &ProviderConfig,
-        route: &TaskRoute,
+        route: &ModelTarget,
     ) -> Result<Arc<dyn TranscriptionModel>, LlmError> {
         Ok(Arc::new(OpenAiCompatibleTranscriber {
             endpoint: OpenAiEndpoint::new(provider_name, provider)?,
@@ -71,7 +70,7 @@ impl Adapter for OpenAiCompatibleAdapter {
         &self,
         provider_name: &str,
         provider: &ProviderConfig,
-        route: &TaskRoute,
+        route: &ModelTarget,
     ) -> Result<Arc<dyn EmbeddingModel>, LlmError> {
         Ok(Arc::new(OpenAiCompatibleEmbedder::new(
             provider_name,
@@ -163,7 +162,7 @@ impl OpenAiCompatibleChatModel {
     pub fn new(
         provider_name: &str,
         provider: &ProviderConfig,
-        route: &TaskRoute,
+        route: &ModelTarget,
     ) -> Result<Self, LlmError> {
         Ok(Self {
             endpoint: OpenAiEndpoint::new(provider_name, provider)?,
@@ -368,7 +367,7 @@ impl OpenAiCompatibleEmbedder {
     pub fn new(
         provider_name: &str,
         provider: &ProviderConfig,
-        route: &TaskRoute,
+        route: &ModelTarget,
     ) -> Result<Self, LlmError> {
         Ok(Self {
             endpoint: OpenAiEndpoint::new(provider_name, provider)?,

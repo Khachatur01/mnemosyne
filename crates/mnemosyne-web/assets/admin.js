@@ -18,24 +18,32 @@ const ADMIN_TABS = [
 ];
 
 const TASK_HINTS = {
-  chat: "Reads text: extracts entries from ingested sources, checks proposals for duplicates and contradictions, and drafts merged text.",
-  agent: "Conversations with tools: the assistant in the web app and the Telegram bot. Leave empty to use the chat models.",
-  embed: "Vectors for search by meaning and near-duplicate detection. Changing it re-indexes the vault.",
+  capture: "Extracts structured entities, notes, table rows, and triggers into ChangeSets (`/v1/capture`).",
+  plan: "Plans deterministic SQL queries, dossiers, briefings, and searches for `/v1/ask`.",
+  ask: "Synthesizes cited natural-language answers from retrieved records in `/v1/ask`.",
+  analyze: "Synthesizes cited insights for `/v1/analyze` presets (`entity_dossier_brief`, `budget_vs_actual`, `self_patterns`).",
+  agent: "Tool-using assistant for `/v1/converse`, the web Assistant, and the Telegram bot.",
+  vision: "Reads images and visual attachments when vision tasks are invoked.",
   transcribe:
-    "Speech to text: voice messages and audio files sent to the Telegram bot, the Ingest page or `ingest_file`. Any OpenAI-compatible `/audio/transcriptions` server: OpenAI or Groq (`whisper-1`, `whisper-large-v3`), or locally whisper.cpp's `whisper-server` or speaches.",
+    "Speech to text (`/v1/transcribe`, voice notes, audio in `/v1/ingest/file`): OpenAI-compatible `/audio/transcriptions` server (OpenAI, Groq, whisper.cpp, speaches).",
+  embed: "Ordered embedding models for semantic search and capture indexing (tries candidates in order; skips if sensitive data has no `allow_sensitive` embedder).",
 };
 
 /** What a provider's adapter must offer to serve a task, and how to say so. */
 const TASK_CAPABILITIES = {
-  chat: ["serves_chat", "serves chat"],
+  capture: ["serves_chat", "serves chat"],
+  plan: ["serves_chat", "serves chat"],
+  ask: ["serves_chat", "serves chat"],
+  analyze: ["serves_chat", "serves chat"],
   agent: ["serves_chat", "serves chat"],
+  vision: ["serves_chat", "serves chat"],
   embed: ["serves_embeddings", "makes embeddings"],
   transcribe: ["serves_transcription", "transcribes speech"],
 };
 
 /** The adapter capability a task needs; unknown tasks are taken as chat. */
 function taskCapability(task) {
-  return TASK_CAPABILITIES[task] || TASK_CAPABILITIES.chat;
+  return TASK_CAPABILITIES[task] || TASK_CAPABILITIES.capture;
 }
 
 /** Whether a task's routes take the chat options (longest answer, reasoning effort). */
@@ -243,6 +251,7 @@ function providerForm(overview, name, provider) {
   const clearKey = checkbox("Remove the stored key", false);
   const apiKeyField = element("div", { class: "stack" }, labelled("API key", apiKey, "Encrypted with the server's master key; never shown again."), stored ? clearKey.label : null);
   const unlimited = Boolean(provider) && (provider.timeout_seconds === null || provider.timeout_seconds === undefined);
+  const allowSensitive = checkbox("Allow sensitive data (permits sensitive entries, captures, and tables on this provider)", Boolean(provider && provider.allow_sensitive));
   const timeout = numberInput(provider && !unlimited ? provider.timeout_seconds : 120, { min: 1, max: 86400 });
   const noTimeout = checkbox("Wait as long as the model needs (slow hardware). Connecting still gives up after 30 s.", unlimited);
   const syncTimeout = () => {
@@ -286,7 +295,12 @@ function providerForm(overview, name, provider) {
     { class: "stack" },
     () => {
       const descriptor = adapterById(overview, adapter.value);
-      const action = { action: "put_model_provider", name: nameInput.value.trim(), adapter: descriptor.id };
+      const action = {
+        action: "put_model_provider",
+        name: nameInput.value.trim(),
+        adapter: descriptor.id,
+        allow_sensitive: allowSensitive.input.checked,
+      };
       if (descriptor.base_url !== "unused" && baseUrl.value.trim()) {
         action.base_url = baseUrl.value.trim();
       }
@@ -311,6 +325,7 @@ function providerForm(overview, name, provider) {
     element("div", { class: "row" }, labelled("Name", nameInput, name ? "Names do not change." : IDENTIFIER_HINT), labelled("Adapter", element("div", { class: "stack" }, adapter, adapterHint))),
     baseUrlLabel,
     apiKeyField,
+    allowSensitive.label,
     connection,
     optionsArea,
   );
@@ -457,13 +472,13 @@ function routeRow(overview, task) {
     null,
     task,
     " ",
-    routed.length ? badge(routed[0], "accent") : badge(task === "agent" ? "uses the chat models" : "not routed"),
+    routed.length ? badge(routed[0], "accent") : badge("not configured"),
     routed.length > 1 ? badge(`+${routed.length - 1} fallback${routed.length > 2 ? "s" : ""}`) : null,
   );
   const hint = element("p", { class: "hint" }, TASK_HINTS[task] || "");
   const unroutedNote =
     !routed.length && task === "transcribe"
-      ? element("p", { class: "hint" }, "Not routed: audio files and voice notes are refused until a model is listed here.")
+      ? element("p", { class: "hint" }, "Not configured: audio files and voice notes are refused until a model is listed here.")
       : null;
   if (!capable.length) {
     return element("article", { class: "card" }, heading, hint, unroutedNote, element("p", { class: "hint" }, `No provider can serve this task yet; add one that ${capabilityText}.`));
@@ -475,16 +490,15 @@ function routeRow(overview, task) {
   const render = () => {
     list.replaceChildren(...editors.map((editor) => editor.container));
     editors.forEach((editor, index) => {
-      editor.position.textContent = isEmbed ? "" : index === 0 ? "First choice" : `Fallback ${index}`;
+      editor.position.textContent = index === 0 ? "First choice" : `Fallback ${index}`;
       const move = (offset) => {
         const [moved] = editors.splice(index, 1);
         editors.splice(index + offset, 0, moved);
         render();
       };
       editor.buttons.replaceChildren(
-        ...[
-        isEmbed ? null : element("button", { type: "button", class: "small", disabled: index === 0, title: "Try earlier", onclick: () => move(-1) }, "↑"),
-        isEmbed ? null : element("button", { type: "button", class: "small", disabled: index === editors.length - 1, title: "Try later", onclick: () => move(1) }, "↓"),
+        element("button", { type: "button", class: "small", disabled: index === 0, title: "Move up", onclick: () => move(-1) }, "↑"),
+        element("button", { type: "button", class: "small", disabled: index === editors.length - 1, title: "Move down", onclick: () => move(1) }, "↓"),
         element(
           "button",
           {
@@ -497,12 +511,10 @@ function routeRow(overview, task) {
           },
           "Remove",
         ),
-        ].filter(Boolean),
       );
     });
-    addButton.textContent = editors.length ? "Add a fallback model" : "Choose a model";
-    // `embed` holds one model: vectors from different models cannot be compared.
-    addButton.hidden = isEmbed && editors.length >= 1;
+    addButton.textContent = editors.length ? "Add fallback model" : "Add model";
+    addButton.hidden = false;
   };
   addButton.addEventListener("click", () => {
     editors.push(routeEditor(overview, task, capable, null));
@@ -524,13 +536,11 @@ function routeRow(overview, task) {
     element(
       "p",
       { class: "hint" },
-      isEmbed
-        ? "One model: vectors from different models cannot be compared, so there is no fallback."
-        : `Models are tried in order: when one fails (down, an error, a refusal, an answer cut short), the next one answers. ${task === "agent" ? "No models: the chat models answer." : task === "transcribe" ? "No models: audio files are refused." : "No models leaves the task unavailable."}`,
+      "Models are tried strictly in order. Sensitive operations filter to candidates whose provider enables “Allow sensitive data”. An empty list leaves this route unconfigured with no fallback to other routes.",
     ),
     actionForm(
       { class: "stack" },
-      () => ({ action: "route_task", task, routes: editors.map((editor) => editor.spec()) }),
+      () => ({ action: "route_task", task, targets: editors.map((editor) => editor.spec()) }),
       "Save",
       list,
       element("div", { class: "actions" }, addButton),
@@ -561,6 +571,7 @@ function modelsTab(overview) {
           "div",
           { class: "meta" },
           badge(descriptor ? descriptor.label : provider.adapter, "accent"),
+          provider.allow_sensitive ? badge("allows sensitive", "warning") : null,
           provider.base_url ? element("span", { class: "path" }, provider.base_url) : null,
           hasKey ? badge("API key stored", "success") : null,
           routedTasks.length ? element("span", null, `serves ${routedTasks.join(", ")}`) : null,

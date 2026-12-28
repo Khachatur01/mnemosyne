@@ -266,14 +266,18 @@ impl Harness {
         let extractor = Arc::new(ScriptedChatModel::new("scripted", []));
         let agent = Arc::new(ScriptedChatModel::new("agent", []));
         let router = ModelRouter::default()
-            .with_agent_model(agent.clone())
-            .with_chat_model(Arc::new(ScriptedReaderAndJudge::new(
-                extractor.clone(),
-                Arc::new(ScriptedChatModel::new("judge", [])),
-            )))
-            .with_embedder(Arc::new(HashingEmbedder::new(512)));
+            .with_chat_model(mnemosyne_llm::LlmTask::Agent, agent.clone(), true)
+            .with_chat_model(
+                mnemosyne_llm::LlmTask::Capture,
+                Arc::new(ScriptedReaderAndJudge::new(
+                    extractor.clone(),
+                    Arc::new(ScriptedChatModel::new("judge", [])),
+                )),
+                true,
+            )
+            .with_embedder(Arc::new(HashingEmbedder::new(512)), true);
         let transcriber = Arc::new(ScriptedTranscriber::default());
-        let router = router.with_transcriber(transcriber.clone());
+        let router = router.with_transcriber(transcriber.clone(), true);
         let webhook: Arc<dyn DeliveryChannel> = Arc::new(
             WebhookChannel::new(
                 "telegram",

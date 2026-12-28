@@ -72,11 +72,18 @@ pkgs.testers.runNixOSTest {
 
     with subtest("everything is configured through the admin API"):
         administer({"action": "set_owner_names", "names": ["Alice"]})
-        administer({"action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": "http://127.0.0.1:11434/v1"})
+        administer({"action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": "http://127.0.0.1:11434/v1", "allow_sensitive": True})
+        administer({"action": "route_task", "task": "capture", "targets": [{"provider": "local", "model": "qwen3"}]})
+        administer({"action": "route_task", "task": "ask", "targets": [{"provider": "local", "model": "qwen3"}]})
+        administer({"action": "route_task", "task": "ask", "targets": []})
         administer({"action": "put_channel", "name": "journal", "kind": "log"})
         outcome = administer({"action": "set_reminder_schedule", "tick_seconds": 2})
         assert outcome["revision"] >= 5, outcome
-        assert "Owner names: Alice" in as_operator("mnemosyne-cli admin show")
+        admin_text = as_operator("mnemosyne-cli admin show")
+        assert "Owner names: Alice" in admin_text, admin_text
+        assert "allow_sensitive" in admin_text, admin_text
+        assert "capture -> local / qwen3" in admin_text, admin_text
+        assert "ask -> (not configured)" in admin_text, admin_text
 
     with subtest("v2 entity, attachment, relational table, row, trigger, briefing, and export work end-to-end"):
         entity = json.loads(as_operator(

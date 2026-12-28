@@ -8,7 +8,7 @@ All canonical state lives in a single state directory (`<state-dir>`), backed by
 - **Entities, Notes & Relational Tables.** Identifiable entities (`person`, `organization`, `project`, `place`, `asset`) get stable `ent_<ulid>` IDs, alias disambiguation (`resolve`), temporal field history (`phone`, `role`, `address`), and atomic entity merges. Knowledge notes (`decision`, `preference`, `concept`, `event`, `reference`, `sensitive`) connect via `[[wikilinks]]`. User-defined relational tables (`mnemosyne-tables`) live as typed `tbl_<slug>` SQL tables for structured facts (payments, memberships, budgets, vacations, todos) with safe parameterized `JOIN`/`SUM`/`AsOfDate` queries and instant **Entity Dossiers**.
 - **Atomic `ChangeSet` Capture.** `POST /v1/capture` routes text, voice transcripts, attachments, and passive connector payloads into a single `ChangeSet` (`needs_clarification`, `pending_review`, or `applied` for `auto_apply` owner-direct tables), with intra-bundle `$temp_ref` linking, verbatim source-quote verification, and 1-call `revert`.
 - **Unified Triggers & Attention.** Prospective memory (`once`, `cron`, `deadline`, `data_date_relative`, `data_threshold`, `drift`, `context`) lives in `memory.turso`. Updating a table row atomically recomputes linked `data_date_relative` trigger dates; `context` triggers stay pull-only for `GET /v1/briefing`.
-- **Privacy-Aware `ask` & `analyze`.** Natural-language Q&A (`POST /v1/ask`) and presets (`POST /v1/analyze`) run deterministic SQL/dossier/briefing/search retrieval and synthesize cited answers (`[row:row_...]`, `[entry:ent_...]`). Any query touching `sensitive: true` entries or tables routes strictly to `sensitive_chat` (local/self-hosted only, never falls back to cloud `chat`).
+- **Privacy-Aware Routing & Owner Sensitivity.** Natural-language Q&A (`POST /v1/ask`), presets (`POST /v1/analyze`), capture (`POST /v1/capture`), tool-using conversations (`POST /v1/converse`), and audio transcription (`POST /v1/transcribe`) use 8 explicit, ordered model routes (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`) with zero implicit cross-route fallback. Whenever sensitive records are read or `sensitive: true` is passed, Mnemosyne restricts selection to providers marked `allow_sensitive: true` by the owner (skipping untrusted embedders and returning `403` `sensitive_model_required` or raw data with `allow_raw_fallback: true` if none is eligible).
 
 Clients reach it over a REST API (`/v1/*`), MCP Streamable HTTP (`/mcp`), `mnemosyne-cli`, `mnemosyne-web` (optional SPA + API pass-through), and `mnemosyne-telegram` (optional Telegram bot).
 
@@ -16,7 +16,7 @@ Step-by-step usage: [`docs/user-guide.md`](docs/user-guide.md). Design and conne
 
 ## Status
 
-Milestones M1–M7 of the Mnemosyne v2 Personal World Model are complete: Turso-canonical `MemoryStore`, relational tables (`mnemosyne-tables`) and attachments, channel-agnostic `CapturePipeline` and atomic `ChangeSet`s, unified `Trigger`s and briefings, privacy-aware `ask`/`analyze`, Obsidian/CSV and JSON exports, updated CLI/Web/Telegram clients, documentation, and NixOS module + VM verification. See [`docs/implementation-plan.md`](docs/implementation-plan.md) for details.
+Milestones M1–M8 of the Mnemosyne v2 Personal World Model are complete: Turso-canonical `MemoryStore`, relational tables (`mnemosyne-tables`) and attachments, channel-agnostic `CapturePipeline` and atomic `ChangeSet`s, unified `Trigger`s and briefings, privacy-aware `ask`/`analyze`, Obsidian/CSV and JSON exports, updated CLI/Web/Telegram clients, documentation and NixOS VM verification, and explicit ordered model routes with owner-controlled `allow_sensitive` privacy routing. See [`docs/implementation-plan.md`](docs/implementation-plan.md) for details.
 
 ## Build
 
@@ -56,7 +56,7 @@ The state directory holds:
 | Area | What it sets |
 |---|---|
 | Entry types | 11 seed types (`person`, `organization`, `project`, `place`, `asset` with `identifiable: true`; `decision`, `preference`, `concept`, `event`, `reference`, `sensitive`), all editable and removable. Each has an export folder, a description guiding extraction, `extractable`, `identifiable`, and `tracked_fields` (`track_history`, `match_key`) |
-| Models | Providers reached through adapters (`openai-compatible` for hosted or local servers such as Ollama/llama.cpp, and `anthropic`), and ordered routes for five tasks: `chat`, `sensitive_chat` (local/self-hosted only, never falls back), `agent` (falls back to `chat`), `embed` (single model), and `transcribe` |
+| Models | Providers reached through adapters (`openai-compatible` for hosted or local servers such as Ollama/llama.cpp, and `anthropic`) with an owner-controlled `allow_sensitive` flag, and ordered `ModelTarget` routes for 8 explicit tasks (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`) with zero implicit cross-route fallback |
 | Channels & schedule | Delivery channels (`log` to the server journal, `webhook` with an optional bearer token) and scheduler tick interval, max delivery attempts, and give-up age |
 | General | The names the owner goes by in sources (so extraction marks owner statements `stated-by-owner`), custom instructions (`assistant`, `extraction`), and capture/ingest thresholds |
 
@@ -157,7 +157,7 @@ Every REST operation (except `/healthz`) has a matching MCP tool on `POST /mcp`,
 | `crates/mnemosyne-tables` | Pure relational table schema, 12 column types, row validator, and parameterized `QuerySpec` SQL compiler (zero I/O) |
 | `crates/mnemosyne-okf` | OKF Markdown + YAML frontmatter serializer/parser and `[[wikilink]]` parser/rewriter for interchange & Obsidian export |
 | `crates/mnemosyne-store` | Turso-canonical `MemoryStore` (`memory.turso`), `AttachmentStore` (`attachments/`), `RawArchive` (`raw/`), BM25 + vector search, dynamic `tbl_<slug>` tables, `ChangeSet` undo log, triggers & briefing |
-| `crates/mnemosyne-llm` | Model router (`chat`, `sensitive_chat`, `agent`, `embed`, `transcribe`), adapters (`openai-compatible`, `anthropic`), capture/query/synthesis prompts, shared assistant loop, test doubles |
+| `crates/mnemosyne-llm` | Explicit 8-route ordered model router (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`) with `allow_sensitive` filtering, adapters (`openai-compatible`, `anthropic`), capture/query/synthesis prompts, shared assistant loop, test doubles |
 | `crates/mnemosyne-ingest` | `CapturePipeline` (`ChangeSet` extraction, quote verification, entity disambiguation), file/PDF/DOCX/audio handling, secret scan, background ingest queue |
 | `crates/mnemosyne-config` | Append-only configuration revisions and AES-256-GCM sealed secrets (`config.turso` + `master.key`) |
 | `crates/mnemosyne-notify` | Unified `Trigger` evaluation & briefing math, `DeliveryChannel` (`log`, `webhook`), reminder planner & Turso log |

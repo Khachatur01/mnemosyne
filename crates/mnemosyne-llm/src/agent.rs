@@ -13,8 +13,9 @@ use serde_json::Value;
 
 use crate::error::LlmError;
 use crate::model::{
-    ChatModel, ConversationMessage, ConversationRequest, ToolCall, ToolResult, ToolSpec,
+    ChatModel, ConversationMessage, ConversationRequest, LlmTask, ToolCall, ToolResult, ToolSpec,
 };
+use crate::router::{FallbackChatModel, ModelRouter};
 
 /// The MCP tools the assistant may call.
 pub const ASSISTANT_TOOLS: [&str; 16] = [
@@ -48,6 +49,19 @@ pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + S
 /// Runs a tool by name; a failure is a message the model can read.
 pub trait ToolRunner: Send + Sync {
     fn run<'a>(&'a self, name: &'a str, input: Value) -> ToolFuture<'a>;
+}
+
+/// Result of running an assistant tool, plus whether sensitive data was touched.
+pub struct RoutedToolOutcome {
+    pub value: Result<Value, String>,
+    pub sensitive_touched: bool,
+}
+
+pub type RoutedToolFuture<'a> = Pin<Box<dyn Future<Output = RoutedToolOutcome> + Send + 'a>>;
+
+/// Runs assistant tools while reporting whether sensitive data was accessed.
+pub trait RoutedToolRunner: Send + Sync {
+    fn run<'a>(&'a self, name: &'a str, input: Value) -> RoutedToolFuture<'a>;
 }
 
 /// What the assistant did with one tool call.
@@ -106,6 +120,55 @@ pub fn assistant_tools(definitions: &Value) -> Vec<ToolSpec> {
         .collect()
 }
 
+struct PlainToolRunner<'a>(&'a dyn ToolRunner);
+
+impl RoutedToolRunner for PlainToolRunner<'_> {
+    fn run<'a>(&'a self, name: &'a str, input: Value) -> RoutedToolFuture<'a> {
+        Box::pin(async move {
+            RoutedToolOutcome {
+                value: self.0.run(name, input).await,
+                sensitive_touched: false,
+            }
+        })
+    }
+}
+
+enum AssistantModel<'a> {
+    Direct(&'a dyn ChatModel),
+    Routed {
+        router: &'a ModelRouter,
+        current: FallbackChatModel,
+        sensitive: bool,
+    },
+}
+
+impl AssistantModel<'_> {
+    async fn converse(
+        &self,
+        request: &ConversationRequest,
+    ) -> Result<crate::model::ConversationReply, LlmError> {
+        match self {
+            Self::Direct(model) => model.converse(request).await,
+            Self::Routed { current, .. } => current.converse(request).await,
+        }
+    }
+
+    fn escalate_if_sensitive(&mut self, touched_sensitive: bool) -> Result<(), LlmError> {
+        if let Self::Routed {
+            router,
+            current,
+            sensitive,
+        } = self
+            && touched_sensitive
+            && !*sensitive
+        {
+            *sensitive = true;
+            *current = router.chat_for(LlmTask::Agent, true)?;
+        }
+        Ok(())
+    }
+}
+
 /// The assistant's answer to a conversation that ends with the owner.
 pub async fn run_assistant(
     model: &dyn ChatModel,
@@ -113,6 +176,50 @@ pub async fn run_assistant(
     messages: Vec<ConversationMessage>,
     tools: Vec<ToolSpec>,
     runner: &dyn ToolRunner,
+) -> Result<AssistantAnswer, LlmError> {
+    let plain = PlainToolRunner(runner);
+    run_assistant_with_model(
+        AssistantModel::Direct(model),
+        context,
+        messages,
+        tools,
+        &plain,
+    )
+    .await
+}
+
+/// Runs the assistant loop using `ModelRouter` (`LlmTask::Agent`), upgrading
+/// or failing with [`LlmError::SensitiveModelRequired`] if any tool accesses
+/// sensitive data before that tool output is ever sent back to the model.
+pub async fn run_assistant_routed(
+    router: &ModelRouter,
+    initial_sensitive: bool,
+    context: &AssistantContext,
+    messages: Vec<ConversationMessage>,
+    tools: Vec<ToolSpec>,
+    runner: &dyn RoutedToolRunner,
+) -> Result<AssistantAnswer, LlmError> {
+    let current = router.chat_for(LlmTask::Agent, initial_sensitive)?;
+    run_assistant_with_model(
+        AssistantModel::Routed {
+            router,
+            current,
+            sensitive: initial_sensitive,
+        },
+        context,
+        messages,
+        tools,
+        runner,
+    )
+    .await
+}
+
+async fn run_assistant_with_model(
+    mut model: AssistantModel<'_>,
+    context: &AssistantContext,
+    messages: Vec<ConversationMessage>,
+    tools: Vec<ToolSpec>,
+    runner: &dyn RoutedToolRunner,
 ) -> Result<AssistantAnswer, LlmError> {
     let mut conversation = ConversationRequest {
         system: assistant_prompt(context),
@@ -134,24 +241,9 @@ pub async fn run_assistant(
                 actions,
             });
         }
-        let mut results = Vec::with_capacity(turn.tool_calls.len());
-        for call in &turn.tool_calls {
-            let outcome = run_tool(runner, call).await;
-            actions.push(AssistantAction {
-                tool: call.name.clone(),
-                ok: outcome.is_ok(),
-                error: outcome.as_ref().err().cloned(),
-            });
-            let (content, is_error) = match outcome {
-                Ok(value) => (clip(&value.to_string()), false),
-                Err(message) => (message, true),
-            };
-            results.push(ToolResult {
-                call_id: call.id.clone(),
-                content,
-                is_error,
-            });
-        }
+        let (results, touched_sensitive) =
+            execute_tool_calls(runner, &turn.tool_calls, &mut actions).await;
+        model.escalate_if_sensitive(touched_sensitive)?;
         conversation.messages.push(ConversationMessage::Assistant {
             text: turn.text,
             tool_calls: turn.tool_calls,
@@ -166,11 +258,41 @@ pub async fn run_assistant(
     })
 }
 
-async fn run_tool(runner: &dyn ToolRunner, call: &ToolCall) -> Result<Value, String> {
-    if !ASSISTANT_TOOLS.contains(&call.name.as_str()) {
-        return Err(format!("there is no tool `{}`", call.name));
+async fn execute_tool_calls(
+    runner: &dyn RoutedToolRunner,
+    tool_calls: &[ToolCall],
+    actions: &mut Vec<AssistantAction>,
+) -> (Vec<ToolResult>, bool) {
+    let mut results = Vec::with_capacity(tool_calls.len());
+    let mut touched_sensitive = false;
+    for call in tool_calls {
+        let outcome = if !ASSISTANT_TOOLS.contains(&call.name.as_str()) {
+            RoutedToolOutcome {
+                value: Err(format!("there is no tool `{}`", call.name)),
+                sensitive_touched: false,
+            }
+        } else {
+            runner.run(&call.name, call.input.clone()).await
+        };
+        if outcome.sensitive_touched {
+            touched_sensitive = true;
+        }
+        actions.push(AssistantAction {
+            tool: call.name.clone(),
+            ok: outcome.value.is_ok(),
+            error: outcome.value.as_ref().err().cloned(),
+        });
+        let (content, is_error) = match outcome.value {
+            Ok(value) => (clip(&value.to_string()), false),
+            Err(message) => (message, true),
+        };
+        results.push(ToolResult {
+            call_id: call.id.clone(),
+            content,
+            is_error,
+        });
     }
-    runner.run(&call.name, call.input.clone()).await
+    (results, touched_sensitive)
 }
 
 /// Who the owner is, what day it is, the entry types and how to work.
@@ -328,5 +450,74 @@ mod tests {
         let tools = assistant_tools(&definitions);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "search");
+    }
+
+    struct SensitiveToolRunner;
+
+    impl RoutedToolRunner for SensitiveToolRunner {
+        fn run<'a>(&'a self, name: &'a str, _input: Value) -> RoutedToolFuture<'a> {
+            Box::pin(async move {
+                let sensitive_touched = name == "get_entry";
+                RoutedToolOutcome {
+                    value: Ok(json!({ "secret": sensitive_touched })),
+                    sensitive_touched,
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_assistant_reroutes_or_refuses_when_tool_touches_sensitive_data() {
+        let untrusted = std::sync::Arc::new(ScriptedChatModel::new("untrusted", []));
+        untrusted.push_turn("", vec![call("1", "get_entry")]);
+        let trusted = std::sync::Arc::new(ScriptedChatModel::new("trusted", []));
+        trusted.push_turn("Handled securely.", vec![]);
+
+        let router = ModelRouter::default().with_chat_route(
+            LlmTask::Agent,
+            [
+                (untrusted.clone() as std::sync::Arc<dyn ChatModel>, false),
+                (trusted.clone() as std::sync::Arc<dyn ChatModel>, true),
+            ],
+        );
+
+        let answer = run_assistant_routed(
+            &router,
+            false,
+            &context(),
+            vec![ConversationMessage::User("check entry".to_owned())],
+            Vec::new(),
+            &SensitiveToolRunner,
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.reply, "Handled securely.");
+        assert_eq!(
+            untrusted.conversations().len(),
+            1,
+            "untrusted model must never receive sensitive tool output"
+        );
+        assert_eq!(trusted.conversations().len(), 1);
+
+        // Without any allow_sensitive: true candidate, touching sensitive data fails.
+        let untrusted_only_model = std::sync::Arc::new(ScriptedChatModel::new("untrusted", []));
+        untrusted_only_model.push_turn("", vec![call("1", "get_entry")]);
+        let untrusted_only = ModelRouter::default().with_chat_model(
+            LlmTask::Agent,
+            untrusted_only_model.clone(),
+            false,
+        );
+        let err = run_assistant_routed(
+            &untrusted_only,
+            false,
+            &context(),
+            vec![ConversationMessage::User("check entry".to_owned())],
+            Vec::new(),
+            &SensitiveToolRunner,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, LlmError::SensitiveModelRequired));
+        assert_eq!(untrusted_only_model.conversations().len(), 1);
     }
 }

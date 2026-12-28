@@ -227,7 +227,7 @@ function createTableForm() {
   const slugInput = element("input", { type: "text", class: "path", required: true, placeholder: "renovation-payments" });
   const titleInput = element("input", { type: "text", required: true, placeholder: "Renovation Payments" });
   const descInput = element("input", { type: "text", placeholder: "Optional description" });
-  const sensitiveBox = checkbox("Sensitive (local-only AI routing)", false);
+  const sensitiveBox = checkbox("Sensitive (requires allow_sensitive model)", false);
   const policySelect = select(
     [["pending_review", "Pending review"], ["auto_apply", "Auto-apply (owner-direct)"]],
     "pending_review",
@@ -1011,7 +1011,8 @@ function askView() {
     autofocus: true,
   });
   const asOfInput = element("input", { type: "date" });
-  const rawFallback = checkbox("Allow deterministic raw fallback if sensitive model is unconfigured", false);
+  const rawFallback = checkbox("Allow deterministic raw fallback if no allow_sensitive model is configured", false);
+  const sensitiveQuery = checkbox("Treat question as sensitive (routes Plan and Ask to allow_sensitive models)", false);
   const submit = element("button", { type: "submit", class: "primary" }, "Ask");
   const resultArea = element("div");
 
@@ -1026,6 +1027,7 @@ function askView() {
           const body = {
             question: questionInput.value.trim(),
             allow_raw_fallback: rawFallback.input.checked,
+            sensitive: sensitiveQuery.input.checked,
           };
           if (asOfInput.value) {
             body.as_of = asOfInput.value;
@@ -1038,7 +1040,7 @@ function askView() {
               element(
                 "div",
                 { class: "meta" },
-                res.sensitive_data_touched ? badge("sensitive data touched (local-only)", "warning") : badge("standard route", "success"),
+                res.sensitive_data_touched ? badge("sensitive data touched (allow_sensitive route)", "warning") : badge("standard route", "success"),
                 element("span", null, `${res.retrieval_summary.table_queries_run} table query(s), ${res.retrieval_summary.dossiers_loaded} dossier(s), ${res.retrieval_summary.search_hits_returned} search hit(s)`),
               ),
               res.answer
@@ -1057,6 +1059,7 @@ function askView() {
     },
     labelled("Question", questionInput),
     element("div", { class: "row" }, labelled("As of date (optional)", asOfInput), rawFallback.label),
+    sensitiveQuery.label,
     element("div", { class: "actions" }, submit),
   );
 
