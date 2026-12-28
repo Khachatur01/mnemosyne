@@ -8,7 +8,7 @@ mod lifecycle;
 pub use checked::{
     AttachmentRef, ChannelName, CheckedValueError, EmailAddress, EntityAlias, EntryId, EntrySlug,
     EntryTypeName, FieldName, FolderName, Fraction, HttpUrl, Line, ProviderName, Text,
-    normalize_alias,
+    encode_ulid_26, normalize_alias, normalize_ulid_26,
 };
 pub use claim::{ClaimAttribution, UnknownClaimAttribution};
 pub use entry_types::{

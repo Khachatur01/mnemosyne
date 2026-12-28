@@ -7,6 +7,7 @@ use mnemosyne_core::{
     ClaimAttribution, EntityAlias, EntryId, EntrySlug, EntryTypeName, FieldName, LifecycleStatus,
     Line,
 };
+use mnemosyne_tables::{ProjectedValueKind, RowId, TableRow, TableSchema, TableSlug};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -174,6 +175,7 @@ pub struct MergeEntitiesReport {
     pub merged_aliases: Vec<String>,
     pub updated_entries: Vec<EntryId>,
     pub links_rewritten: usize,
+    pub table_rows_rewritten: usize,
 }
 
 /// Parameters for lexical, semantic, or hybrid search against `memory.turso`.
@@ -245,4 +247,68 @@ pub struct MemoryGraphEdge {
 pub struct MemoryGraph {
     pub nodes: Vec<MemoryGraphNode>,
     pub edges: Vec<MemoryGraphEdge>,
+}
+
+/// Stored relational table catalog record in `table_schemas`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableRecord {
+    pub schema: TableSchema,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveRowMode {
+    Archived,
+    HardDeleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableRefLocation {
+    pub source_table: TableSlug,
+    pub source_row_id: RowId,
+    pub source_column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveRowReport {
+    pub table_slug: TableSlug,
+    pub row_id: RowId,
+    pub mode: ArchiveRowMode,
+    pub referencing_rows: Vec<TableRefLocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryColumnInfo {
+    pub name: String,
+    pub kind: ProjectedValueKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableQueryResult {
+    pub columns: Vec<QueryColumnInfo>,
+    pub rows: Vec<BTreeMap<String, Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DossierBacklinkedNote {
+    pub entry: EntryRecord,
+    pub link_kinds: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DossierTableSlice {
+    pub schema: TableSchema,
+    pub rows: Vec<TableRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityDossier {
+    pub entry: EntryRecord,
+    pub outgoing_links: Vec<EntryLinkView>,
+    pub backlinks: Vec<BacklinkView>,
+    pub field_history: Vec<FieldHistoryRecord>,
+    pub backlinked_notes: Vec<DossierBacklinkedNote>,
+    pub table_slices: Vec<DossierTableSlice>,
 }

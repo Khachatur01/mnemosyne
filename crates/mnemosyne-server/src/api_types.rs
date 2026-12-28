@@ -2,14 +2,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use mnemosyne_core::{
-    ChannelName, ClaimAttribution, EntityAlias, EntryId, EntrySlug, EntryType, EntryTypeName,
-    FieldName, LifecycleStatus, Line, Text,
+    AttachmentRef, ChannelName, ClaimAttribution, EntityAlias, EntryId, EntrySlug, EntryType,
+    EntryTypeName, FieldName, LifecycleStatus, Line, Text,
 };
 use mnemosyne_ingest::{IngestReport, SourceFormat};
 use mnemosyne_notify::{
     CronSchedule, DeliveryTime, LeadDays, NotificationPreference, ReminderRecord,
 };
-use mnemosyne_store::{BacklinkView, EntryLinkView, EntryRecord, FieldHistoryRecord};
+use mnemosyne_store::{
+    ArchiveRowMode, AttachmentMeta, BacklinkView, EntryLinkView, EntryRecord, FieldHistoryRecord,
+    QueryColumnInfo, TableRecord, TableRefLocation,
+};
+use mnemosyne_tables::{
+    AlterTableOp, ColumnDef, ColumnName, RowId, RowStatus, TableReviewPolicy, TableRow,
+    TableSchema, TableSchemaFields, TableSlug, TableStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -415,6 +422,7 @@ pub struct MergeEntitiesResponse {
     pub merged_aliases: Vec<String>,
     pub updated_entries: Vec<EntryId>,
     pub links_rewritten: usize,
+    pub table_rows_rewritten: usize,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -863,4 +871,295 @@ pub struct AgentActionView {
 pub struct ConverseResponse {
     pub reply: String,
     pub actions: Vec<AgentActionView>,
+}
+
+// ---------------------------------------------------------------------------
+// Relational Tables, Attachments & Entity Dossier (M2)
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTablesQuery {
+    #[serde(default)]
+    pub include_archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableView {
+    pub slug: TableSlug,
+    pub title: String,
+    pub description: String,
+    pub sensitive: bool,
+    pub review_policy: TableReviewPolicy,
+    pub columns: Vec<ColumnDef>,
+    pub status: TableStatus,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<TableRecord> for TableView {
+    fn from(record: TableRecord) -> Self {
+        Self {
+            slug: record.schema.slug,
+            title: record.schema.title.as_str().to_owned(),
+            description: record.schema.description,
+            sensitive: record.schema.sensitive,
+            review_policy: record.schema.review_policy,
+            columns: record.schema.columns,
+            status: record.schema.status,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListTablesResponse {
+    pub tables: Vec<TableView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "CreateTableFields", into = "CreateTableFields")]
+pub struct CreateTableRequest {
+    schema: TableSchema,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTableFields {
+    pub slug: TableSlug,
+    pub title: Line,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default)]
+    pub review_policy: TableReviewPolicy,
+    pub columns: Vec<ColumnDef>,
+}
+
+impl TryFrom<CreateTableFields> for CreateTableRequest {
+    type Error = String;
+
+    fn try_from(fields: CreateTableFields) -> Result<Self, Self::Error> {
+        let schema = TableSchema::from_fields(TableSchemaFields {
+            slug: fields.slug,
+            title: fields.title,
+            description: fields.description,
+            sensitive: fields.sensitive,
+            review_policy: fields.review_policy,
+            columns: fields.columns,
+            status: TableStatus::Active,
+        })
+        .map_err(|error| error.to_string())?;
+        Ok(Self { schema })
+    }
+}
+
+impl From<CreateTableRequest> for CreateTableFields {
+    fn from(request: CreateTableRequest) -> Self {
+        Self {
+            slug: request.schema.slug,
+            title: request.schema.title,
+            description: request.schema.description,
+            sensitive: request.schema.sensitive,
+            review_policy: request.schema.review_policy,
+            columns: request.schema.columns,
+        }
+    }
+}
+
+impl CreateTableRequest {
+    pub fn into_schema(self) -> TableSchema {
+        self.schema
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "AlterTableFields", into = "AlterTableFields")]
+pub struct AlterTableRequest {
+    ops: Vec<AlterTableOp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlterTableFields {
+    pub ops: Vec<AlterTableOp>,
+}
+
+impl TryFrom<AlterTableFields> for AlterTableRequest {
+    type Error = String;
+
+    fn try_from(fields: AlterTableFields) -> Result<Self, Self::Error> {
+        if fields.ops.is_empty() {
+            return Err("`ops` must contain at least one alter operation".to_owned());
+        }
+        Ok(Self { ops: fields.ops })
+    }
+}
+
+impl From<AlterTableRequest> for AlterTableFields {
+    fn from(request: AlterTableRequest) -> Self {
+        Self { ops: request.ops }
+    }
+}
+
+impl AlterTableRequest {
+    pub fn into_ops(self) -> Vec<AlterTableOp> {
+        self.ops
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableRowView {
+    pub row_id: RowId,
+    pub table_slug: TableSlug,
+    pub status: RowStatus,
+    pub cells: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<TableRow> for TableRowView {
+    fn from(row: TableRow) -> Self {
+        let cells = row.cells_as_json();
+        Self {
+            row_id: row.row_id,
+            table_slug: row.table_slug,
+            status: row.status,
+            cells,
+            source: row.source,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InsertRowRequest {
+    pub cells: BTreeMap<ColumnName, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Line>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "UpdateRowFields", into = "UpdateRowFields")]
+pub struct UpdateRowRequest {
+    fields: UpdateRowFields,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRowFields {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cells: BTreeMap<ColumnName, Option<Value>>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source: Option<Patch<Line>>,
+}
+
+impl TryFrom<UpdateRowFields> for UpdateRowRequest {
+    type Error = String;
+
+    fn try_from(fields: UpdateRowFields) -> Result<Self, Self::Error> {
+        if fields.cells.is_empty() && fields.source.is_none() {
+            return Err("row update needs at least one changed cell or `source`".to_owned());
+        }
+        Ok(Self { fields })
+    }
+}
+
+impl From<UpdateRowRequest> for UpdateRowFields {
+    fn from(request: UpdateRowRequest) -> Self {
+        request.fields
+    }
+}
+
+impl UpdateRowRequest {
+    pub fn into_fields(self) -> UpdateRowFields {
+        self.fields
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveRowQuery {
+    #[serde(default)]
+    pub hard: bool,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveRowResponse {
+    pub table_slug: TableSlug,
+    pub row_id: RowId,
+    pub mode: ArchiveRowMode,
+    pub referencing_rows: Vec<TableRefLocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableQueryResponse {
+    pub columns: Vec<QueryColumnInfo>,
+    pub rows: Vec<BTreeMap<String, Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DossierBacklinkedNoteView {
+    pub entry: EntryView,
+    pub link_kinds: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DossierTableSliceView {
+    pub table: TableSchema,
+    pub rows: Vec<TableRowView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityDossierResponse {
+    pub entry: EntryView,
+    pub field_history: Vec<FieldHistoryRecord>,
+    pub backlinked_notes: Vec<DossierBacklinkedNoteView>,
+    pub table_slices: Vec<DossierTableSliceView>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentParams {
+    #[serde(default)]
+    pub filename: Option<Line>,
+    #[serde(default)]
+    pub mime: Option<Line>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentUploadResponse {
+    pub attachment_ref: AttachmentRef,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    pub mime: String,
+    pub extension: String,
+    pub byte_length: usize,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<AttachmentMeta> for AttachmentUploadResponse {
+    fn from(meta: AttachmentMeta) -> Self {
+        Self {
+            attachment_ref: meta.attachment_ref,
+            sha256: meta.sha256,
+            filename: meta.filename,
+            mime: meta.mime,
+            extension: meta.extension,
+            byte_length: meta.byte_length,
+            created_at: meta.created_at,
+        }
+    }
 }

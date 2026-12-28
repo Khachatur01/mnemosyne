@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/mnemosyne-core",
+  "crates/mnemosyne-tables",
   "crates/mnemosyne-config",
   "crates/mnemosyne-okf",
   "crates/mnemosyne-store",
@@ -43,6 +44,7 @@ toml = "0.8"
 turso = { version = "0.8.4", default-features = false }
 
 mnemosyne-core = { path = "crates/mnemosyne-core" }
+mnemosyne-tables = { path = "crates/mnemosyne-tables" }
 mnemosyne-config = { path = "crates/mnemosyne-config" }
 mnemosyne-okf = { path = "crates/mnemosyne-okf" }
 mnemosyne-store = { path = "crates/mnemosyne-store" }

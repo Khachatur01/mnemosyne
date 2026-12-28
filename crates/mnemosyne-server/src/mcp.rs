@@ -7,16 +7,19 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use chrono::NaiveDate;
-use mnemosyne_core::{EntryId, EntryTypeName, FieldName, ProviderName};
+use mnemosyne_core::{EntryId, EntryTypeName, FieldName, Line, ProviderName};
+use mnemosyne_tables::{AlterTableOp, ColumnName, QuerySpec, RowId, TableSlug};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::admin::{AdminAction, HistoryQueryParams};
 use crate::api_types::{
-    ConverseRequest, CreateEntryRequest, DeleteEntryQuery, EntityHistoryQuery, IngestRequest,
-    MergeEntitiesRequest, NotificationPreferenceUpdate, RemindersQueryParams, ResolveEntityQuery,
-    SearchRequest, SetReminderRequest, SnoozeRequest, UpcomingQuery, UpdateEntryRequest,
+    AlterTableRequest, ArchiveRowQuery, AttachmentParams, AttachmentUploadResponse,
+    ConverseRequest, CreateEntryRequest, CreateTableRequest, DeleteEntryQuery, EntityHistoryQuery,
+    IngestRequest, InsertRowRequest, ListTablesQuery, MergeEntitiesRequest,
+    NotificationPreferenceUpdate, Patch, RemindersQueryParams, ResolveEntityQuery, SearchRequest,
+    SetReminderRequest, SnoozeRequest, UpcomingQuery, UpdateEntryRequest, UpdateRowRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
@@ -425,6 +428,189 @@ async fn handle_tool_call(
                 .await?;
             Ok(serde_json::to_value(response).expect("serializable EntityHistoryResponse"))
         }
+        "entity_dossier" => {
+            let args: McpEntryIdArgs = body("entity_dossier", parsed.arguments)?;
+            let response = service.entity_dossier(raw_token, &args.entry_id).await?;
+            Ok(serde_json::to_value(response).expect("serializable EntityDossierResponse"))
+        }
+        "list_tables" => {
+            let query: ListTablesQuery = body("list_tables", parsed.arguments)?;
+            let response = service.list_tables(raw_token, query).await?;
+            Ok(serde_json::to_value(response).expect("serializable ListTablesResponse"))
+        }
+        "create_table" => {
+            let request: CreateTableRequest = body("create_table", parsed.arguments)?;
+            let response = service.create_table(raw_token, request).await?;
+            Ok(serde_json::to_value(response).expect("serializable TableView"))
+        }
+        "get_table" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct GetTableArgs {
+                slug: TableSlug,
+            }
+            let args: GetTableArgs = body("get_table", parsed.arguments)?;
+            let response = service.get_table(raw_token, &args.slug).await?;
+            Ok(serde_json::to_value(response).expect("serializable TableView"))
+        }
+        "alter_table" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct AlterTableArgs {
+                slug: TableSlug,
+                ops: Vec<AlterTableOp>,
+            }
+            let args: AlterTableArgs = body("alter_table", parsed.arguments)?;
+            let request =
+                AlterTableRequest::try_from(crate::api_types::AlterTableFields { ops: args.ops })
+                    .map_err(McpCallFailure::InvalidParams)?;
+            let response = service.alter_table(raw_token, &args.slug, request).await?;
+            Ok(serde_json::to_value(response).expect("serializable TableView"))
+        }
+        "archive_table" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ArchiveTableArgs {
+                slug: TableSlug,
+            }
+            let args: ArchiveTableArgs = body("archive_table", parsed.arguments)?;
+            let response = service.archive_table(raw_token, &args.slug).await?;
+            Ok(serde_json::to_value(response).expect("serializable TableView"))
+        }
+        "insert_row" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct InsertRowArgs {
+                slug: TableSlug,
+                cells: std::collections::BTreeMap<ColumnName, Value>,
+                #[serde(default)]
+                source: Option<Line>,
+            }
+            let args: InsertRowArgs = body("insert_row", parsed.arguments)?;
+            let response = service
+                .insert_row(
+                    raw_token,
+                    &args.slug,
+                    InsertRowRequest {
+                        cells: args.cells,
+                        source: args.source,
+                    },
+                )
+                .await?;
+            Ok(serde_json::to_value(response).expect("serializable TableRowView"))
+        }
+        "get_row" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct GetRowArgs {
+                slug: TableSlug,
+                row_id: RowId,
+            }
+            let args: GetRowArgs = body("get_row", parsed.arguments)?;
+            let response = service.get_row(raw_token, &args.slug, &args.row_id).await?;
+            Ok(serde_json::to_value(response).expect("serializable TableRowView"))
+        }
+        "update_row" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct UpdateRowArgs {
+                slug: TableSlug,
+                row_id: RowId,
+                #[serde(default)]
+                cells: std::collections::BTreeMap<ColumnName, Option<Value>>,
+                #[serde(default)]
+                source: Option<Option<Line>>,
+            }
+            let args: UpdateRowArgs = body("update_row", parsed.arguments)?;
+            let source_patch = args.source.map(|inner| match inner {
+                Some(line) => Patch::Set(line),
+                None => Patch::Clear,
+            });
+            let request = UpdateRowRequest::try_from(crate::api_types::UpdateRowFields {
+                cells: args.cells,
+                source: source_patch,
+            })
+            .map_err(McpCallFailure::InvalidParams)?;
+            let response = service
+                .update_row(raw_token, &args.slug, &args.row_id, request)
+                .await?;
+            Ok(serde_json::to_value(response).expect("serializable TableRowView"))
+        }
+        "archive_row" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ArchiveRowArgs {
+                slug: TableSlug,
+                row_id: RowId,
+                #[serde(default)]
+                hard: bool,
+                #[serde(default)]
+                force: bool,
+            }
+            let args: ArchiveRowArgs = body("archive_row", parsed.arguments)?;
+            let response = service
+                .archive_row(
+                    raw_token,
+                    &args.slug,
+                    &args.row_id,
+                    ArchiveRowQuery {
+                        hard: args.hard,
+                        force: args.force,
+                    },
+                )
+                .await?;
+            Ok(serde_json::to_value(response).expect("serializable ArchiveRowResponse"))
+        }
+        "query_tables" => {
+            let spec: QuerySpec = body("query_tables", parsed.arguments)?;
+            let response = service.query_tables(raw_token, spec).await?;
+            Ok(serde_json::to_value(response).expect("serializable TableQueryResponse"))
+        }
+        "put_attachment" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PutAttachmentArgs {
+                content_base64: String,
+                #[serde(default)]
+                filename: Option<Line>,
+                #[serde(default)]
+                mime: Option<Line>,
+            }
+            let args: PutAttachmentArgs = body("put_attachment", parsed.arguments)?;
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(args.content_base64.trim())
+                .map_err(|error| {
+                    McpCallFailure::InvalidParams(format!("`content_base64`: {error}"))
+                })?;
+            let response = service
+                .put_attachment(
+                    raw_token,
+                    AttachmentParams {
+                        filename: args.filename,
+                        mime: args.mime,
+                    },
+                    None,
+                    &bytes,
+                )
+                .await?;
+            Ok(serde_json::to_value(response).expect("serializable AttachmentUploadResponse"))
+        }
+        "get_attachment" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct GetAttachmentArgs {
+                sha256: String,
+            }
+            let args: GetAttachmentArgs = body("get_attachment", parsed.arguments)?;
+            let (bytes, meta) = service.get_attachment(raw_token, &args.sha256).await?;
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Ok(json!({
+                "meta": AttachmentUploadResponse::from(meta),
+                "content_base64": encoded,
+            }))
+        }
         "ingest" => {
             let mut arguments = parsed.arguments;
             if let Some(fields) = arguments.as_object_mut() {
@@ -747,6 +933,169 @@ pub(crate) fn tool_definitions() -> Value {
                     "as_of": { "type": "string", "format": "date" }
                 },
                 "required": ["entry_id"]
+            }
+        }),
+        json!({
+            "name": "entity_dossier",
+            "description": "Read a complete entity dossier: profile, field history, backlinked notes, and active relational table slices.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" }
+                },
+                "required": ["entry_id"]
+            }
+        }),
+        json!({
+            "name": "list_tables",
+            "description": "List user-defined relational tables in `memory.turso`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_archived": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "create_table",
+            "description": "Create a typed relational table `tbl_<slug>` in `memory.turso`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "sensitive": { "type": "boolean", "default": false },
+                    "review_policy": { "type": "string", "enum": ["auto_apply", "pending_review"], "default": "pending_review" },
+                    "columns": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["slug", "title", "columns"]
+            }
+        }),
+        json!({
+            "name": "get_table",
+            "description": "Read a relational table schema by slug.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "slug": { "type": "string" } },
+                "required": ["slug"]
+            }
+        }),
+        json!({
+            "name": "alter_table",
+            "description": "Alter a relational table schema (add/rename/deprecate/drop columns or update metadata).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "ops": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["slug", "ops"]
+            }
+        }),
+        json!({
+            "name": "archive_table",
+            "description": "Soft-archive a relational table by slug.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "slug": { "type": "string" } },
+                "required": ["slug"]
+            }
+        }),
+        json!({
+            "name": "insert_row",
+            "description": "Insert a validated row into a relational table, updating `table_refs` atomically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "cells": { "type": "object" },
+                    "source": { "type": "string" }
+                },
+                "required": ["slug", "cells"]
+            }
+        }),
+        json!({
+            "name": "get_row",
+            "description": "Fetch a single row from a relational table by `row_id`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "row_id": { "type": "string" }
+                },
+                "required": ["slug", "row_id"]
+            }
+        }),
+        json!({
+            "name": "update_row",
+            "description": "Update cells or source of an active table row, updating `table_refs` atomically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "row_id": { "type": "string" },
+                    "cells": { "type": "object" },
+                    "source": { "type": ["string", "null"] }
+                },
+                "required": ["slug", "row_id"]
+            }
+        }),
+        json!({
+            "name": "archive_row",
+            "description": "Soft-archive a table row (default) or hard-delete (`hard: true`, checked against `table_refs` unless `force: true`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "row_id": { "type": "string" },
+                    "hard": { "type": "boolean", "default": false },
+                    "force": { "type": "boolean", "default": false }
+                },
+                "required": ["slug", "row_id"]
+            }
+        }),
+        json!({
+            "name": "query_tables",
+            "description": "Run a typed `QuerySpec` (filters, joins, AsOfDate, group_by, aggregations, order_by, limit <= 500).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string" },
+                    "joins": { "type": "array", "items": { "type": "object" } },
+                    "filters": { "type": "array", "items": { "type": "object" } },
+                    "group_by": { "type": "array", "items": { "type": "object" } },
+                    "select": { "type": "array", "items": { "type": "object" } },
+                    "order_by": { "type": "array", "items": { "type": "object" } },
+                    "include_archived": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["from"]
+            }
+        }),
+        json!({
+            "name": "put_attachment",
+            "description": "Store a binary attachment in content-addressed storage and return its `attachment:<sha256>` ref.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content_base64": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "mime": { "type": "string" }
+                },
+                "required": ["content_base64"]
+            }
+        }),
+        json!({
+            "name": "get_attachment",
+            "description": "Retrieve a stored binary attachment and metadata by its 64-char SHA-256 hex digest.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sha256": { "type": "string" }
+                },
+                "required": ["sha256"]
             }
         }),
         json!({

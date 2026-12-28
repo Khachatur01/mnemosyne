@@ -1,21 +1,27 @@
 //! Turso-canonical storage (`memory.turso`) for Mnemosyne v2 plus the
 //! content-addressed raw source archive.
 
+mod attachments;
 mod error;
 mod memory;
 mod model;
 mod ranking;
 mod raw_archive;
+mod tables;
 mod tokenizer;
 
+pub use attachments::{AttachmentMeta, AttachmentStore};
 pub use error::StoreError;
 pub use memory::{MemoryStore, embedding_input_for_entry, new_entry_id};
 pub use model::{
-    BacklinkView, BoxFuture, EntityCandidate, EntryDetail, EntryLinkView, EntryRecord, EntryUpdate,
-    FieldHistoryRecord, FieldPatch, GraphQueryOptions, HardForgetReport, MemoryGraph,
-    MemoryGraphEdge, MemoryGraphNode, MergeEntitiesReport, NewEntry, ResolveEntityOutcome,
-    SearchHit, SearchQuery, TextEmbedder,
+    ArchiveRowMode, ArchiveRowReport, BacklinkView, BoxFuture, DossierBacklinkedNote,
+    DossierTableSlice, EntityCandidate, EntityDossier, EntryDetail, EntryLinkView, EntryRecord,
+    EntryUpdate, FieldHistoryRecord, FieldPatch, GraphQueryOptions, HardForgetReport, MemoryGraph,
+    MemoryGraphEdge, MemoryGraphNode, MergeEntitiesReport, NewEntry, QueryColumnInfo,
+    ResolveEntityOutcome, SearchHit, SearchQuery, TableQueryResult, TableRecord, TableRefLocation,
+    TextEmbedder,
 };
 pub use ranking::{ScoreBreakdown, cosine_similarity};
 pub use raw_archive::{RawArchive, RawContentId, RawMetadata, RawStoreOutcome};
+pub use tables::new_row_id;
 pub use tokenizer::{build_snippet, tokenize};

@@ -260,6 +260,7 @@ impl MnemosyneService {
             merged_aliases: report.merged_aliases,
             updated_entries: report.updated_entries,
             links_rewritten: report.links_rewritten,
+            table_rows_rewritten: report.table_rows_rewritten,
         })
     }
 

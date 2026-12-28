@@ -1,6 +1,7 @@
 use std::io;
 
 use mnemosyne_core::{CheckedValueError, LifecycleError};
+use mnemosyne_tables::TableError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -21,6 +22,9 @@ pub enum StoreError {
 
     #[error(transparent)]
     Lifecycle(#[from] LifecycleError),
+
+    #[error(transparent)]
+    Table(#[from] TableError),
 
     #[error("not found: {0}")]
     NotFound(String),

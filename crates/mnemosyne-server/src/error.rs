@@ -8,6 +8,7 @@ use mnemosyne_llm::LlmError;
 use mnemosyne_notify::NotifyError;
 use mnemosyne_okf::OkfError;
 use mnemosyne_store::StoreError;
+use mnemosyne_tables::TableError;
 
 use crate::api_types::ErrorResponse;
 
@@ -60,6 +61,12 @@ pub enum ServerError {
 
 impl From<CheckedValueError> for ServerError {
     fn from(error: CheckedValueError) -> Self {
+        Self::BadRequest(error.to_string())
+    }
+}
+
+impl From<TableError> for ServerError {
+    fn from(error: TableError) -> Self {
         Self::BadRequest(error.to_string())
     }
 }
@@ -119,7 +126,9 @@ impl ServerError {
             )
             | Self::Lifecycle(_)
             | Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
-            Self::Store(StoreError::InvalidInput(_) | StoreError::Core(_))
+            Self::Store(
+                StoreError::InvalidInput(_) | StoreError::Core(_) | StoreError::Table(_),
+            )
             | Self::BadRequest(_)
             | Self::Okf(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             Self::Store(_) | Self::Config(_) | Self::Notify(_) | Self::Configuration(_) => {
@@ -141,7 +150,9 @@ impl ServerError {
             )
             | Self::Lifecycle(_)
             | Self::Conflict(_) => -32009,
-            Self::Store(StoreError::InvalidInput(_) | StoreError::Core(_))
+            Self::Store(
+                StoreError::InvalidInput(_) | StoreError::Core(_) | StoreError::Table(_),
+            )
             | Self::BadRequest(_)
             | Self::Okf(_)
             | Self::Unsupported(_)

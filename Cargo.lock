@@ -1876,6 +1876,7 @@ dependencies = [
  "mnemosyne-notify",
  "mnemosyne-okf",
  "mnemosyne-store",
+ "mnemosyne-tables",
  "reqwest",
  "serde",
  "serde_json",
@@ -1895,6 +1896,7 @@ dependencies = [
  "getrandom 0.3.4",
  "mnemosyne-core",
  "mnemosyne-okf",
+ "mnemosyne-tables",
  "proptest",
  "serde",
  "serde_json",
@@ -1903,6 +1905,18 @@ dependencies = [
  "thiserror",
  "tokio",
  "turso",
+]
+
+[[package]]
+name = "mnemosyne-tables"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "mnemosyne-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -4,10 +4,12 @@ use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mnemosyne_core::{EntryId, ProviderName};
 use mnemosyne_store::ResolveEntityOutcome;
+use mnemosyne_tables::{QuerySpec, RowId, TableSlug};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
@@ -15,13 +17,16 @@ use crate::admin::{
     AdminAction, AdminOutcome, AdminOverview, HistoryPage, HistoryQueryParams, ProviderModels,
 };
 use crate::api_types::{
-    ConverseRequest, ConverseResponse, CreateEntryRequest, DeleteEntryQuery, DeleteEntryResponse,
+    AlterTableRequest, ArchiveRowQuery, ArchiveRowResponse, AttachmentParams,
+    AttachmentUploadResponse, ConverseRequest, ConverseResponse, CreateEntryRequest,
+    CreateTableRequest, DeleteEntryQuery, DeleteEntryResponse, EntityDossierResponse,
     EntityHistoryQuery, EntityHistoryResponse, EntryView, IngestJobView, IngestJobsQuery,
-    IngestJobsResponse, IngestRequest, ListRemindersResponse, MergeEntitiesRequest,
-    MergeEntitiesResponse, NotificationPreferenceUpdate, NotificationPreferenceView,
-    RemindersQueryParams, ResolveEntityQuery, SearchRequest, SearchResponse, SessionView,
-    SetReminderRequest, SetReminderView, SnoozeRequest, UpcomingQuery, UpcomingRemindersResponse,
-    UpdateEntryRequest,
+    IngestJobsResponse, IngestRequest, InsertRowRequest, ListRemindersResponse, ListTablesQuery,
+    ListTablesResponse, MergeEntitiesRequest, MergeEntitiesResponse, NotificationPreferenceUpdate,
+    NotificationPreferenceView, RemindersQueryParams, ResolveEntityQuery, SearchRequest,
+    SearchResponse, SessionView, SetReminderRequest, SetReminderView, SnoozeRequest,
+    TableQueryResponse, TableRowView, TableView, UpcomingQuery, UpcomingRemindersResponse,
+    UpdateEntryRequest, UpdateRowRequest,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphOptions, GraphView};
@@ -93,6 +98,35 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
             "/v1/entities/{entry_id}/history",
             get(handle_entity_history),
         )
+        .route(
+            "/v1/entities/{entry_id}/dossier",
+            get(handle_entity_dossier),
+        )
+        .route(
+            "/v1/tables",
+            get(handle_list_tables).post(handle_create_table),
+        )
+        .route("/v1/tables/query", post(handle_query_tables))
+        .route(
+            "/v1/tables/{slug}",
+            get(handle_get_table)
+                .patch(handle_alter_table)
+                .delete(handle_archive_table),
+        )
+        .route("/v1/tables/{slug}/rows", post(handle_insert_row))
+        .route(
+            "/v1/tables/{slug}/rows/{row_id}",
+            get(handle_get_row)
+                .patch(handle_update_row)
+                .delete(handle_archive_row),
+        )
+        .route(
+            "/v1/attachments",
+            post(handle_put_attachment).layer(axum::extract::DefaultBodyLimit::max(
+                crate::service::MAX_FILE_BYTES + 1,
+            )),
+        )
+        .route("/v1/attachments/{sha256}", get(handle_get_attachment))
         .route("/v1/ingest", post(handle_ingest))
         .route(
             "/v1/ingest/file",
@@ -460,4 +494,148 @@ async fn handle_provider_models(
     let provider = ProviderName::new(&provider)
         .map_err(|error| ServerError::BadRequest(format!("provider: {error}")))?;
     Ok(Json(service.provider_models(token, &provider).await?))
+}
+
+async fn handle_entity_dossier(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_entry_id): Path<String>,
+) -> Result<Json<EntityDossierResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let entry_id = EntryId::new(&raw_entry_id)?;
+    Ok(Json(service.entity_dossier(token, &entry_id).await?))
+}
+
+async fn handle_list_tables(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiQuery(query): ApiQuery<ListTablesQuery>,
+) -> Result<Json<ListTablesResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.list_tables(token, query).await?))
+}
+
+async fn handle_create_table(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<CreateTableRequest>,
+) -> Result<(StatusCode, Json<TableView>), ServerError> {
+    let token = extract_bearer_token(&headers);
+    let view = service.create_table(token, request).await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn handle_get_table(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_slug): Path<String>,
+) -> Result<Json<TableView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let slug = TableSlug::new(&raw_slug)?;
+    Ok(Json(service.get_table(token, &slug).await?))
+}
+
+async fn handle_alter_table(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_slug): Path<String>,
+    ApiJson(request): ApiJson<AlterTableRequest>,
+) -> Result<Json<TableView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let slug = TableSlug::new(&raw_slug)?;
+    Ok(Json(service.alter_table(token, &slug, request).await?))
+}
+
+async fn handle_archive_table(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_slug): Path<String>,
+) -> Result<Json<TableView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let slug = TableSlug::new(&raw_slug)?;
+    Ok(Json(service.archive_table(token, &slug).await?))
+}
+
+async fn handle_insert_row(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_slug): Path<String>,
+    ApiJson(request): ApiJson<InsertRowRequest>,
+) -> Result<(StatusCode, Json<TableRowView>), ServerError> {
+    let token = extract_bearer_token(&headers);
+    let slug = TableSlug::new(&raw_slug)?;
+    let row = service.insert_row(token, &slug, request).await?;
+    Ok((StatusCode::CREATED, Json(row)))
+}
+
+async fn handle_get_row(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path((raw_slug, raw_row_id)): Path<(String, String)>,
+) -> Result<Json<TableRowView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let slug = TableSlug::new(&raw_slug)?;
+    let row_id = RowId::new(&raw_row_id)?;
+    Ok(Json(service.get_row(token, &slug, &row_id).await?))
+}
+
+async fn handle_update_row(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path((raw_slug, raw_row_id)): Path<(String, String)>,
+    ApiJson(request): ApiJson<UpdateRowRequest>,
+) -> Result<Json<TableRowView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let slug = TableSlug::new(&raw_slug)?;
+    let row_id = RowId::new(&raw_row_id)?;
+    Ok(Json(
+        service.update_row(token, &slug, &row_id, request).await?,
+    ))
+}
+
+async fn handle_archive_row(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path((raw_slug, raw_row_id)): Path<(String, String)>,
+    ApiQuery(query): ApiQuery<ArchiveRowQuery>,
+) -> Result<Json<ArchiveRowResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let slug = TableSlug::new(&raw_slug)?;
+    let row_id = RowId::new(&raw_row_id)?;
+    Ok(Json(
+        service.archive_row(token, &slug, &row_id, query).await?,
+    ))
+}
+
+async fn handle_query_tables(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiJson(spec): ApiJson<QuerySpec>,
+) -> Result<Json<TableQueryResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.query_tables(token, spec).await?))
+}
+
+async fn handle_put_attachment(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiQuery(params): ApiQuery<AttachmentParams>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<AttachmentUploadResponse>), ServerError> {
+    let token = extract_bearer_token(&headers);
+    let header_mime = media_type_of(&headers);
+    let meta = service
+        .put_attachment(token, params, header_mime.as_deref(), &body)
+        .await?;
+    Ok((StatusCode::CREATED, Json(meta)))
+}
+
+async fn handle_get_attachment(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(sha256): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let (bytes, meta) = service.get_attachment(token, &sha256).await?;
+    Ok((StatusCode::OK, [(header::CONTENT_TYPE, meta.mime)], bytes))
 }

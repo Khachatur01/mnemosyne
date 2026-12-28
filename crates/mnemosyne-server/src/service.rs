@@ -14,7 +14,7 @@ use mnemosyne_notify::{
     NotificationPreference, NotifyStorage, PreferenceSource, TursoNotifyStore, deliver_pending,
     manual_event, next_delivery_time, plan_reminder,
 };
-use mnemosyne_store::{MemoryStore, RawArchive, SearchQuery, TextEmbedder};
+use mnemosyne_store::{AttachmentStore, MemoryStore, RawArchive, SearchQuery, TextEmbedder};
 
 use crate::api_types::{
     DEFAULT_PAGE_SIZE, ListRemindersResponse, NotificationPreferenceUpdate,
@@ -37,6 +37,7 @@ pub use files::{
 };
 pub use ingest_jobs::run_ingest_worker;
 mod reminders;
+mod tables;
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 const REMINDER_HISTORY_DAYS: i64 = 90;
@@ -68,6 +69,7 @@ pub struct MnemosyneService {
     #[allow(dead_code)]
     pub(crate) paths: StatePaths,
     pub(crate) memory: Arc<MemoryStore>,
+    pub(crate) attachments: Arc<AttachmentStore>,
     owner_token: OwnerToken,
     pub(crate) config_store: ConfigStore,
     pub(crate) pipeline: IngestPipeline,
@@ -182,6 +184,7 @@ impl MnemosyneService {
 
         let memory = Arc::new(MemoryStore::open(&paths.memory_db).await?);
         memory.migrate().await?;
+        let attachments = Arc::new(AttachmentStore::open(&paths.attachments_dir)?);
 
         let jobs = Arc::new(TursoJobQueue::open(&paths.jobs_db).await?);
         let interrupted = jobs.requeue_interrupted().await?;
@@ -279,6 +282,7 @@ impl MnemosyneService {
         Ok(Self {
             paths,
             memory,
+            attachments,
             owner_token,
             config_store,
             pipeline,

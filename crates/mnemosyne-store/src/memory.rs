@@ -74,7 +74,7 @@ pub fn embedding_input_for_entry(
 /// Canonical Turso SQLite store (`memory.turso`) for Mnemosyne v2.
 pub struct MemoryStore {
     database: Database,
-    connection: Mutex<Connection>,
+    pub(crate) connection: Mutex<Connection>,
 }
 
 impl MemoryStore {
@@ -293,7 +293,19 @@ impl MemoryStore {
     pub async fn get_entry_detail(&self, entry_id: &EntryId) -> Result<EntryDetail, StoreError> {
         let connection = self.connection.lock().await;
         let entry = Self::fetch_entry_locked(&connection, entry_id).await?;
+        let (outgoing_links, backlinks) =
+            Self::fetch_entry_links_locked(&connection, entry_id).await?;
+        Ok(EntryDetail {
+            entry,
+            outgoing_links,
+            backlinks,
+        })
+    }
 
+    pub(crate) async fn fetch_entry_links_locked(
+        connection: &Connection,
+        entry_id: &EntryId,
+    ) -> Result<(Vec<EntryLinkView>, Vec<BacklinkView>), StoreError> {
         let mut outgoing_links = Vec::new();
         let mut rows = connection
             .query(
@@ -349,11 +361,7 @@ impl MemoryStore {
             }
         }
 
-        Ok(EntryDetail {
-            entry,
-            outgoing_links,
-            backlinks,
-        })
+        Ok((outgoing_links, backlinks))
     }
 
     pub async fn update_entry(
@@ -767,7 +775,15 @@ impl MemoryStore {
     ) -> Result<Vec<FieldHistoryRecord>, StoreError> {
         let connection = self.connection.lock().await;
         let _ = Self::fetch_entry_locked(&connection, entry_id).await?;
+        Self::fetch_field_history_locked(&connection, entry_id, field, as_of).await
+    }
 
+    pub(crate) async fn fetch_field_history_locked(
+        connection: &Connection,
+        entry_id: &EntryId,
+        field: Option<&FieldName>,
+        as_of: Option<NaiveDate>,
+    ) -> Result<Vec<FieldHistoryRecord>, StoreError> {
         let mut rows = match (field, as_of) {
             (Some(field_name), Some(date)) => {
                 let date_str = date.format("%Y-%m-%d").to_string();
@@ -1153,7 +1169,16 @@ impl MemoryStore {
                 links_rewritten += 1;
             }
 
-            // 5. Archive source with merged_into = target_id.
+            // 5. Rewrite all EntityRef / MultiEntityRef cells across tbl_* and table_refs.
+            let table_rows_rewritten = crate::tables::rewrite_table_entity_refs_locked(
+                &connection,
+                source_id,
+                target_id,
+                &now_text,
+            )
+            .await?;
+
+            // 6. Archive source with merged_into = target_id.
             connection
                 .execute(
                     "UPDATE entries
@@ -1174,6 +1199,7 @@ impl MemoryStore {
                 merged_aliases,
                 updated_entries,
                 links_rewritten,
+                table_rows_rewritten,
             })
         })
         .await
@@ -1470,7 +1496,7 @@ impl MemoryStore {
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    async fn fetch_entry_locked(
+    pub(crate) async fn fetch_entry_locked(
         connection: &Connection,
         entry_id: &EntryId,
     ) -> Result<EntryRecord, StoreError> {
@@ -1966,7 +1992,7 @@ impl MemoryStore {
         Ok(())
     }
 
-    async fn in_transaction<T>(
+    pub(crate) async fn in_transaction<T>(
         connection: &Connection,
         work: impl Future<Output = Result<T, StoreError>>,
     ) -> Result<T, StoreError> {
@@ -2073,11 +2099,11 @@ fn rewrite_entry_id_links(body: &str, source_id: &EntryId, target_id: &EntryId) 
     })
 }
 
-fn truncate_to_seconds(time: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn truncate_to_seconds(time: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp(time.timestamp(), 0).unwrap_or(time)
 }
 
-fn optional_text(value: Option<&str>) -> Value {
+pub(crate) fn optional_text(value: Option<&str>) -> Value {
     match value {
         Some(text) => Value::Text(text.to_owned()),
         None => Value::Null,

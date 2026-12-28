@@ -366,6 +366,42 @@ fn crockford_value(byte: u8) -> Option<u8> {
         .map(|pos| pos as u8)
 }
 
+/// Validates and normalizes a 26-character Crockford Base32 ULID suffix (without prefix).
+pub fn normalize_ulid_26(raw: &str) -> Option<String> {
+    if raw.len() != ULID_LEN {
+        return None;
+    }
+    let mut normalized = String::with_capacity(ULID_LEN);
+    for (index, byte) in raw.bytes().enumerate() {
+        let value = crockford_value(byte)?;
+        if index == 0 && value > 7 {
+            return None;
+        }
+        normalized.push(CROCKFORD_ALPHABET[value as usize] as char);
+    }
+    Some(normalized)
+}
+
+/// Encodes a 48-bit millisecond timestamp and 80 bits of randomness into
+/// a canonical 26-character lowercase Crockford Base32 ULID string.
+pub fn encode_ulid_26(timestamp_ms: u64, random: [u8; 10]) -> String {
+    let ts = timestamp_ms & ((1u64 << 48) - 1);
+    let mut bytes = [0u8; 16];
+    bytes[0..6].copy_from_slice(&ts.to_be_bytes()[2..8]);
+    bytes[6..16].copy_from_slice(&random);
+    let combined = u128::from_be_bytes(bytes);
+
+    let mut encoded = [b'0'; ULID_LEN];
+    let mut remaining = combined;
+    for slot in encoded.iter_mut().rev() {
+        *slot = CROCKFORD_ALPHABET[(remaining & 0x1f) as usize];
+        remaining >>= 5;
+    }
+    std::str::from_utf8(&encoded)
+        .expect("ASCII Crockford Base32")
+        .to_owned()
+}
+
 /// Stable immutable identifier for every entry (`ent_<26-char-ulid>`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -377,43 +413,17 @@ impl EntryId {
         let Some(ulid_part) = trimmed.strip_prefix(ENTRY_ID_PREFIX) else {
             return Err(CheckedValueError::InvalidEntryId(raw.to_owned()));
         };
-        if ulid_part.len() != ULID_LEN {
+        let Some(normalized) = normalize_ulid_26(ulid_part) else {
             return Err(CheckedValueError::InvalidEntryId(raw.to_owned()));
-        }
-        let mut normalized = String::with_capacity(ENTRY_ID_PREFIX.len() + ULID_LEN);
-        normalized.push_str(ENTRY_ID_PREFIX);
-        for (index, byte) in ulid_part.bytes().enumerate() {
-            let Some(value) = crockford_value(byte) else {
-                return Err(CheckedValueError::InvalidEntryId(raw.to_owned()));
-            };
-            if index == 0 && value > 7 {
-                return Err(CheckedValueError::InvalidEntryId(raw.to_owned()));
-            }
-            normalized.push(CROCKFORD_ALPHABET[value as usize] as char);
-        }
-        Ok(Self(normalized))
+        };
+        Ok(Self(format!("{ENTRY_ID_PREFIX}{normalized}")))
     }
 
     /// Encodes a 48-bit millisecond timestamp and 80 bits of randomness into
     /// a canonical lowercase `ent_<26-char-ulid>`.
     pub fn from_parts(timestamp_ms: u64, random: [u8; 10]) -> Self {
-        let ts = timestamp_ms & ((1u64 << 48) - 1);
-        let mut bytes = [0u8; 16];
-        bytes[0..6].copy_from_slice(&ts.to_be_bytes()[2..8]);
-        bytes[6..16].copy_from_slice(&random);
-        let combined = u128::from_be_bytes(bytes);
-
-        let mut encoded = [b'0'; ULID_LEN];
-        let mut remaining = combined;
-        for slot in encoded.iter_mut().rev() {
-            *slot = CROCKFORD_ALPHABET[(remaining & 0x1f) as usize];
-            remaining >>= 5;
-        }
-
-        let mut full = String::with_capacity(ENTRY_ID_PREFIX.len() + ULID_LEN);
-        full.push_str(ENTRY_ID_PREFIX);
-        full.push_str(std::str::from_utf8(&encoded).expect("ASCII Crockford Base32"));
-        Self(full)
+        let encoded = encode_ulid_26(timestamp_ms, random);
+        Self(format!("{ENTRY_ID_PREFIX}{encoded}"))
     }
 
     pub fn as_str(&self) -> &str {
