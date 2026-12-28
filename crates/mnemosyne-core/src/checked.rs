@@ -37,6 +37,20 @@ pub enum CheckedValueError {
     InvalidFieldName(String),
     #[error("`{0}` is not a valid attachment reference (`attachment:<64-hex-sha256>`)")]
     InvalidAttachmentRef(String),
+    #[error("`{0}` is not a valid changeset id (`chg_<26-char-ulid>`)")]
+    InvalidChangeSetId(String),
+    #[error("`{0}` is not a valid row id (`row_<26-char-ulid>`)")]
+    InvalidRowId(String),
+    #[error(
+        "invalid table slug `{0}`: must match ^[a-z][a-z0-9_-]{{0,62}}$ (1-63 lowercase ASCII chars, starting with a-z)"
+    )]
+    InvalidTableSlug(String),
+    #[error("invalid column name `{name}`: {reason}")]
+    InvalidColumnName { name: String, reason: &'static str },
+    #[error(
+        "`{0}` is not a valid temporary reference (must start with `$` followed by 1-63 lowercase letters, digits, `-` or `_`, starting with a-z)"
+    )]
+    InvalidTempRef(String),
 }
 
 fn is_valid_name(text: &str) -> bool {
@@ -354,8 +368,11 @@ impl fmt::Display for Fraction {
 
 const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const ENTRY_ID_PREFIX: &str = "ent_";
+const CHANGESET_ID_PREFIX: &str = "chg_";
+const ROW_ID_PREFIX: &str = "row_";
 const ULID_LEN: usize = 26;
 const MAX_SLUG_LENGTH: usize = 200;
+const MAX_TABLE_IDENT_LEN: usize = 63;
 const ATTACHMENT_PREFIX: &str = "attachment:";
 
 fn crockford_value(byte: u8) -> Option<u8> {
@@ -845,5 +862,540 @@ mod tests {
         ] {
             assert!(AttachmentRef::new(bad).is_err(), "{bad}");
         }
+
+        let chg = ChangeSetId::from_parts(1_735_000_000_000, [0x33; 10]);
+        assert!(chg.as_str().starts_with("chg_"));
+        assert_eq!(chg.as_str().len(), 30);
+        assert_eq!(ChangeSetId::new(chg.as_str()).unwrap(), chg);
+        assert!(ChangeSetId::new("ent_01arz3ndektsv4rrffq69g5fav").is_err());
+
+        let temp = TempRef::new("$new_person_1").unwrap();
+        assert_eq!(temp.as_str(), "$new_person_1");
+        for bad in ["", "$", "$1abc", "$New", "$a b", "new_person_1"] {
+            assert!(TempRef::new(bad).is_err(), "{bad}");
+        }
+    }
+}
+
+/// Stable immutable identifier for a `ChangeSet` (`chg_<26-char-ulid>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ChangeSetId(String);
+
+impl ChangeSetId {
+    pub fn new(raw: &str) -> Result<Self, CheckedValueError> {
+        let trimmed = raw.trim();
+        let Some(ulid_part) = trimmed.strip_prefix(CHANGESET_ID_PREFIX) else {
+            return Err(CheckedValueError::InvalidChangeSetId(raw.to_owned()));
+        };
+        let Some(normalized) = normalize_ulid_26(ulid_part) else {
+            return Err(CheckedValueError::InvalidChangeSetId(raw.to_owned()));
+        };
+        Ok(Self(format!("{CHANGESET_ID_PREFIX}{normalized}")))
+    }
+
+    pub fn from_parts(timestamp_ms: u64, random: [u8; 10]) -> Self {
+        let encoded = encode_ulid_26(timestamp_ms, random);
+        Self(format!("{CHANGESET_ID_PREFIX}{encoded}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ChangeSetId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for ChangeSetId {
+    type Err = CheckedValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for ChangeSetId {
+    type Error = CheckedValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<ChangeSetId> for String {
+    fn from(id: ChangeSetId) -> Self {
+        id.0
+    }
+}
+
+impl AsRef<str> for ChangeSetId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Stable identifier for a table row (`row_<26-char-ulid>` Crockford Base32).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RowId(String);
+
+impl RowId {
+    pub fn new(raw: &str) -> Result<Self, CheckedValueError> {
+        let trimmed = raw.trim();
+        let Some(ulid_part) = trimmed.strip_prefix(ROW_ID_PREFIX) else {
+            return Err(CheckedValueError::InvalidRowId(raw.to_owned()));
+        };
+        let Some(normalized) = normalize_ulid_26(ulid_part) else {
+            return Err(CheckedValueError::InvalidRowId(raw.to_owned()));
+        };
+        Ok(Self(format!("{ROW_ID_PREFIX}{normalized}")))
+    }
+
+    pub fn from_parts(timestamp_ms: u64, random: [u8; 10]) -> Self {
+        let encoded = encode_ulid_26(timestamp_ms, random);
+        Self(format!("{ROW_ID_PREFIX}{encoded}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RowId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for RowId {
+    type Err = CheckedValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for RowId {
+    type Error = CheckedValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<RowId> for String {
+    fn from(id: RowId) -> Self {
+        id.0
+    }
+}
+
+impl AsRef<str> for RowId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Complete list of SQLite reserved keywords + SQLite special rowid aliases,
+/// sorted uppercase for binary search.
+const SQLITE_RESERVED_KEYWORDS: &[&str] = &[
+    "ABORT",
+    "ACTION",
+    "ADD",
+    "AFTER",
+    "ALL",
+    "ALTER",
+    "ALWAYS",
+    "ANALYZE",
+    "AND",
+    "AS",
+    "ASC",
+    "ATTACH",
+    "AUTOINCREMENT",
+    "BEFORE",
+    "BEGIN",
+    "BETWEEN",
+    "BY",
+    "CASCADE",
+    "CASE",
+    "CAST",
+    "CHECK",
+    "COLLATE",
+    "COLUMN",
+    "COMMIT",
+    "CONFLICT",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "CURRENT",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "DATABASE",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DEFERRED",
+    "DELETE",
+    "DESC",
+    "DETACH",
+    "DISTINCT",
+    "DO",
+    "DROP",
+    "EACH",
+    "ELSE",
+    "END",
+    "ESCAPE",
+    "EXCEPT",
+    "EXCLUDE",
+    "EXCLUSIVE",
+    "EXISTS",
+    "EXPLAIN",
+    "FAIL",
+    "FALSE",
+    "FILTER",
+    "FIRST",
+    "FOLLOWING",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "GENERATED",
+    "GLOB",
+    "GROUP",
+    "GROUPS",
+    "HAVING",
+    "IF",
+    "IGNORE",
+    "IMMEDIATE",
+    "IN",
+    "INDEX",
+    "INDEXED",
+    "INITIALLY",
+    "INNER",
+    "INSERT",
+    "INSTEAD",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "KEY",
+    "LAST",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "MATCH",
+    "MATERIALIZED",
+    "NATURAL",
+    "NO",
+    "NOT",
+    "NOTHING",
+    "NOTNULL",
+    "NULL",
+    "NULLS",
+    "OF",
+    "OFFSET",
+    "OID",
+    "ON",
+    "OR",
+    "ORDER",
+    "OTHERS",
+    "OUTER",
+    "OVER",
+    "PARTITION",
+    "PLAN",
+    "PRAGMA",
+    "PRECEDING",
+    "PRIMARY",
+    "QUERY",
+    "RAISE",
+    "RANGE",
+    "RECURSIVE",
+    "REFERENCES",
+    "REGEXP",
+    "REINDEX",
+    "RELEASE",
+    "RENAME",
+    "REPLACE",
+    "RESTRICT",
+    "RETURNING",
+    "RIGHT",
+    "ROLLBACK",
+    "ROW",
+    "ROWID",
+    "ROWS",
+    "SAVEPOINT",
+    "SELECT",
+    "SET",
+    "TABLE",
+    "TEMP",
+    "TEMPORARY",
+    "THEN",
+    "TIES",
+    "TO",
+    "TRANSACTION",
+    "TRIGGER",
+    "TRUE",
+    "UNBOUNDED",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "USING",
+    "VACUUM",
+    "VALUES",
+    "VIEW",
+    "VIRTUAL",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+    "WITHOUT",
+];
+
+pub fn is_sqlite_reserved_keyword(ident: &str) -> bool {
+    let upper = ident.to_ascii_uppercase();
+    SQLITE_RESERVED_KEYWORDS
+        .binary_search(&upper.as_str())
+        .is_ok()
+}
+
+/// Checked relational table slug (`^[a-z][a-z0-9_-]{0,62}$`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TableSlug(String);
+
+impl TableSlug {
+    pub fn new(raw: &str) -> Result<Self, CheckedValueError> {
+        let bytes = raw.as_bytes();
+        let valid = !bytes.is_empty()
+            && bytes.len() <= MAX_TABLE_IDENT_LEN
+            && bytes[0].is_ascii_lowercase()
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        if valid {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err(CheckedValueError::InvalidTableSlug(raw.to_owned()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Physical SQLite table name (`tbl_<slug_underscored>`).
+    pub fn sql_table_name(&self) -> String {
+        format!("tbl_{}", self.0.replace('-', "_"))
+    }
+
+    /// Quoted physical SQLite table name (`"tbl_<slug_underscored>"`).
+    pub fn quoted_sql_table_name(&self) -> String {
+        format!("\"{}\"", self.sql_table_name())
+    }
+}
+
+impl fmt::Display for TableSlug {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for TableSlug {
+    type Err = CheckedValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for TableSlug {
+    type Error = CheckedValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<TableSlug> for String {
+    fn from(slug: TableSlug) -> Self {
+        slug.0
+    }
+}
+
+impl AsRef<str> for TableSlug {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Checked user column name (`^[a-z][a-z0-9_]{0,62}$`, rejecting `_`-prefixed
+/// system columns and SQLite reserved keywords).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ColumnName(String);
+
+impl ColumnName {
+    pub fn new(raw: &str) -> Result<Self, CheckedValueError> {
+        if raw.is_empty() {
+            return Err(CheckedValueError::InvalidColumnName {
+                name: raw.to_owned(),
+                reason: "column name cannot be empty",
+            });
+        }
+        if raw.starts_with('_') {
+            return Err(CheckedValueError::InvalidColumnName {
+                name: raw.to_owned(),
+                reason: "`_`-prefixed names are reserved for system columns",
+            });
+        }
+        let bytes = raw.as_bytes();
+        if bytes.len() > MAX_TABLE_IDENT_LEN {
+            return Err(CheckedValueError::InvalidColumnName {
+                name: raw.to_owned(),
+                reason: "column name exceeds 63 characters",
+            });
+        }
+        if !bytes[0].is_ascii_lowercase() {
+            return Err(CheckedValueError::InvalidColumnName {
+                name: raw.to_owned(),
+                reason: "column name must start with a lowercase ASCII letter a-z",
+            });
+        }
+        if !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+        {
+            return Err(CheckedValueError::InvalidColumnName {
+                name: raw.to_owned(),
+                reason: "column name may only contain lowercase ASCII letters, digits, and `_`",
+            });
+        }
+        if is_sqlite_reserved_keyword(raw) {
+            return Err(CheckedValueError::InvalidColumnName {
+                name: raw.to_owned(),
+                reason: "SQLite reserved keyword cannot be used as a column name",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn sql_ident(&self) -> String {
+        format!("\"{}\"", self.0)
+    }
+
+    /// Auxiliary SQL column storing the currency code for a `Money` column.
+    pub fn currency_sql_col(&self) -> String {
+        format!("_curr_{}", self.0)
+    }
+
+    pub fn currency_sql_ident(&self) -> String {
+        format!("\"{}\"", self.currency_sql_col())
+    }
+}
+
+impl fmt::Display for ColumnName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for ColumnName {
+    type Err = CheckedValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for ColumnName {
+    type Error = CheckedValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<ColumnName> for String {
+    fn from(name: ColumnName) -> Self {
+        name.0
+    }
+}
+
+impl AsRef<str> for ColumnName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Symbolic intra-bundle reference (`$<lowercase-ident>`, e.g. `$new_person_1`)
+/// resolved atomically inside a single `ChangeSet` commit.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TempRef(String);
+
+impl TempRef {
+    pub fn new(raw: &str) -> Result<Self, CheckedValueError> {
+        let trimmed = raw.trim();
+        let Some(rest) = trimmed.strip_prefix('$') else {
+            return Err(CheckedValueError::InvalidTempRef(raw.to_owned()));
+        };
+        let bytes = rest.as_bytes();
+        let valid = !bytes.is_empty()
+            && bytes.len() <= MAX_TABLE_IDENT_LEN
+            && bytes[0].is_ascii_lowercase()
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        if valid {
+            Ok(Self(trimmed.to_owned()))
+        } else {
+            Err(CheckedValueError::InvalidTempRef(raw.to_owned()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TempRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for TempRef {
+    type Err = CheckedValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for TempRef {
+    type Error = CheckedValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<TempRef> for String {
+    fn from(temp_ref: TempRef) -> Self {
+        temp_ref.0
+    }
+}
+
+impl AsRef<str> for TempRef {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }

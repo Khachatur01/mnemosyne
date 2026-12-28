@@ -1,77 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
-use mnemosyne_core::{AttachmentRef, EntryId, encode_ulid_26, normalize_ulid_26};
+pub use mnemosyne_core::RowId;
+use mnemosyne_core::{AttachmentRef, EntryId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
 use crate::error::TableError;
 use crate::schema::{ColumnDef, ColumnName, ColumnType, CurrencyCode, TableSchema, TableSlug};
-
-const ROW_ID_PREFIX: &str = "row_";
-
-/// Stable identifier for a table row (`row_<26-char-ulid>` Crockford Base32).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct RowId(String);
-
-impl RowId {
-    pub fn new(raw: &str) -> Result<Self, TableError> {
-        let trimmed = raw.trim();
-        let Some(ulid_part) = trimmed.strip_prefix(ROW_ID_PREFIX) else {
-            return Err(TableError::InvalidRowId(raw.to_owned()));
-        };
-        let Some(normalized) = normalize_ulid_26(ulid_part) else {
-            return Err(TableError::InvalidRowId(raw.to_owned()));
-        };
-        Ok(Self(format!("{ROW_ID_PREFIX}{normalized}")))
-    }
-
-    pub fn from_parts(timestamp_ms: u64, random: [u8; 10]) -> Self {
-        let encoded = encode_ulid_26(timestamp_ms, random);
-        Self(format!("{ROW_ID_PREFIX}{encoded}"))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for RowId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl FromStr for RowId {
-    type Err = TableError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::new(text)
-    }
-}
-
-impl TryFrom<String> for RowId {
-    type Error = TableError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::new(&value)
-    }
-}
-
-impl From<RowId> for String {
-    fn from(id: RowId) -> Self {
-        id.0
-    }
-}
-
-impl AsRef<str> for RowId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

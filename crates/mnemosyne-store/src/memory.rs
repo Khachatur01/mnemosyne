@@ -157,6 +157,19 @@ impl MemoryStore {
         catalog: &EntryTypeCatalog,
         embedding: Option<&[f32]>,
     ) -> Result<EntryRecord, StoreError> {
+        let connection = self.connection.lock().await;
+        Self::in_transaction(&connection, async {
+            Self::create_entry_locked(&connection, new_entry, catalog, embedding).await
+        })
+        .await
+    }
+
+    pub(crate) async fn create_entry_locked(
+        connection: &Connection,
+        new_entry: NewEntry,
+        catalog: &EntryTypeCatalog,
+        embedding: Option<&[f32]>,
+    ) -> Result<EntryRecord, StoreError> {
         let type_def = require_type(catalog, &new_entry.entry_type)?.clone();
         if new_entry.status == LifecycleStatus::Inbox {
             return Err(StoreError::InvalidInput(
@@ -214,58 +227,51 @@ impl MemoryStore {
             updated_at: now,
         };
 
-        let connection = self.connection.lock().await;
-        Self::in_transaction(&connection, async {
-            if let Some(slug) = &record.slug
-                && Self::slug_in_use(&connection, slug.as_str(), None).await?
-            {
-                return Err(StoreError::AlreadyExists(format!(
-                    "entry slug `{slug}` already exists"
-                )));
-            }
+        if let Some(slug) = &record.slug
+            && Self::slug_in_use(connection, slug.as_str(), None).await?
+        {
+            return Err(StoreError::AlreadyExists(format!(
+                "entry slug `{slug}` already exists"
+            )));
+        }
 
-            Self::insert_entry_row(&connection, &record).await?;
-            if record.is_entity {
-                Self::write_entity_aliases(
-                    &connection,
+        Self::insert_entry_row(connection, &record).await?;
+        if record.is_entity {
+            Self::write_entity_aliases(
+                connection,
+                &record.entry_id,
+                &record.title,
+                &record.aliases,
+                &type_def,
+                &record.fields,
+                true,
+            )
+            .await?;
+        }
+
+        let primary_source = record.sources.first().map(String::as_str);
+        for spec in &type_def.tracked_fields {
+            if spec.track_history
+                && let Some(value) = record.fields.get(spec.name.as_str())
+                && !value.is_null()
+            {
+                Self::insert_history_row(
+                    connection,
                     &record.entry_id,
-                    &record.title,
-                    &record.aliases,
-                    &type_def,
-                    &record.fields,
-                    true,
+                    spec.name.as_str(),
+                    value,
+                    Some(&valid_from_text),
+                    None,
+                    primary_source,
+                    &now_text,
                 )
                 .await?;
             }
+        }
 
-            let primary_source = record.sources.first().map(String::as_str);
-            for spec in &type_def.tracked_fields {
-                if spec.track_history
-                    && let Some(value) = record.fields.get(spec.name.as_str())
-                    && !value.is_null()
-                {
-                    Self::insert_history_row(
-                        &connection,
-                        &record.entry_id,
-                        spec.name.as_str(),
-                        value,
-                        Some(&valid_from_text),
-                        None,
-                        primary_source,
-                        &now_text,
-                    )
-                    .await?;
-                }
-            }
-
-            Self::rebuild_entry_links_from_body(&connection, &record.entry_id, &record.body)
-                .await?;
-            Self::write_entry_terms(&connection, &record.entry_id, &term_frequencies).await?;
-            Self::replace_entry_embedding(&connection, &record.entry_id, embedding).await?;
-            Ok(())
-        })
-        .await?;
-
+        Self::rebuild_entry_links_from_body(connection, &record.entry_id, &record.body).await?;
+        Self::write_entry_terms(connection, &record.entry_id, &term_frequencies).await?;
+        Self::replace_entry_embedding(connection, &record.entry_id, embedding).await?;
         Ok(record)
     }
 
@@ -371,6 +377,20 @@ impl MemoryStore {
         catalog: &EntryTypeCatalog,
         embedding: Option<&[f32]>,
     ) -> Result<EntryRecord, StoreError> {
+        let connection = self.connection.lock().await;
+        Self::in_transaction(&connection, async {
+            Self::update_entry_locked(&connection, entry_id, update, catalog, embedding).await
+        })
+        .await
+    }
+
+    pub(crate) async fn update_entry_locked(
+        connection: &Connection,
+        entry_id: &EntryId,
+        update: EntryUpdate,
+        catalog: &EntryTypeCatalog,
+        embedding: Option<&[f32]>,
+    ) -> Result<EntryRecord, StoreError> {
         if let Some(ref entry_type) = update.entry_type {
             require_type(catalog, entry_type)?;
         }
@@ -385,147 +405,140 @@ impl MemoryStore {
         let effective_date = update.valid_from.unwrap_or_else(|| now.date_naive());
         let effective_date_text = effective_date.format("%Y-%m-%d").to_string();
 
-        let connection = self.connection.lock().await;
-        let updated = Self::in_transaction(&connection, async {
-            let current = Self::fetch_entry_locked(&connection, entry_id).await?;
-            let next_status = match update.status {
-                Some(wanted) if wanted == current.status => current.status,
-                Some(wanted) => current.status.transition(wanted)?,
-                None => current.status,
-            };
+        let current = Self::fetch_entry_locked(connection, entry_id).await?;
+        let next_status = match update.status {
+            Some(wanted) if wanted == current.status => current.status,
+            Some(wanted) => current.status.transition(wanted)?,
+            None => current.status,
+        };
 
-            let next_entry_type = update
-                .entry_type
-                .clone()
-                .unwrap_or_else(|| current.entry_type.clone());
-            let type_def = require_type(catalog, &next_entry_type)?.clone();
+        let next_entry_type = update
+            .entry_type
+            .clone()
+            .unwrap_or_else(|| current.entry_type.clone());
+        let type_def = require_type(catalog, &next_entry_type)?.clone();
 
-            let mut next_slug = current.slug.clone();
-            if let Some(slug_patch) = update.slug {
-                slug_patch.apply(&mut next_slug);
+        let mut next_slug = current.slug.clone();
+        if let Some(slug_patch) = update.slug {
+            slug_patch.apply(&mut next_slug);
+        }
+        if let Some(ref slug) = next_slug
+            && Self::slug_in_use(connection, slug.as_str(), Some(entry_id)).await?
+        {
+            return Err(StoreError::AlreadyExists(format!(
+                "entry slug `{slug}` already exists"
+            )));
+        }
+
+        let mut next_author = current.author.clone();
+        if let Some(author_patch) = update.author {
+            match author_patch {
+                crate::model::FieldPatch::Set(line) => next_author = Some(line.to_string()),
+                crate::model::FieldPatch::Clear => next_author = None,
             }
-            if let Some(ref slug) = next_slug
-                && Self::slug_in_use(&connection, slug.as_str(), Some(entry_id)).await?
-            {
-                return Err(StoreError::AlreadyExists(format!(
-                    "entry slug `{slug}` already exists"
-                )));
-            }
+        }
 
-            let mut next_author = current.author.clone();
-            if let Some(author_patch) = update.author {
-                match author_patch {
-                    crate::model::FieldPatch::Set(line) => next_author = Some(line.to_string()),
-                    crate::model::FieldPatch::Clear => next_author = None,
+        let mut next_stale_after = current.stale_after;
+        if let Some(stale_patch) = update.stale_after {
+            stale_patch.apply(&mut next_stale_after);
+        }
+
+        let mut next_fields = current.fields.clone();
+        for (field_name, field_value) in update.fields {
+            match field_value {
+                Some(value) if !value.is_null() => {
+                    next_fields.insert(field_name.to_string(), value);
+                }
+                _ => {
+                    next_fields.remove(field_name.as_str());
                 }
             }
+        }
 
-            let mut next_stale_after = current.stale_after;
-            if let Some(stale_patch) = update.stale_after {
-                stale_patch.apply(&mut next_stale_after);
+        let next_sources = match update.sources {
+            Some(sources) => sources.into_iter().map(String::from).collect(),
+            None => current.sources.clone(),
+        };
+        let replace_explicit_aliases = update.aliases.is_some();
+        let next_aliases = match update.aliases {
+            Some(aliases) => {
+                dedup_normalized_aliases(aliases.iter().map(EntityAlias::normalized).collect())
             }
+            None => current.aliases.clone(),
+        };
+        let next_title = update
+            .title
+            .map(String::from)
+            .unwrap_or_else(|| current.title.clone());
+        let next_body = update.body.unwrap_or_else(|| current.body.clone());
 
-            let mut next_fields = current.fields.clone();
-            for (field_name, field_value) in update.fields {
-                match field_value {
-                    Some(value) if !value.is_null() => {
-                        next_fields.insert(field_name.to_string(), value);
-                    }
-                    _ => {
-                        next_fields.remove(field_name.as_str());
-                    }
-                }
-            }
+        let (token_count, term_frequencies) = weighted_term_frequencies(
+            &next_title,
+            type_def.name.as_str(),
+            &next_aliases,
+            &next_fields,
+            &next_body,
+        );
 
-            let next_sources = match update.sources {
-                Some(sources) => sources.into_iter().map(String::from).collect(),
-                None => current.sources.clone(),
-            };
-            let replace_explicit_aliases = update.aliases.is_some();
-            let next_aliases = match update.aliases {
-                Some(aliases) => {
-                    dedup_normalized_aliases(aliases.iter().map(EntityAlias::normalized).collect())
-                }
-                None => current.aliases.clone(),
-            };
-            let next_title = update
-                .title
-                .map(String::from)
-                .unwrap_or_else(|| current.title.clone());
-            let next_body = update.body.unwrap_or_else(|| current.body.clone());
+        let updated = EntryRecord {
+            entry_id: current.entry_id.clone(),
+            slug: next_slug,
+            entry_type: next_entry_type,
+            is_entity: type_def.identifiable,
+            title: next_title,
+            status: next_status,
+            sensitive: update.sensitive.unwrap_or(current.sensitive),
+            attribution: update.attribution.unwrap_or(current.attribution),
+            author: next_author,
+            stale_after: next_stale_after,
+            fields: next_fields,
+            sources: next_sources,
+            aliases: next_aliases,
+            body: next_body,
+            token_count,
+            merged_into: current.merged_into.clone(),
+            created_at: current.created_at,
+            updated_at: now,
+        };
 
-            let (token_count, term_frequencies) = weighted_term_frequencies(
-                &next_title,
-                type_def.name.as_str(),
-                &next_aliases,
-                &next_fields,
-                &next_body,
-            );
+        Self::update_entry_row(connection, &updated).await?;
 
-            let updated = EntryRecord {
-                entry_id: current.entry_id.clone(),
-                slug: next_slug,
-                entry_type: next_entry_type,
-                is_entity: type_def.identifiable,
-                title: next_title,
-                status: next_status,
-                sensitive: update.sensitive.unwrap_or(current.sensitive),
-                attribution: update.attribution.unwrap_or(current.attribution),
-                author: next_author,
-                stale_after: next_stale_after,
-                fields: next_fields,
-                sources: next_sources,
-                aliases: next_aliases,
-                body: next_body,
-                token_count,
-                merged_into: current.merged_into.clone(),
-                created_at: current.created_at,
-                updated_at: now,
-            };
-
-            Self::update_entry_row(&connection, &updated).await?;
-
-            if updated.is_entity {
-                Self::write_entity_aliases(
-                    &connection,
-                    &updated.entry_id,
-                    &updated.title,
-                    &updated.aliases,
-                    &type_def,
-                    &updated.fields,
-                    replace_explicit_aliases,
-                )
-                .await?;
-            } else {
-                connection
-                    .execute(
-                        "DELETE FROM entity_aliases WHERE entry_id = ?1",
-                        [Value::Text(updated.entry_id.as_str().to_owned())],
-                    )
-                    .await?;
-            }
-
-            let primary_source = updated.sources.first().map(String::as_str);
-            Self::sync_tracked_field_history(
-                &connection,
+        if updated.is_entity {
+            Self::write_entity_aliases(
+                connection,
                 &updated.entry_id,
+                &updated.title,
+                &updated.aliases,
                 &type_def,
-                &current.fields,
                 &updated.fields,
-                &effective_date_text,
-                primary_source,
-                &now_text,
+                replace_explicit_aliases,
             )
             .await?;
-
-            Self::rebuild_entry_links_from_body(&connection, &updated.entry_id, &updated.body)
+        } else {
+            connection
+                .execute(
+                    "DELETE FROM entity_aliases WHERE entry_id = ?1",
+                    [Value::Text(updated.entry_id.as_str().to_owned())],
+                )
                 .await?;
-            Self::write_entry_terms(&connection, &updated.entry_id, &term_frequencies).await?;
-            Self::replace_entry_embedding(&connection, &updated.entry_id, embedding).await?;
-            Ok(updated)
-        })
+        }
+
+        let primary_source = updated.sources.first().map(String::as_str);
+        Self::sync_tracked_field_history(
+            connection,
+            &updated.entry_id,
+            &type_def,
+            &current.fields,
+            &updated.fields,
+            &effective_date_text,
+            primary_source,
+            &now_text,
+        )
         .await?;
 
+        Self::rebuild_entry_links_from_body(connection, &updated.entry_id, &updated.body).await?;
+        Self::write_entry_terms(connection, &updated.entry_id, &term_frequencies).await?;
+        Self::replace_entry_embedding(connection, &updated.entry_id, embedding).await?;
         Ok(updated)
     }
 
@@ -610,16 +623,33 @@ impl MemoryStore {
         query: &str,
         entry_type: Option<&EntryTypeName>,
     ) -> Result<ResolveEntityOutcome, StoreError> {
+        self.resolve_entity_with_hints(query, entry_type, &[]).await
+    }
+
+    pub async fn resolve_entity_with_hints(
+        &self,
+        query: &str,
+        entry_type: Option<&EntryTypeName>,
+        context_hints: &[String],
+    ) -> Result<ResolveEntityOutcome, StoreError> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(ResolveEntityOutcome::NotFound);
         }
 
         let connection = self.connection.lock().await;
+        Self::resolve_entity_locked(&connection, trimmed, entry_type, context_hints).await
+    }
 
+    pub(crate) async fn resolve_entity_locked(
+        connection: &Connection,
+        trimmed: &str,
+        entry_type: Option<&EntryTypeName>,
+        context_hints: &[String],
+    ) -> Result<ResolveEntityOutcome, StoreError> {
         // Direct ID lookup when query is an `ent_<ulid>`.
         if let Ok(direct_id) = EntryId::new(trimmed) {
-            if let Ok(record) = Self::fetch_entry_locked(&connection, &direct_id).await
+            if let Ok(record) = Self::fetch_entry_locked(connection, &direct_id).await
                 && record.is_entity
                 && record.status != LifecycleStatus::Archived
                 && entry_type.is_none_or(|wanted| &record.entry_type == wanted)
@@ -736,9 +766,8 @@ impl MemoryStore {
             });
         }
         if exact_matches.len() > 1 {
-            return Ok(ResolveEntityOutcome::Ambiguous {
-                candidates: exact_matches,
-            });
+            return Self::disambiguate_with_hints_locked(connection, exact_matches, context_hints)
+                .await;
         }
 
         // Tier 2: composite token match across title + aliases + match_key fields + slug.
@@ -758,13 +787,188 @@ impl MemoryStore {
                 });
             }
             if token_matches.len() > 1 {
-                return Ok(ResolveEntityOutcome::Ambiguous {
-                    candidates: token_matches,
-                });
+                return Self::disambiguate_with_hints_locked(
+                    connection,
+                    token_matches,
+                    context_hints,
+                )
+                .await;
             }
         }
 
         Ok(ResolveEntityOutcome::NotFound)
+    }
+
+    async fn disambiguate_with_hints_locked(
+        connection: &Connection,
+        candidates: Vec<EntityCandidate>,
+        context_hints: &[String],
+    ) -> Result<ResolveEntityOutcome, StoreError> {
+        let parsed_hints: Vec<Vec<String>> = context_hints
+            .iter()
+            .map(|hint| alpha_tokens(hint))
+            .filter(|tokens| !tokens.is_empty())
+            .collect();
+        if parsed_hints.is_empty() || candidates.len() <= 1 {
+            return Ok(ResolveEntityOutcome::Ambiguous { candidates });
+        }
+
+        let mut scored: Vec<(usize, EntityCandidate)> = Vec::with_capacity(candidates.len());
+        let mut max_score = 0usize;
+        for candidate in candidates {
+            let context_tokens =
+                Self::collect_candidate_context_tokens_locked(connection, &candidate).await?;
+            let score = parsed_hints
+                .iter()
+                .filter(|hint_tokens| {
+                    hint_tokens
+                        .iter()
+                        .all(|token| context_tokens.contains(token))
+                })
+                .count();
+            if score > max_score {
+                max_score = score;
+            }
+            scored.push((score, candidate));
+        }
+
+        if max_score == 0 {
+            return Ok(ResolveEntityOutcome::Ambiguous {
+                candidates: scored.into_iter().map(|(_, candidate)| candidate).collect(),
+            });
+        }
+
+        let mut winners: Vec<EntityCandidate> = scored
+            .into_iter()
+            .filter(|(score, _)| *score == max_score)
+            .map(|(_, candidate)| candidate)
+            .collect();
+        if winners.len() == 1 {
+            Ok(ResolveEntityOutcome::Exact {
+                entity: winners.remove(0),
+            })
+        } else {
+            Ok(ResolveEntityOutcome::Ambiguous {
+                candidates: winners,
+            })
+        }
+    }
+
+    async fn collect_candidate_context_tokens_locked(
+        connection: &Connection,
+        candidate: &EntityCandidate,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let mut tokens: BTreeSet<String> = BTreeSet::new();
+        tokens.extend(alpha_tokens(&candidate.title));
+        if let Some(ref slug) = candidate.slug {
+            tokens.extend(alpha_tokens(slug.as_str()));
+        }
+        for alias in &candidate.aliases {
+            tokens.extend(alpha_tokens(alias));
+        }
+        for value in candidate.fields.values() {
+            for text in match_values_from_json(value) {
+                tokens.extend(alpha_tokens(&text));
+            }
+        }
+
+        // Candidate body and linked entities via `entry_links`.
+        if let Ok(entry) = Self::fetch_entry_locked(connection, &candidate.entry_id).await {
+            tokens.extend(alpha_tokens(&entry.body));
+        }
+        let mut linked_rows = connection
+            .query(
+                "SELECT e.entry_id, e.title
+                 FROM entry_links l
+                 JOIN entries e ON (e.entry_id = l.target_id OR e.entry_id = l.source_id)
+                 WHERE (l.source_id = ?1 OR l.target_id = ?1)
+                   AND e.entry_id != ?1
+                   AND e.status != 'archived'",
+                [Value::Text(candidate.entry_id.as_str().to_owned())],
+            )
+            .await?;
+        let mut linked_ids = Vec::new();
+        while let Some(row) = linked_rows.next().await? {
+            linked_ids.push(row.get::<String>(0)?);
+            tokens.extend(alpha_tokens(&row.get::<String>(1)?));
+        }
+        drop(linked_rows);
+
+        // Sibling entities sharing active relational table rows (`table_refs`, e.g. `org-memberships`).
+        let mut sibling_rows = connection
+            .query(
+                "SELECT DISTINCT e.entry_id, e.title, e.fields_json
+                 FROM table_refs r1
+                 JOIN table_refs r2
+                   ON r2.source_table = r1.source_table
+                  AND r2.source_row_id = r1.source_row_id
+                 JOIN entries e ON e.entry_id = r2.target_id
+                 WHERE r1.target_kind = 'entity'
+                   AND r1.target_id = ?1
+                   AND r1.source_status = 'active'
+                   AND r2.target_kind = 'entity'
+                   AND r2.target_id != ?1
+                   AND r2.source_status = 'active'
+                   AND e.status != 'archived'",
+                [Value::Text(candidate.entry_id.as_str().to_owned())],
+            )
+            .await?;
+        while let Some(row) = sibling_rows.next().await? {
+            linked_ids.push(row.get::<String>(0)?);
+            tokens.extend(alpha_tokens(&row.get::<String>(1)?));
+            if let Ok(fields) =
+                serde_json::from_str::<BTreeMap<String, JsonValue>>(&row.get::<String>(2)?)
+            {
+                for val in fields.values() {
+                    for text in match_values_from_json(val) {
+                        tokens.extend(alpha_tokens(&text));
+                    }
+                }
+            }
+        }
+        drop(sibling_rows);
+
+        for linked_id in linked_ids {
+            let mut alias_rows = connection
+                .query(
+                    "SELECT alias_normalized FROM entity_aliases WHERE entry_id = ?1",
+                    [Value::Text(linked_id)],
+                )
+                .await?;
+            while let Some(row) = alias_rows.next().await? {
+                tokens.extend(alpha_tokens(&row.get::<String>(0)?));
+            }
+        }
+
+        Ok(tokens)
+    }
+
+    /// Scans `text` for active identifiable entity titles/aliases (length >= 2)
+    /// that could serve as context hints when disambiguating ambiguous mentions.
+    pub async fn extract_known_entity_hints(&self, text: &str) -> Result<Vec<String>, StoreError> {
+        let text_tokens: BTreeSet<String> = alpha_tokens(text).into_iter().collect();
+        if text_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT title FROM entries WHERE is_entity = 1 AND status != 'archived'",
+                (),
+            )
+            .await?;
+        let mut hints = BTreeSet::new();
+        while let Some(row) = rows.next().await? {
+            let title: String = row.get(0)?;
+            let title_tokens = alpha_tokens(&title);
+            if !title_tokens.is_empty()
+                && title_tokens.iter().any(|t| t.chars().count() >= 2)
+                && title_tokens.iter().all(|t| text_tokens.contains(t))
+            {
+                hints.insert(title);
+            }
+        }
+        Ok(hints.into_iter().collect())
     }
 
     pub async fn entity_history(
@@ -1612,7 +1816,7 @@ impl MemoryStore {
         Ok(rows.next().await?.is_some())
     }
 
-    async fn insert_entry_row(
+    pub(crate) async fn insert_entry_row(
         connection: &Connection,
         record: &EntryRecord,
     ) -> Result<(), StoreError> {
@@ -1655,7 +1859,7 @@ impl MemoryStore {
         Ok(())
     }
 
-    async fn update_entry_row(
+    pub(crate) async fn update_entry_row(
         connection: &Connection,
         record: &EntryRecord,
     ) -> Result<(), StoreError> {

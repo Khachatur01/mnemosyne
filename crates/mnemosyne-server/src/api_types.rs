@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use mnemosyne_core::{
-    AttachmentRef, ChannelName, ClaimAttribution, EntityAlias, EntryId, EntrySlug, EntryType,
-    EntryTypeName, FieldName, LifecycleStatus, Line, Text,
+    AttachmentRef, ChangeOp, ChangeSet, ChangeSetStatus, ChannelName, ClaimAttribution,
+    ClarificationResponse, EntityAlias, EntryId, EntrySlug, EntryType, EntryTypeName, FieldName,
+    LifecycleStatus, Line, Text,
 };
 use mnemosyne_ingest::{IngestReport, SourceFormat};
 use mnemosyne_notify::{
@@ -1162,4 +1163,102 @@ impl From<AttachmentMeta> for AttachmentUploadResponse {
             created_at: meta.created_at,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Capture & Atomic ChangeSets (M3)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureRequest {
+    pub source_kind: Line,
+    pub source_reference: Line,
+    #[serde(default)]
+    pub format: SourceFormat,
+    pub content: Text,
+    #[serde(default)]
+    pub attachment_refs: Vec<AttachmentRef>,
+    #[serde(default)]
+    pub captured_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub owner_names: Vec<Line>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListChangeSetsQuery {
+    #[serde(default)]
+    pub status: Option<ChangeSetStatus>,
+    #[serde(default)]
+    pub limit: Option<PageSize>,
+    #[serde(default)]
+    pub offset: Option<PageOffset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListChangeSetsResponse {
+    pub changesets: Vec<ChangeSet>,
+    pub page: PageInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "ResolveChangeSetFields", into = "ResolveChangeSetFields")]
+pub struct ResolveChangeSetRequest {
+    answers: Vec<ClarificationResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveChangeSetFields {
+    pub answers: Vec<ClarificationResponse>,
+}
+
+impl TryFrom<ResolveChangeSetFields> for ResolveChangeSetRequest {
+    type Error = String;
+
+    fn try_from(fields: ResolveChangeSetFields) -> Result<Self, Self::Error> {
+        if fields.answers.is_empty() {
+            return Err("`answers` must contain at least one clarification answer".to_owned());
+        }
+        let mut seen = BTreeSet::new();
+        for item in &fields.answers {
+            if !seen.insert(item.question_id.as_str()) {
+                return Err(format!(
+                    "duplicate answer for question `{}`",
+                    item.question_id
+                ));
+            }
+        }
+        Ok(Self {
+            answers: fields.answers,
+        })
+    }
+}
+
+impl From<ResolveChangeSetRequest> for ResolveChangeSetFields {
+    fn from(request: ResolveChangeSetRequest) -> Self {
+        Self {
+            answers: request.answers,
+        }
+    }
+}
+
+impl ResolveChangeSetRequest {
+    pub fn into_answers(self) -> Vec<ClarificationResponse> {
+        self.answers
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitChangeSetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_operations: Option<Vec<ChangeOp>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RejectChangeSetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Line>,
 }

@@ -1,14 +1,22 @@
 //! Domain types for the memory service. No I/O lives here.
 
+mod changeset;
 mod checked;
 mod claim;
 mod entry_types;
 mod lifecycle;
 
+pub use changeset::{
+    ChangeOp, ChangeSet, ChangeSetStatus, ClarificationAnswer, ClarificationKind,
+    ClarificationOption, ClarificationQuestion, ClarificationResponse, EntityTarget,
+    EntryAliasSnapshot, EntryEmbeddingSnapshot, EntryLinkSnapshot, EntrySnapshot,
+    EntryTermSnapshot, FieldHistorySnapshot, RowSnapshot, RowTarget, UndoLog, UndoRecord,
+};
 pub use checked::{
-    AttachmentRef, ChannelName, CheckedValueError, EmailAddress, EntityAlias, EntryId, EntrySlug,
-    EntryTypeName, FieldName, FolderName, Fraction, HttpUrl, Line, ProviderName, Text,
-    encode_ulid_26, normalize_alias, normalize_ulid_26,
+    AttachmentRef, ChangeSetId, ChannelName, CheckedValueError, ColumnName, EmailAddress,
+    EntityAlias, EntryId, EntrySlug, EntryTypeName, FieldName, FolderName, Fraction, HttpUrl, Line,
+    ProviderName, RowId, TableSlug, TempRef, Text, encode_ulid_26, is_sqlite_reserved_keyword,
+    normalize_alias, normalize_ulid_26,
 };
 pub use claim::{ClaimAttribution, UnknownClaimAttribution};
 pub use entry_types::{

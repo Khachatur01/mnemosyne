@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use mnemosyne_core::{EntryId, ProviderName};
+use mnemosyne_core::{ChangeSet, ChangeSetId, EntryId, ProviderName};
 use mnemosyne_store::ResolveEntityOutcome;
 use mnemosyne_tables::{QuerySpec, RowId, TableSlug};
 use serde::de::DeserializeOwned;
@@ -18,15 +18,16 @@ use crate::admin::{
 };
 use crate::api_types::{
     AlterTableRequest, ArchiveRowQuery, ArchiveRowResponse, AttachmentParams,
-    AttachmentUploadResponse, ConverseRequest, ConverseResponse, CreateEntryRequest,
-    CreateTableRequest, DeleteEntryQuery, DeleteEntryResponse, EntityDossierResponse,
-    EntityHistoryQuery, EntityHistoryResponse, EntryView, IngestJobView, IngestJobsQuery,
-    IngestJobsResponse, IngestRequest, InsertRowRequest, ListRemindersResponse, ListTablesQuery,
+    AttachmentUploadResponse, CaptureRequest, CommitChangeSetRequest, ConverseRequest,
+    ConverseResponse, CreateEntryRequest, CreateTableRequest, DeleteEntryQuery,
+    DeleteEntryResponse, EntityDossierResponse, EntityHistoryQuery, EntityHistoryResponse,
+    EntryView, IngestJobView, IngestJobsQuery, IngestJobsResponse, IngestRequest, InsertRowRequest,
+    ListChangeSetsQuery, ListChangeSetsResponse, ListRemindersResponse, ListTablesQuery,
     ListTablesResponse, MergeEntitiesRequest, MergeEntitiesResponse, NotificationPreferenceUpdate,
-    NotificationPreferenceView, RemindersQueryParams, ResolveEntityQuery, SearchRequest,
-    SearchResponse, SessionView, SetReminderRequest, SetReminderView, SnoozeRequest,
-    TableQueryResponse, TableRowView, TableView, UpcomingQuery, UpcomingRemindersResponse,
-    UpdateEntryRequest, UpdateRowRequest,
+    NotificationPreferenceView, RejectChangeSetRequest, RemindersQueryParams,
+    ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest, SearchResponse, SessionView,
+    SetReminderRequest, SetReminderView, SnoozeRequest, TableQueryResponse, TableRowView,
+    TableView, UpcomingQuery, UpcomingRemindersResponse, UpdateEntryRequest, UpdateRowRequest,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphOptions, GraphView};
@@ -144,6 +145,25 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
         .route(
             "/v1/ingest/jobs/{job_id}",
             get(handle_ingest_job).delete(handle_cancel_ingest_job),
+        )
+        .route("/v1/capture", post(handle_capture))
+        .route("/v1/changesets", get(handle_list_changesets))
+        .route("/v1/changesets/{changeset_id}", get(handle_get_changeset))
+        .route(
+            "/v1/changesets/{changeset_id}/resolve",
+            post(handle_resolve_changeset),
+        )
+        .route(
+            "/v1/changesets/{changeset_id}/commit",
+            post(handle_commit_changeset),
+        )
+        .route(
+            "/v1/changesets/{changeset_id}/reject",
+            post(handle_reject_changeset),
+        )
+        .route(
+            "/v1/changesets/{changeset_id}/revert",
+            post(handle_revert_changeset),
         )
         .route("/v1/graph", get(handle_graph))
         .route(
@@ -638,4 +658,100 @@ async fn handle_get_attachment(
     let token = extract_bearer_token(&headers);
     let (bytes, meta) = service.get_attachment(token, &sha256).await?;
     Ok((StatusCode::OK, [(header::CONTENT_TYPE, meta.mime)], bytes))
+}
+
+async fn handle_capture(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<CaptureRequest>,
+) -> Result<(StatusCode, Json<ChangeSet>), ServerError> {
+    let token = extract_bearer_token(&headers);
+    let changeset = service.capture(token, request).await?;
+    Ok((StatusCode::CREATED, Json(changeset)))
+}
+
+async fn handle_list_changesets(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiQuery(query): ApiQuery<ListChangeSetsQuery>,
+) -> Result<Json<ListChangeSetsResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.list_changesets(token, query).await?))
+}
+
+async fn handle_get_changeset(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_changeset_id): Path<String>,
+) -> Result<Json<ChangeSet>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let changeset_id = ChangeSetId::new(&raw_changeset_id)?;
+    Ok(Json(service.get_changeset(token, &changeset_id).await?))
+}
+
+async fn handle_resolve_changeset(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_changeset_id): Path<String>,
+    ApiJson(request): ApiJson<ResolveChangeSetRequest>,
+) -> Result<Json<ChangeSet>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let changeset_id = ChangeSetId::new(&raw_changeset_id)?;
+    Ok(Json(
+        service
+            .resolve_changeset(token, &changeset_id, request)
+            .await?,
+    ))
+}
+
+async fn handle_commit_changeset(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_changeset_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<ChangeSet>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let changeset_id = ChangeSetId::new(&raw_changeset_id)?;
+    let request: CommitChangeSetRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        CommitChangeSetRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| ServerError::BadRequest(format!("invalid request body: {error}")))?
+    };
+    Ok(Json(
+        service
+            .commit_changeset(token, &changeset_id, request)
+            .await?,
+    ))
+}
+
+async fn handle_reject_changeset(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_changeset_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<ChangeSet>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let changeset_id = ChangeSetId::new(&raw_changeset_id)?;
+    let request: RejectChangeSetRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        RejectChangeSetRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| ServerError::BadRequest(format!("invalid request body: {error}")))?
+    };
+    Ok(Json(
+        service
+            .reject_changeset(token, &changeset_id, request)
+            .await?,
+    ))
+}
+
+async fn handle_revert_changeset(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_changeset_id): Path<String>,
+) -> Result<Json<ChangeSet>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let changeset_id = ChangeSetId::new(&raw_changeset_id)?;
+    Ok(Json(service.revert_changeset(token, &changeset_id).await?))
 }

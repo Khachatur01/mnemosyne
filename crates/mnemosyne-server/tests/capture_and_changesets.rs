@@ -1,0 +1,836 @@
+use std::sync::Arc;
+
+use mnemosyne_llm::{ChatModel, ModelRouter, ScriptedChatModel};
+use mnemosyne_server::{MnemosyneService, ServerConfig, build_router};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+const OWNER_TOKEN: &str = "mnem_owner_secret_for_m3_tests";
+
+struct RunningServer {
+    base_url: String,
+    _temp_dir: tempfile::TempDir,
+}
+
+async fn start_server_with_chat(chat: Arc<ScriptedChatModel>) -> RunningServer {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let state = temp_dir.path().join("state");
+    let mut config = ServerConfig::in_state_dir(&state);
+    config.raw_archive_path = Some(state.join("raw"));
+    config.owner_token = Some(OWNER_TOKEN.to_owned());
+
+    let chat_dyn: Arc<dyn ChatModel> = chat;
+    let router_models = ModelRouter::default().with_chat_model(chat_dyn);
+    let service = Arc::new(
+        MnemosyneService::from_config_with_models(&config, router_models)
+            .await
+            .unwrap(),
+    );
+    let router = build_router(service);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    RunningServer {
+        base_url: format!("http://{addr}"),
+        _temp_dir: temp_dir,
+    }
+}
+
+async fn seed_two_arams_and_tables(http: &Client, base: &str) -> (String, String) {
+    let aram_atg: Value = http
+        .post(format!("{base}/v1/entries"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "entry_type": "person",
+            "title": "Aram Grigoryan",
+            "aliases": ["Aram"],
+            "fields": { "role": "CTO" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let aram_atg_id = aram_atg["entry_id"].as_str().unwrap().to_owned();
+
+    let aram_elec: Value = http
+        .post(format!("{base}/v1/entries"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "entry_type": "person",
+            "title": "Aram Petrosyan",
+            "aliases": ["Aram"],
+            "fields": { "role": "Electrician" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let aram_elec_id = aram_elec["entry_id"].as_str().unwrap().to_owned();
+
+    let atg: Value = http
+        .post(format!("{base}/v1/entries"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({ "entry_type": "organization", "title": "ATG" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let atg_id = atg["entry_id"].as_str().unwrap().to_owned();
+
+    for schema in [
+        json!({
+            "slug": "org-memberships",
+            "title": "Org Memberships",
+            "columns": [
+                { "name": "person_id", "column_type": { "kind": "entity_ref", "target_types": ["person"] }, "required": true },
+                { "name": "org_id", "column_type": { "kind": "entity_ref", "target_types": ["organization"] }, "required": true },
+                { "name": "role", "column_type": { "kind": "text" }, "required": true }
+            ]
+        }),
+        json!({
+            "slug": "salary-history",
+            "title": "Salary History",
+            "sensitive": true,
+            "review_policy": "pending_review",
+            "columns": [
+                { "name": "person_id", "column_type": { "kind": "entity_ref", "target_types": ["person"] }, "required": true },
+                { "name": "amount", "column_type": { "kind": "money", "default_currency": "USD" }, "required": true },
+                { "name": "valid_from", "column_type": { "kind": "date" }, "required": true }
+            ]
+        }),
+        json!({
+            "slug": "renovation-payments",
+            "title": "Renovation Payments",
+            "review_policy": "auto_apply",
+            "columns": [
+                { "name": "vendor", "column_type": { "kind": "text" }, "required": true },
+                { "name": "amount", "column_type": { "kind": "money", "default_currency": "USD" }, "required": true },
+                { "name": "paid_on", "column_type": { "kind": "date" }, "required": true }
+            ]
+        }),
+    ] {
+        let resp = http
+            .post(format!("{base}/v1/tables"))
+            .bearer_auth(OWNER_TOKEN)
+            .json(&schema)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "schema={schema}");
+    }
+
+    let mem_resp = http
+        .post(format!("{base}/v1/tables/org-memberships/rows"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "cells": {
+                "person_id": aram_atg_id,
+                "org_id": atg_id,
+                "role": "CTO"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mem_resp.status(), StatusCode::CREATED);
+
+    (aram_atg_id, aram_elec_id)
+}
+
+async fn mcp_call(http: &Client, base: &str, id: i64, name: &str, arguments: Value) -> Value {
+    let reply = http
+        .post(format!("{base}/mcp"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body: Value = reply.json().await.unwrap();
+    assert!(body.get("error").is_none(), "`{name}` failed: {body}");
+    body["result"]["structuredContent"].clone()
+}
+
+#[tokio::test]
+async fn m3_disambiguation_with_context_and_clarification_resolve_commit() {
+    // Response 1: capture WITH "ATG" context.
+    let with_atg_llm = json!({
+        "summary": "Aram (ATG) raise to $120k",
+        "operations": [
+            {
+                "op": "insert_row",
+                "table": "salary-history",
+                "cells": {
+                    "person_id": "Aram",
+                    "amount": 120000,
+                    "valid_from": "2026-01-01"
+                },
+                "context_hints": ["ATG"],
+                "quotes": ["Aram at ATG got a raise to $120k effective 2026-01-01"]
+            },
+            {
+                "op": "create_note",
+                "entry_type": "decision",
+                "title": "Aram promotion comp",
+                "body": "Raised [[Aram]] salary to $120k at ATG.",
+                "entity_mentions": [{
+                    "mention": "Aram",
+                    "expected_type": "person",
+                    "context_hints": ["ATG"]
+                }],
+                "quotes": ["Aram at ATG got a raise to $120k effective 2026-01-01"]
+            }
+        ]
+    })
+    .to_string();
+
+    // Response 2: capture WITHOUT "ATG" context -> ambiguous!
+    let without_atg_llm = json!({
+        "summary": "Aram bonus $5k",
+        "operations": [
+            {
+                "op": "insert_row",
+                "table": "salary-history",
+                "cells": {
+                    "person_id": "Aram",
+                    "amount": 5000,
+                    "valid_from": "2026-06-01"
+                },
+                "quotes": ["Aram got a $5k bonus on 2026-06-01"]
+            },
+            {
+                "op": "create_note",
+                "entry_type": "event",
+                "title": "Aram Q2 bonus",
+                "body": "Paid [[Aram]] a $5k bonus.",
+                "entity_mentions": ["Aram"],
+                "quotes": ["Aram got a $5k bonus on 2026-06-01"]
+            }
+        ]
+    })
+    .to_string();
+
+    let chat = Arc::new(ScriptedChatModel::new(
+        "scripted/capture",
+        [with_atg_llm, without_atg_llm],
+    ));
+    let server = start_server_with_chat(chat).await;
+    let http = Client::new();
+    let base = &server.base_url;
+    let (aram_atg_id, aram_elec_id) = seed_two_arams_and_tables(&http, base).await;
+
+    // 1. Capture WITH "ATG" resolves unambiguously to Aram #1 and bundles InsertRow + CreateNote.
+    let cap_with_atg = http
+        .post(format!("{base}/v1/capture"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "cli",
+            "source_reference": "msg-1",
+            "content": "Aram at ATG got a raise to $120k effective 2026-01-01"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_with_atg.status(), StatusCode::CREATED);
+    let cs1: Value = cap_with_atg.json().await.unwrap();
+    assert_eq!(cs1["status"], "pending_review");
+    assert!(cs1["clarifications"].as_array().unwrap().is_empty());
+    assert_eq!(cs1["operations"][0]["cells"]["person_id"], aram_atg_id);
+    assert_eq!(cs1["operations"][1]["links"], json!([aram_atg_id]));
+    let cs1_id = cs1["id"].as_str().unwrap().to_owned();
+
+    // Commit changeset 1 atomically.
+    let committed_1: Value = http
+        .post(format!("{base}/v1/changesets/{cs1_id}/commit"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(committed_1["status"], "applied");
+
+    let dossier_1: Value = http
+        .get(format!("{base}/v1/entities/{aram_atg_id}/dossier"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dossier_1["backlinked_notes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        dossier_1["table_slices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["table"]["slug"] == "salary-history")
+            .unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Capture WITHOUT "ATG" returns NeedsClarification listing both Arams.
+    let cap_no_atg = http
+        .post(format!("{base}/v1/capture"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "cli",
+            "source_reference": "msg-2",
+            "content": "Aram got a $5k bonus on 2026-06-01"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_no_atg.status(), StatusCode::CREATED);
+    let cs2: Value = cap_no_atg.json().await.unwrap();
+    assert_eq!(cs2["status"], "needs_clarification");
+    let questions = cs2["clarifications"].as_array().unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0]["kind"]["kind"], "ambiguous_entity");
+    let candidate_ids: Vec<&str> = questions[0]["kind"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["entry_id"].as_str().unwrap())
+        .collect();
+    assert!(candidate_ids.contains(&aram_atg_id.as_str()));
+    assert!(candidate_ids.contains(&aram_elec_id.as_str()));
+    let cs2_id = cs2["id"].as_str().unwrap().to_owned();
+    let q_id = questions[0]["question_id"].as_str().unwrap().to_owned();
+
+    // Cannot commit while NeedsClarification -> 409 Conflict.
+    let premature_commit = http
+        .post(format!("{base}/v1/changesets/{cs2_id}/commit"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(premature_commit.status(), StatusCode::CONFLICT);
+
+    // Resolve clarification selecting Aram #1.
+    let resolved: Value = http
+        .post(format!("{base}/v1/changesets/{cs2_id}/resolve"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "answers": [{
+                "question_id": q_id,
+                "answer": { "kind": "select_entity", "entry_id": aram_atg_id }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resolved["status"], "pending_review");
+
+    // Commit writes both InsertRow and CreateNote in one SQLite transaction.
+    let committed_2: Value = http
+        .post(format!("{base}/v1/changesets/{cs2_id}/commit"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(committed_2["status"], "applied");
+    assert_eq!(
+        committed_2["undo_log"]["records"].as_array().unwrap().len(),
+        2
+    );
+
+    let dossier_after: Value = http
+        .get(format!("{base}/v1/entities/{aram_atg_id}/dossier"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        dossier_after["backlinked_notes"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        dossier_after["table_slices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["table"]["slug"] == "salary-history")
+            .unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn m3_intra_bundle_temp_ref_and_auto_apply_revert_conflict_and_mcp_end_to_end() {
+    // 1. Intra-bundle $temp_ref: CreateEntity($new_person_1) + InsertRow + CreateNote.
+    let temp_ref_llm = json!({
+        "summary": "Hired Elena",
+        "operations": [
+            {
+                "op": "create_entity",
+                "temp_ref": "$new_person_1",
+                "entry_type": "person",
+                "title": "Elena Markosyan",
+                "body": "Senior Systems Engineer.",
+                "fields": { "role": "Systems Engineer" },
+                "quotes": ["Hired Elena Markosyan at $115k starting 2026-04-01"]
+            },
+            {
+                "op": "insert_row",
+                "table": "salary-history",
+                "cells": {
+                    "person_id": "$new_person_1",
+                    "amount": 115000,
+                    "valid_from": "2026-04-01"
+                },
+                "quotes": ["Hired Elena Markosyan at $115k starting 2026-04-01"]
+            },
+            {
+                "op": "create_note",
+                "entry_type": "decision",
+                "title": "Elena offer",
+                "body": "Extended offer to [[$new_person_1|Elena Markosyan]].",
+                "entity_mentions": ["$new_person_1"],
+                "quotes": ["Hired Elena Markosyan at $115k starting 2026-04-01"]
+            }
+        ]
+    })
+    .to_string();
+
+    // 2. Auto-apply capture #1 (renovation-payments, owner-direct).
+    let auto_apply_llm_1 = json!({
+        "summary": "Paid Spark Electric $450",
+        "operations": [{
+            "op": "insert_row",
+            "table": "renovation-payments",
+            "cells": {
+                "vendor": "Spark Electric",
+                "amount": 450,
+                "paid_on": "2026-05-01"
+            },
+            "quotes": ["Paid Spark Electric $450 on 2026-05-01"]
+        }]
+    })
+    .to_string();
+
+    // 3. Auto-apply capture #2 (renovation-payments, owner-direct -> modified -> 409 on revert).
+    let auto_apply_llm_2 = json!({
+        "summary": "Paid PipeWorks $800",
+        "operations": [{
+            "op": "insert_row",
+            "table": "renovation-payments",
+            "cells": {
+                "vendor": "PipeWorks",
+                "amount": 800,
+                "paid_on": "2026-05-02"
+            },
+            "quotes": ["Paid PipeWorks $800 on 2026-05-02"]
+        }]
+    })
+    .to_string();
+
+    // 4. Non-owner-direct source on auto_apply table -> stays pending_review, then rejected over MCP.
+    let passive_llm = json!({
+        "summary": "Bank SMS $99",
+        "operations": [{
+            "op": "insert_row",
+            "table": "renovation-payments",
+            "cells": {
+                "vendor": "Hardware Depot",
+                "amount": 99,
+                "paid_on": "2026-05-03"
+            },
+            "quotes": ["Card charge $99 at Hardware Depot on 2026-05-03"]
+        }]
+    })
+    .to_string();
+
+    // 5. Fabricated quote (must be rejected with 400 Bad Request).
+    let bad_quote_llm = json!({
+        "summary": "Fabricated",
+        "operations": [{
+            "op": "create_note",
+            "entry_type": "decision",
+            "title": "Fake",
+            "body": "Hallucinated.",
+            "quotes": ["this exact quote is not in the source"]
+        }]
+    })
+    .to_string();
+
+    let chat = Arc::new(ScriptedChatModel::new(
+        "scripted/capture",
+        [
+            temp_ref_llm,
+            auto_apply_llm_1,
+            auto_apply_llm_2,
+            passive_llm,
+            bad_quote_llm,
+        ],
+    ));
+    let server = start_server_with_chat(chat.clone()).await;
+    let http = Client::new();
+    let base = &server.base_url;
+    let _ = seed_two_arams_and_tables(&http, base).await;
+
+    // Secret scan rejects BEFORE LLM is even called.
+    let secret_resp = http
+        .post(format!("{base}/v1/capture"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "cli",
+            "source_reference": "sec-1",
+            "content": "Save token ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(secret_resp.status(), StatusCode::BAD_REQUEST);
+    assert!(chat.requests().is_empty(), "LLM must not see raw secrets");
+
+    // 1. Intra-bundle $temp_ref via REST.
+    let temp_cs: Value = http
+        .post(format!("{base}/v1/capture"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "cli",
+            "source_reference": "hire-elena",
+            "content": "Hired Elena Markosyan at $115k starting 2026-04-01"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(temp_cs["status"], "pending_review");
+    let temp_cs_id = temp_cs["id"].as_str().unwrap().to_owned();
+
+    let temp_committed: Value = http
+        .post(format!("{base}/v1/changesets/{temp_cs_id}/commit"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(temp_committed["status"], "applied");
+    let elena_id = temp_committed["undo_log"]["records"][0]["after"]["entry_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(elena_id.starts_with("ent_"));
+    let elena_dossier: Value = http
+        .get(format!("{base}/v1/entities/{elena_id}/dossier"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        elena_dossier["table_slices"][0]["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        elena_dossier["backlinked_notes"][0]["entry"]["body"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("[[{elena_id}|Elena Markosyan]]"))
+    );
+
+    // 2. auto_apply capture commits immediately -> revert restores exact prior DB state.
+    let auto_cs1: Value = http
+        .post(format!("{base}/v1/capture"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "cli",
+            "source_reference": "pay-1",
+            "content": "Paid Spark Electric $450 on 2026-05-01"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auto_cs1["status"], "applied");
+    let auto_cs1_id = auto_cs1["id"].as_str().unwrap().to_owned();
+    let row_1_id = auto_cs1["undo_log"]["records"][0]["after"]["row_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let row_exists = http
+        .get(format!(
+            "{base}/v1/tables/renovation-payments/rows/{row_1_id}"
+        ))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(row_exists.status(), StatusCode::OK);
+
+    let reverted_1: Value = http
+        .post(format!("{base}/v1/changesets/{auto_cs1_id}/revert"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reverted_1["status"], "reverted");
+
+    let row_gone = http
+        .get(format!(
+            "{base}/v1/tables/renovation-payments/rows/{row_1_id}"
+        ))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(row_gone.status(), StatusCode::NOT_FOUND);
+
+    // 3. auto_apply capture #2 -> modify row after apply -> revert returns 409 Conflict!
+    let auto_cs2: Value = http
+        .post(format!("{base}/v1/capture"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "telegram",
+            "source_reference": "pay-2",
+            "content": "Paid PipeWorks $800 on 2026-05-02"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auto_cs2["status"], "applied");
+    let auto_cs2_id = auto_cs2["id"].as_str().unwrap().to_owned();
+    let row_2_id = auto_cs2["undo_log"]["records"][0]["after"]["row_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let patch_resp = http
+        .patch(format!(
+            "{base}/v1/tables/renovation-payments/rows/{row_2_id}"
+        ))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({ "cells": { "amount": 850 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    let revert_conflict = http
+        .post(format!("{base}/v1/changesets/{auto_cs2_id}/revert"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revert_conflict.status(), StatusCode::CONFLICT);
+
+    // 4. MCP end-to-end: passive capture -> list_changesets -> get_changeset -> reject_changeset.
+    let passive_cs = mcp_call(
+        &http,
+        base,
+        1,
+        "capture",
+        json!({
+            "source_kind": "bank-sms",
+            "source_reference": "sms-9",
+            "content": "Card charge $99 at Hardware Depot on 2026-05-03"
+        }),
+    )
+    .await;
+    assert_eq!(passive_cs["status"], "pending_review");
+    let passive_id = passive_cs["id"].as_str().unwrap().to_owned();
+
+    let listed = mcp_call(
+        &http,
+        base,
+        2,
+        "list_changesets",
+        json!({ "status": "pending_review" }),
+    )
+    .await;
+    assert_eq!(listed["changesets"][0]["id"], passive_id);
+
+    let fetched = mcp_call(
+        &http,
+        base,
+        3,
+        "get_changeset",
+        json!({ "changeset_id": passive_id }),
+    )
+    .await;
+    assert_eq!(fetched["id"], passive_id);
+
+    let rejected = mcp_call(
+        &http,
+        base,
+        4,
+        "reject_changeset",
+        json!({ "changeset_id": passive_id, "reason": "duplicate bank alert" }),
+    )
+    .await;
+    assert_eq!(rejected["status"], "rejected");
+
+    // 5. Fabricated quote is rejected with 400 Bad Request.
+    let bad_quote_resp = http
+        .post(format!("{base}/v1/capture"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "cli",
+            "source_reference": "bad-quote",
+            "content": "We met on Tuesday."
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_quote_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mcp_resolve_commit_edited_ops_and_revert_end_to_end() {
+    let missing_date_llm = json!({
+        "summary": "Aram salary update",
+        "operations": [{
+            "op": "insert_row",
+            "table": "salary-history",
+            "cells": {
+                "person_id": "Aram",
+                "amount": 135000
+            },
+            "context_hints": ["ATG"],
+            "quotes": ["Aram at ATG now earns $135k"]
+        }]
+    })
+    .to_string();
+
+    let chat = Arc::new(ScriptedChatModel::new(
+        "scripted/mcp-capture",
+        [missing_date_llm],
+    ));
+    let server = start_server_with_chat(chat).await;
+    let http = Client::new();
+    let base = &server.base_url;
+    let (aram_atg_id, _) = seed_two_arams_and_tables(&http, base).await;
+
+    let cs = mcp_call(
+        &http,
+        base,
+        1,
+        "capture",
+        json!({
+            "source_reference": "mcp-1",
+            "content": "Aram at ATG now earns $135k"
+        }),
+    )
+    .await;
+    assert_eq!(cs["status"], "needs_clarification");
+    let cs_id = cs["id"].as_str().unwrap().to_owned();
+    let q_id = cs["clarifications"][0]["question_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let resolved = mcp_call(
+        &http,
+        base,
+        2,
+        "resolve_changeset",
+        json!({
+            "changeset_id": cs_id,
+            "answers": [{
+                "question_id": q_id,
+                "answer": { "kind": "provide_field", "value": "2026-07-01" }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(resolved["status"], "pending_review");
+
+    // Commit with edited_operations (adjust amount from 135000 to 140000).
+    let committed = mcp_call(
+        &http,
+        base,
+        3,
+        "commit_changeset",
+        json!({
+            "changeset_id": cs_id,
+            "edited_operations": [{
+                "op": "insert_row",
+                "table": "salary-history",
+                "cells": {
+                    "person_id": aram_atg_id,
+                    "amount": 140000,
+                    "valid_from": "2026-07-01"
+                }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(committed["status"], "applied");
+    let row_id = committed["undo_log"]["records"][0]["after"]["row_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let row = mcp_call(
+        &http,
+        base,
+        4,
+        "get_row",
+        json!({ "slug": "salary-history", "row_id": row_id }),
+    )
+    .await;
+    assert_eq!(row["cells"]["amount"]["amount"], 140000.0);
+
+    let reverted = mcp_call(
+        &http,
+        base,
+        5,
+        "revert_changeset",
+        json!({ "changeset_id": cs_id }),
+    )
+    .await;
+    assert_eq!(reverted["status"], "reverted");
+}

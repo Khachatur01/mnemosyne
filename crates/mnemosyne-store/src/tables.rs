@@ -549,6 +549,19 @@ impl MemoryStore {
         raw_cells: BTreeMap<ColumnName, JsonValue>,
         source: Option<&str>,
     ) -> Result<TableRow, StoreError> {
+        let connection = self.connection.lock().await;
+        Self::in_transaction(&connection, async {
+            Self::insert_row_locked(&connection, slug, raw_cells, source).await
+        })
+        .await
+    }
+
+    pub(crate) async fn insert_row_locked(
+        connection: &Connection,
+        slug: &TableSlug,
+        raw_cells: BTreeMap<ColumnName, JsonValue>,
+        source: Option<&str>,
+    ) -> Result<TableRow, StoreError> {
         let row_id = new_row_id()?;
         let now = truncate_to_seconds(Utc::now());
         let now_text = now.to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -557,72 +570,68 @@ impl MemoryStore {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let connection = self.connection.lock().await;
-        Self::in_transaction(&connection, async {
-            let table = Self::fetch_table_locked(&connection, slug).await?;
-            if table.schema.status == TableStatus::Archived {
-                return Err(StoreError::Conflict(format!(
-                    "cannot insert into archived table `{slug}`"
-                )));
-            }
-            let cells = parse_and_validate_row_cells(&table.schema, &raw_cells)?;
-            Self::validate_cell_references_locked(&connection, &table.schema, &cells).await?;
+        let table = Self::fetch_table_locked(connection, slug).await?;
+        if table.schema.status == TableStatus::Archived {
+            return Err(StoreError::Conflict(format!(
+                "cannot insert into archived table `{slug}`"
+            )));
+        }
+        let cells = parse_and_validate_row_cells(&table.schema, &raw_cells)?;
+        Self::validate_cell_references_locked(connection, &table.schema, &cells).await?;
 
-            let mut col_names = vec![
-                "\"_row_id\"".to_owned(),
-                "\"_status\"".to_owned(),
-                "\"_created_at\"".to_owned(),
-                "\"_updated_at\"".to_owned(),
-                "\"_source\"".to_owned(),
-            ];
-            let mut params = vec![
-                Value::Text(row_id.as_str().to_owned()),
-                Value::Text(RowStatus::Active.as_str().to_owned()),
-                Value::Text(now_text.clone()),
-                Value::Text(now_text),
-                optional_text(clean_source.as_deref()),
-            ];
+        let mut col_names = vec![
+            "\"_row_id\"".to_owned(),
+            "\"_status\"".to_owned(),
+            "\"_created_at\"".to_owned(),
+            "\"_updated_at\"".to_owned(),
+            "\"_source\"".to_owned(),
+        ];
+        let mut params = vec![
+            Value::Text(row_id.as_str().to_owned()),
+            Value::Text(RowStatus::Active.as_str().to_owned()),
+            Value::Text(now_text.clone()),
+            Value::Text(now_text),
+            optional_text(clean_source.as_deref()),
+        ];
 
-            for col_def in &table.schema.columns {
-                if let Some(cell) = cells.get(&col_def.name) {
-                    col_names.push(col_def.name.sql_ident());
-                    params.push(cell_to_turso_value(cell));
-                    if let CellValue::Money { currency, .. } = cell {
-                        col_names.push(col_def.name.currency_sql_ident());
-                        params.push(Value::Text(currency.as_str().to_owned()));
-                    }
+        for col_def in &table.schema.columns {
+            if let Some(cell) = cells.get(&col_def.name) {
+                col_names.push(col_def.name.sql_ident());
+                params.push(cell_to_turso_value(cell));
+                if let CellValue::Money { currency, .. } = cell {
+                    col_names.push(col_def.name.currency_sql_ident());
+                    params.push(Value::Text(currency.as_str().to_owned()));
                 }
             }
+        }
 
-            let placeholders: Vec<String> = (1..=params.len()).map(|i| format!("?{i}")).collect();
-            let insert_sql = format!(
-                "INSERT INTO {} ({}) VALUES ({})",
-                slug.quoted_sql_table_name(),
-                col_names.join(", "),
-                placeholders.join(", ")
-            );
-            connection.execute(&insert_sql, params).await?;
+        let placeholders: Vec<String> = (1..=params.len()).map(|i| format!("?{i}")).collect();
+        let insert_sql = format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            slug.quoted_sql_table_name(),
+            col_names.join(", "),
+            placeholders.join(", ")
+        );
+        connection.execute(&insert_sql, params).await?;
 
-            Self::sync_row_table_refs_locked(
-                &connection,
-                &table.schema,
-                &row_id,
-                RowStatus::Active,
-                &cells,
-            )
-            .await?;
+        Self::sync_row_table_refs_locked(
+            connection,
+            &table.schema,
+            &row_id,
+            RowStatus::Active,
+            &cells,
+        )
+        .await?;
 
-            Ok(TableRow {
-                row_id,
-                table_slug: slug.clone(),
-                status: RowStatus::Active,
-                cells,
-                source: clean_source,
-                created_at: now,
-                updated_at: now,
-            })
+        Ok(TableRow {
+            row_id,
+            table_slug: slug.clone(),
+            status: RowStatus::Active,
+            cells,
+            source: clean_source,
+            created_at: now,
+            updated_at: now,
         })
-        .await
     }
 
     pub async fn get_row(&self, slug: &TableSlug, row_id: &RowId) -> Result<TableRow, StoreError> {
@@ -638,6 +647,20 @@ impl MemoryStore {
         patch: BTreeMap<ColumnName, Option<JsonValue>>,
         source_patch: Option<Option<&str>>,
     ) -> Result<TableRow, StoreError> {
+        let connection = self.connection.lock().await;
+        Self::in_transaction(&connection, async {
+            Self::update_row_locked(&connection, slug, row_id, patch, source_patch).await
+        })
+        .await
+    }
+
+    pub(crate) async fn update_row_locked(
+        connection: &Connection,
+        slug: &TableSlug,
+        row_id: &RowId,
+        patch: BTreeMap<ColumnName, Option<JsonValue>>,
+        source_patch: Option<Option<&str>>,
+    ) -> Result<TableRow, StoreError> {
         if patch.is_empty() && source_patch.is_none() {
             return Err(StoreError::InvalidInput(
                 "row update requires at least one cell or source change".to_owned(),
@@ -645,135 +668,135 @@ impl MemoryStore {
         }
 
         let now = truncate_to_seconds(Utc::now());
-        let now_text = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-        let connection = self.connection.lock().await;
 
-        Self::in_transaction(&connection, async {
-            let table = Self::fetch_table_locked(&connection, slug).await?;
-            if table.schema.status == TableStatus::Archived {
-                return Err(StoreError::Conflict(format!(
-                    "cannot update row in archived table `{slug}`"
+        let table = Self::fetch_table_locked(connection, slug).await?;
+        if table.schema.status == TableStatus::Archived {
+            return Err(StoreError::Conflict(format!(
+                "cannot update row in archived table `{slug}`"
+            )));
+        }
+        let current = Self::fetch_row_locked(connection, &table.schema, row_id).await?;
+        if current.status == RowStatus::Archived {
+            return Err(StoreError::Conflict(format!(
+                "cannot update archived row `{row_id}` in table `{slug}`"
+            )));
+        }
+
+        let mut next_cells = current.cells.clone();
+        let mut changed_ref_cells = BTreeMap::new();
+        for (col_name, maybe_json) in patch {
+            let Some(col_def) = table.schema.column(&col_name) else {
+                return Err(StoreError::InvalidInput(format!(
+                    "unknown column `{col_name}` on table `{slug}`"
                 )));
-            }
-            let current = Self::fetch_row_locked(&connection, &table.schema, row_id).await?;
-            if current.status == RowStatus::Archived {
-                return Err(StoreError::Conflict(format!(
-                    "cannot update archived row `{row_id}` in table `{slug}`"
-                )));
-            }
-
-            let mut next_cells = current.cells.clone();
-            let mut changed_ref_cells = BTreeMap::new();
-            for (col_name, maybe_json) in patch {
-                let Some(col_def) = table.schema.column(&col_name) else {
-                    return Err(StoreError::InvalidInput(format!(
-                        "unknown column `{col_name}` on table `{slug}`"
-                    )));
-                };
-                match maybe_json {
-                    Some(raw_val) if !raw_val.is_null() => {
-                        let Some(cell) = CellValue::from_json(col_def, &raw_val)? else {
-                            continue;
-                        };
-                        if matches!(
-                            col_def.column_type,
-                            ColumnType::EntityRef { .. }
-                                | ColumnType::MultiEntityRef { .. }
-                                | ColumnType::RowRef { .. }
-                        ) {
-                            changed_ref_cells.insert(col_name.clone(), cell.clone());
-                        }
-                        next_cells.insert(col_name, cell);
-                    }
-                    _ => {
-                        next_cells.remove(&col_name);
-                    }
-                }
-            }
-
-            validate_typed_row_cells(&table.schema, &next_cells)?;
-            if !changed_ref_cells.is_empty() {
-                Self::validate_cell_references_locked(
-                    &connection,
-                    &table.schema,
-                    &changed_ref_cells,
-                )
-                .await?;
-            }
-
-            let next_source = match source_patch {
-                Some(maybe_src) => maybe_src
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                None => current.source.clone(),
             };
-
-            let mut set_clauses = vec![
-                "\"_updated_at\" = ?1".to_owned(),
-                "\"_source\" = ?2".to_owned(),
-            ];
-            let mut params = vec![Value::Text(now_text), optional_text(next_source.as_deref())];
-
-            for col_def in &table.schema.columns {
-                let col_idx = params.len() + 1;
-                match next_cells.get(&col_def.name) {
-                    Some(cell) => {
-                        set_clauses.push(format!("{} = ?{col_idx}", col_def.name.sql_ident()));
-                        params.push(cell_to_turso_value(cell));
-                        if let CellValue::Money { currency, .. } = cell {
-                            let curr_idx = params.len() + 1;
-                            set_clauses.push(format!(
-                                "{} = ?{curr_idx}",
-                                col_def.name.currency_sql_ident()
-                            ));
-                            params.push(Value::Text(currency.as_str().to_owned()));
-                        }
+            match maybe_json {
+                Some(raw_val) if !raw_val.is_null() => {
+                    let Some(cell) = CellValue::from_json(col_def, &raw_val)? else {
+                        continue;
+                    };
+                    if matches!(
+                        col_def.column_type,
+                        ColumnType::EntityRef { .. }
+                            | ColumnType::MultiEntityRef { .. }
+                            | ColumnType::RowRef { .. }
+                    ) {
+                        changed_ref_cells.insert(col_name.clone(), cell.clone());
                     }
-                    None => {
-                        set_clauses.push(format!("{} = ?{col_idx}", col_def.name.sql_ident()));
+                    next_cells.insert(col_name, cell);
+                }
+                _ => {
+                    next_cells.remove(&col_name);
+                }
+            }
+        }
+
+        validate_typed_row_cells(&table.schema, &next_cells)?;
+        if !changed_ref_cells.is_empty() {
+            Self::validate_cell_references_locked(connection, &table.schema, &changed_ref_cells)
+                .await?;
+        }
+
+        let next_source = match source_patch {
+            Some(maybe_src) => maybe_src
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            None => current.source.clone(),
+        };
+
+        let restored = TableRow {
+            row_id: current.row_id,
+            table_slug: slug.clone(),
+            status: current.status,
+            cells: next_cells,
+            source: next_source,
+            created_at: current.created_at,
+            updated_at: now,
+        };
+        Self::write_row_state_locked(connection, &table.schema, &restored).await?;
+        Ok(restored)
+    }
+
+    pub(crate) async fn write_row_state_locked(
+        connection: &Connection,
+        schema: &TableSchema,
+        row: &TableRow,
+    ) -> Result<(), StoreError> {
+        let updated_text = row.updated_at.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let mut set_clauses = vec![
+            "\"_status\" = ?1".to_owned(),
+            "\"_updated_at\" = ?2".to_owned(),
+            "\"_source\" = ?3".to_owned(),
+        ];
+        let mut params = vec![
+            Value::Text(row.status.as_str().to_owned()),
+            Value::Text(updated_text),
+            optional_text(row.source.as_deref()),
+        ];
+
+        for col_def in &schema.columns {
+            let col_idx = params.len() + 1;
+            match row.cells.get(&col_def.name) {
+                Some(cell) => {
+                    set_clauses.push(format!("{} = ?{col_idx}", col_def.name.sql_ident()));
+                    params.push(cell_to_turso_value(cell));
+                    if let CellValue::Money { currency, .. } = cell {
+                        let curr_idx = params.len() + 1;
+                        set_clauses.push(format!(
+                            "{} = ?{curr_idx}",
+                            col_def.name.currency_sql_ident()
+                        ));
+                        params.push(Value::Text(currency.as_str().to_owned()));
+                    }
+                }
+                None => {
+                    set_clauses.push(format!("{} = ?{col_idx}", col_def.name.sql_ident()));
+                    params.push(Value::Null);
+                    if matches!(col_def.column_type, ColumnType::Money { .. }) {
+                        let curr_idx = params.len() + 1;
+                        set_clauses.push(format!(
+                            "{} = ?{curr_idx}",
+                            col_def.name.currency_sql_ident()
+                        ));
                         params.push(Value::Null);
-                        if matches!(col_def.column_type, ColumnType::Money { .. }) {
-                            let curr_idx = params.len() + 1;
-                            set_clauses.push(format!(
-                                "{} = ?{curr_idx}",
-                                col_def.name.currency_sql_ident()
-                            ));
-                            params.push(Value::Null);
-                        }
                     }
                 }
             }
+        }
 
-            let row_id_idx = params.len() + 1;
-            params.push(Value::Text(row_id.as_str().to_owned()));
-            let update_sql = format!(
-                "UPDATE {} SET {} WHERE \"_row_id\" = ?{row_id_idx}",
-                slug.quoted_sql_table_name(),
-                set_clauses.join(", ")
-            );
-            connection.execute(&update_sql, params).await?;
+        let row_id_idx = params.len() + 1;
+        params.push(Value::Text(row.row_id.as_str().to_owned()));
+        let update_sql = format!(
+            "UPDATE {} SET {} WHERE \"_row_id\" = ?{row_id_idx}",
+            schema.slug.quoted_sql_table_name(),
+            set_clauses.join(", ")
+        );
+        connection.execute(&update_sql, params).await?;
 
-            Self::sync_row_table_refs_locked(
-                &connection,
-                &table.schema,
-                row_id,
-                current.status,
-                &next_cells,
-            )
+        Self::sync_row_table_refs_locked(connection, schema, &row.row_id, row.status, &row.cells)
             .await?;
-
-            Ok(TableRow {
-                row_id: current.row_id,
-                table_slug: slug.clone(),
-                status: current.status,
-                cells: next_cells,
-                source: next_source,
-                created_at: current.created_at,
-                updated_at: now,
-            })
-        })
-        .await
+        Ok(())
     }
 
     pub async fn archive_row(
@@ -1011,7 +1034,7 @@ impl MemoryStore {
         Ok(records)
     }
 
-    async fn fetch_table_locked(
+    pub(crate) async fn fetch_table_locked(
         connection: &Connection,
         slug: &TableSlug,
     ) -> Result<TableRecord, StoreError> {
@@ -1029,7 +1052,7 @@ impl MemoryStore {
         decode_table_record(&row)
     }
 
-    async fn fetch_row_locked(
+    pub(crate) async fn fetch_row_locked(
         connection: &Connection,
         schema: &TableSchema,
         row_id: &RowId,
@@ -1476,7 +1499,7 @@ fn decode_table_record(row: &Row) -> Result<TableRecord, StoreError> {
     })
 }
 
-fn parse_rfc3339_utc(raw: &str, field: &str) -> Result<DateTime<Utc>, StoreError> {
+pub(crate) fn parse_rfc3339_utc(raw: &str, field: &str) -> Result<DateTime<Utc>, StoreError> {
     DateTime::parse_from_rfc3339(raw)
         .map_err(|error| StoreError::InvalidInput(format!("invalid {field} timestamp: {error}")))
         .map(|dt| dt.with_timezone(&Utc))

@@ -362,7 +362,7 @@ pub fn parse_merge_draft(raw_output: &str) -> Result<String, LlmError> {
 /// Finds the first JSON object in `raw_output` that has `required_key` and
 /// decodes it. Tolerates code fences and prose around the object without
 /// guessing at brace positions.
-fn parse_json_answer<T: DeserializeOwned>(
+pub(crate) fn parse_json_answer<T: DeserializeOwned>(
     raw_output: &str,
     required_key: &str,
 ) -> Result<T, LlmError> {
@@ -388,7 +388,7 @@ fn parse_json_answer<T: DeserializeOwned>(
     Err(invalid(last_error))
 }
 
-fn fresh_nonce() -> String {
+pub(crate) fn fresh_nonce() -> String {
     let mut hasher = RandomState::new().build_hasher();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

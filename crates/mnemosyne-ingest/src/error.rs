@@ -1,6 +1,8 @@
+use mnemosyne_core::CheckedValueError;
 use mnemosyne_llm::LlmError;
 use mnemosyne_okf::OkfError;
 use mnemosyne_store::StoreError;
+use mnemosyne_tables::TableError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
@@ -27,4 +29,16 @@ pub enum IngestError {
 
     #[error("{0}")]
     Okf(#[from] OkfError),
+}
+
+impl From<CheckedValueError> for IngestError {
+    fn from(error: CheckedValueError) -> Self {
+        Self::InvalidProposal(error.to_string())
+    }
+}
+
+impl From<TableError> for IngestError {
+    fn from(error: TableError) -> Self {
+        Self::InvalidProposal(error.to_string())
+    }
 }

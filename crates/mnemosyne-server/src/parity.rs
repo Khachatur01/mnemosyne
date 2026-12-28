@@ -38,6 +38,25 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
         "/v1/ingest/jobs/{job_id}",
         &["ingest_job", "cancel_ingest_job"],
     ),
+    ("/v1/capture", &["capture"]),
+    ("/v1/changesets", &["list_changesets"]),
+    ("/v1/changesets/{changeset_id}", &["get_changeset"]),
+    (
+        "/v1/changesets/{changeset_id}/resolve",
+        &["resolve_changeset"],
+    ),
+    (
+        "/v1/changesets/{changeset_id}/commit",
+        &["commit_changeset"],
+    ),
+    (
+        "/v1/changesets/{changeset_id}/reject",
+        &["reject_changeset"],
+    ),
+    (
+        "/v1/changesets/{changeset_id}/revert",
+        &["revert_changeset"],
+    ),
     ("/v1/graph", &["graph"]),
     ("/v1/notifications/preferences", &["reminder_settings"]),
     ("/v1/reminders", &["list_reminders", "set_reminder"]),

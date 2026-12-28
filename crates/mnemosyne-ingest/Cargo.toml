@@ -10,6 +10,7 @@ mnemosyne-core.workspace = true
 mnemosyne-llm.workspace = true
 mnemosyne-okf.workspace = true
 mnemosyne-store.workspace = true
+mnemosyne-tables.workspace = true
 pdf-extract.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -7,7 +7,7 @@ use mnemosyne_config::{
     ConfigChange, ConfigStore, MasterKey, Revision, SecretChange, StoredConfiguration,
 };
 use mnemosyne_core::EntryTypeCatalog;
-use mnemosyne_ingest::{IndexEmbedder, IngestPipeline, TursoJobQueue};
+use mnemosyne_ingest::{CapturePipeline, IndexEmbedder, IngestPipeline, TursoJobQueue};
 use mnemosyne_llm::ModelRouter;
 use mnemosyne_notify::{
     Deadline, DeliveryChannel, DeliveryReport, DeliverySettings, ManualReminderState,
@@ -27,6 +27,7 @@ use crate::error::ServerError;
 use crate::paging::Page;
 use crate::settings::{ServiceSettings, StatePaths};
 
+mod capture;
 mod converse;
 mod entries;
 mod files;
@@ -73,6 +74,7 @@ pub struct MnemosyneService {
     owner_token: OwnerToken,
     pub(crate) config_store: ConfigStore,
     pub(crate) pipeline: IngestPipeline,
+    pub(crate) capture_pipeline: CapturePipeline,
     pub(crate) notify_store: Option<Arc<dyn NotifyStorage>>,
     router_override: Option<ModelRouter>,
     channel_overrides: BTreeMap<String, Arc<dyn DeliveryChannel>>,
@@ -268,7 +270,7 @@ impl MnemosyneService {
             None => None,
         };
         let pipeline = IngestPipeline::new(
-            raw_archive,
+            raw_archive.clone(),
             runtime.router.clone(),
             memory.clone(),
             runtime.settings.ingest.clone(),
@@ -278,6 +280,14 @@ impl MnemosyneService {
             runtime.settings.ingest.clone(),
             runtime.catalog.clone(),
         );
+        let capture_pipeline = CapturePipeline::new(
+            raw_archive,
+            runtime.router.clone(),
+            memory.clone(),
+            runtime.settings.ingest.clone(),
+            runtime.catalog.clone(),
+            runtime.embedder.clone(),
+        );
 
         Ok(Self {
             paths,
@@ -286,6 +296,7 @@ impl MnemosyneService {
             owner_token,
             config_store,
             pipeline,
+            capture_pipeline,
             notify_store,
             router_override: options.router,
             channel_overrides: options.channels,
@@ -360,6 +371,12 @@ impl MnemosyneService {
             next.router.clone(),
             next.settings.ingest.clone(),
             next.catalog.clone(),
+        );
+        self.capture_pipeline.reconfigure(
+            next.router.clone(),
+            next.settings.ingest.clone(),
+            next.catalog.clone(),
+            next.embedder.clone(),
         );
         *self.runtime.write().expect("runtime lock poisoned") = Arc::new(next);
         self.revision_changes.send_replace(revision.revision);

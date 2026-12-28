@@ -2,6 +2,7 @@
 //! content-addressed raw source archive.
 
 mod attachments;
+mod changeset;
 mod error;
 mod memory;
 mod model;
@@ -11,6 +12,7 @@ mod tables;
 mod tokenizer;
 
 pub use attachments::{AttachmentMeta, AttachmentStore};
+pub use changeset::new_changeset_id;
 pub use error::StoreError;
 pub use memory::{MemoryStore, embedding_input_for_entry, new_entry_id};
 pub use model::{

@@ -4,6 +4,7 @@
 //! Nothing here promotes an entry: every proposal lands in the vault's
 //! `inbox/` for review, in one commit per source.
 
+pub mod capture;
 mod embedding;
 mod error;
 pub mod files;
@@ -15,6 +16,7 @@ mod queue;
 mod secrets;
 mod source;
 
+pub use capture::{CaptureInput, CapturePipeline, is_owner_direct_source};
 pub use embedding::IndexEmbedder;
 pub use error::IngestError;
 pub use normalize::{normalize_for_matching, normalize_payload, split_into_parts};

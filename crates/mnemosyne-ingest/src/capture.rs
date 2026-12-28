@@ -1,0 +1,1836 @@
+//! Channel-agnostic Capture Pipeline: raw archive -> secret scan ->
+//! schema catalog -> nonce-fenced LLM routing -> deterministic entity
+//! resolution & table validation -> atomic `ChangeSet`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
+
+use chrono::{DateTime, NaiveDate, Utc};
+use mnemosyne_core::{
+    AttachmentRef, ChangeOp, ChangeSet, ChangeSetId, ChangeSetStatus, ClaimAttribution,
+    ClarificationAnswer, ClarificationKind, ClarificationOption, ClarificationQuestion,
+    ClarificationResponse, ColumnName, EntityAlias, EntityTarget, EntryId, EntryTypeCatalog,
+    EntryTypeName, FieldName, Line, RowTarget, TableSlug, TempRef, normalize_alias,
+};
+use mnemosyne_llm::ModelRouter;
+use mnemosyne_llm::capture::{
+    CaptureCandidateOp, CaptureContext, CaptureEntityMention, CaptureEntityType, CaptureTable,
+    CaptureTableColumn, capture_request, parse_capture_routing,
+};
+use mnemosyne_okf::rewrite_links;
+use mnemosyne_store::{
+    EntityCandidate, MemoryStore, RawArchive, ResolveEntityOutcome, TextEmbedder, new_changeset_id,
+};
+use mnemosyne_tables::{CellValue, ColumnType, TableReviewPolicy, TableSchema};
+use serde_json::Value;
+
+use crate::error::IngestError;
+use crate::normalize::{normalize_for_matching, normalize_payload, split_into_parts};
+use crate::pipeline::IngestSettings;
+use crate::secrets::find_secret;
+use crate::source::SourceFormat;
+
+type DeclaredTempRefs = (
+    BTreeMap<TempRef, (EntryTypeName, String)>,
+    BTreeMap<TempRef, TableSlug>,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ClarificationKey {
+    Ambiguous(String, Vec<EntryId>),
+    NewEntity(String, String),
+}
+
+const MAX_QUOTES: usize = 5;
+const MAX_QUOTE_CHARS: usize = 1_000;
+const OWNER_DIRECT_SOURCES: [&str; 8] = [
+    "owner", "direct", "cli", "web", "telegram", "mcp", "voice", "manual",
+];
+
+pub fn is_owner_direct_source(source_kind: &str) -> bool {
+    let normalized = source_kind.trim().to_ascii_lowercase();
+    OWNER_DIRECT_SOURCES.contains(&normalized.as_str())
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureInput {
+    pub source_kind: String,
+    pub source_reference: String,
+    pub format: SourceFormat,
+    pub payload: Vec<u8>,
+    pub attachment_refs: Vec<AttachmentRef>,
+    pub captured_at: DateTime<Utc>,
+    pub owner_names: Vec<String>,
+    pub instructions: Option<String>,
+}
+
+pub struct CapturePipeline {
+    raw_archive: Option<Arc<RawArchive>>,
+    router: RwLock<ModelRouter>,
+    memory: Arc<MemoryStore>,
+    settings: RwLock<IngestSettings>,
+    entry_types: RwLock<EntryTypeCatalog>,
+    embedder: RwLock<Option<Arc<dyn TextEmbedder>>>,
+}
+
+impl CapturePipeline {
+    pub fn new(
+        raw_archive: Option<Arc<RawArchive>>,
+        router: ModelRouter,
+        memory: Arc<MemoryStore>,
+        settings: IngestSettings,
+        entry_types: EntryTypeCatalog,
+        embedder: Option<Arc<dyn TextEmbedder>>,
+    ) -> Self {
+        Self {
+            raw_archive,
+            router: RwLock::new(router),
+            memory,
+            settings: RwLock::new(settings),
+            entry_types: RwLock::new(entry_types),
+            embedder: RwLock::new(embedder),
+        }
+    }
+
+    pub fn reconfigure(
+        &self,
+        router: ModelRouter,
+        settings: IngestSettings,
+        entry_types: EntryTypeCatalog,
+        embedder: Option<Arc<dyn TextEmbedder>>,
+    ) {
+        *self.router.write().expect("router lock poisoned") = router;
+        *self.settings.write().expect("settings lock poisoned") = settings;
+        *self.entry_types.write().expect("entry type lock poisoned") = entry_types;
+        *self.embedder.write().expect("embedder lock poisoned") = embedder;
+    }
+
+    fn router(&self) -> ModelRouter {
+        self.router.read().expect("router lock poisoned").clone()
+    }
+
+    fn settings(&self) -> IngestSettings {
+        self.settings
+            .read()
+            .expect("settings lock poisoned")
+            .clone()
+    }
+
+    fn entry_types(&self) -> EntryTypeCatalog {
+        self.entry_types
+            .read()
+            .expect("entry type lock poisoned")
+            .clone()
+    }
+
+    fn embedder(&self) -> Option<Arc<dyn TextEmbedder>> {
+        self.embedder
+            .read()
+            .expect("embedder lock poisoned")
+            .clone()
+    }
+
+    pub async fn capture(&self, input: CaptureInput) -> Result<ChangeSet, IngestError> {
+        let settings = self.settings();
+        if input.payload.len() > settings.max_source_bytes.get() {
+            return Err(IngestError::InvalidSource(format!(
+                "source payload exceeds {} bytes",
+                settings.max_source_bytes.get()
+            )));
+        }
+
+        let normalized = normalize_payload(input.format, &input.payload)?;
+        if normalized.trim().is_empty() {
+            return Err(IngestError::InvalidSource(
+                "capture content cannot be empty".to_owned(),
+            ));
+        }
+
+        // 1. Secret scan BEFORE LLM or DB.
+        if let Some(kind) = find_secret(&normalized) {
+            return Err(IngestError::InvalidSource(format!(
+                "capture appears to contain {kind}; strip credentials before capturing"
+            )));
+        }
+
+        let parts = split_into_parts(&normalized, settings.max_part_chars.get());
+        if parts.len() > settings.max_parts.get() {
+            return Err(IngestError::InvalidSource(format!(
+                "capture needs {} parts; the limit is {}",
+                parts.len(),
+                settings.max_parts.get()
+            )));
+        }
+
+        // 2. Archive raw payload in <state-dir>/raw/.
+        let raw_archive = self.raw_archive.as_ref().ok_or_else(|| {
+            IngestError::NotConfigured("`raw_archive_path` is not set".to_owned())
+        })?;
+        let raw_outcome = raw_archive.store_at(
+            &input.source_kind,
+            &input.source_reference,
+            &input.payload,
+            input.captured_at,
+        )?;
+        let raw_archive_hash = raw_outcome.metadata.content_id.to_string();
+
+        // 3. Load live Schema Catalog (EntryTypes + active TableSchemas).
+        let catalog = self.entry_types();
+        if catalog.extractable().next().is_none() {
+            return Err(IngestError::NotConfigured(
+                "no entry type is marked extractable".to_owned(),
+            ));
+        }
+        let table_records = self.memory.list_tables(false).await?;
+        let table_map: BTreeMap<TableSlug, TableSchema> = table_records
+            .into_iter()
+            .map(|rec| (rec.schema.slug.clone(), rec.schema))
+            .collect();
+
+        // 4. Call ChatModel with nonce-fenced prompt + verify verbatim quotes.
+        let chat_model = self.router().chat_model()?;
+        let captured_on = input.captured_at.date_naive();
+        let source_label = format!("{}:{}", input.source_kind, input.source_reference);
+        let attachment_strings: Vec<String> = input
+            .attachment_refs
+            .iter()
+            .map(|att| att.as_str().to_owned())
+            .collect();
+
+        let tracked_field_lists: Vec<Vec<&str>> = catalog
+            .extractable()
+            .map(|t| {
+                t.tracked_fields
+                    .iter()
+                    .map(|spec| spec.name.as_str())
+                    .collect()
+            })
+            .collect();
+        let prompt_types: Vec<CaptureEntityType<'_>> = catalog
+            .extractable()
+            .zip(tracked_field_lists.iter())
+            .map(|(t, tracked)| CaptureEntityType {
+                name: t.name.as_str(),
+                description: t.description.as_str(),
+                identifiable: t.identifiable,
+                tracked_fields: tracked.as_slice(),
+            })
+            .collect();
+        let column_type_strings: Vec<Vec<String>> = table_map
+            .values()
+            .map(|schema| {
+                schema
+                    .columns
+                    .iter()
+                    .map(|col| format_column_type(&col.column_type))
+                    .collect()
+            })
+            .collect();
+        let prompt_tables: Vec<CaptureTable<'_>> = table_map
+            .values()
+            .zip(column_type_strings.iter())
+            .map(|(schema, type_strs)| CaptureTable {
+                slug: schema.slug.as_str(),
+                title: schema.title.as_str(),
+                description: schema.description.as_str(),
+                columns: schema
+                    .columns
+                    .iter()
+                    .zip(type_strs.iter())
+                    .map(|(col, type_str)| CaptureTableColumn {
+                        name: col.name.as_str(),
+                        column_type: type_str.clone(),
+                        required: col.required && !col.deprecated,
+                        description: col.description.as_deref(),
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let mut verified_candidates: Vec<(CaptureCandidateOp, Vec<String>)> = Vec::new();
+        let mut total_proposed = 0usize;
+        let mut dropped_for_quotes = 0usize;
+        let mut summary: Option<String> = None;
+
+        for part_text in &parts {
+            let request = capture_request(&CaptureContext {
+                entity_types: &prompt_types,
+                tables: &prompt_tables,
+                owner_names: &input.owner_names,
+                source_label: &source_label,
+                captured_on,
+                attachment_refs: &attachment_strings,
+                text: part_text,
+                instructions: input.instructions.as_deref(),
+            });
+            let response = chat_model.complete(&request).await?;
+            let answer = parse_capture_routing(&response.text)?;
+            if summary.is_none()
+                && let Some(raw_summary) = answer.summary.as_deref()
+            {
+                let trimmed = raw_summary.trim();
+                if !trimmed.is_empty() {
+                    summary = Some(trimmed.to_owned());
+                }
+            }
+
+            let min_confidence = settings.min_confidence.get();
+            for candidate in answer.operations {
+                total_proposed += 1;
+                if let Some(conf) = candidate_confidence(&candidate)
+                    && conf.clamp(0.0, 1.0) < min_confidence
+                {
+                    continue;
+                }
+                let quotes = verify_quotes(part_text, candidate_quotes(&candidate));
+                if quotes.is_empty() {
+                    dropped_for_quotes += 1;
+                    continue;
+                }
+                check_candidate_secrets(&candidate)?;
+                verified_candidates.push((candidate, quotes));
+            }
+        }
+
+        if total_proposed > 0 && verified_candidates.is_empty() && dropped_for_quotes > 0 {
+            return Err(IngestError::InvalidProposal(
+                "all proposed operations failed verbatim quote verification".to_owned(),
+            ));
+        }
+
+        // 5. Deterministic server-side resolution & validation.
+        let known_text_hints = self.memory.extract_known_entity_hints(&normalized).await?;
+        let (declared_entity_temps, declared_row_temps) =
+            collect_declared_temp_refs(&verified_candidates)?;
+
+        let mut operations: Vec<ChangeOp> = Vec::with_capacity(verified_candidates.len());
+        let mut clarifications: Vec<ClarificationQuestion> = Vec::new();
+        let mut entity_question_index: BTreeMap<ClarificationKey, usize> = BTreeMap::new();
+        let source_line = Line::new(&source_label)
+            .map_err(|err| IngestError::InvalidSource(format!("source label: {err}")))?;
+
+        for (op_index, (candidate, verified_quotes)) in verified_candidates.into_iter().enumerate()
+        {
+            match candidate {
+                CaptureCandidateOp::CreateEntity {
+                    temp_ref,
+                    entry_type,
+                    title,
+                    body,
+                    fields,
+                    aliases,
+                    attribution,
+                    speaker,
+                    ..
+                } => {
+                    let parsed_type = parse_extractable_type(&catalog, &entry_type)?;
+                    let parsed_temp = temp_ref.as_deref().map(TempRef::new).transpose()?;
+                    let parsed_title = Line::new(&title)?;
+                    let parsed_fields = parse_entry_fields(fields)?;
+                    let parsed_aliases = parse_aliases(aliases)?;
+                    let parsed_attribution =
+                        resolve_attribution(&attribution, speaker.as_deref(), &input.owner_names)?;
+
+                    operations.push(ChangeOp::CreateEntity {
+                        temp_ref: parsed_temp,
+                        entry_type: parsed_type,
+                        title: parsed_title,
+                        slug: None,
+                        body,
+                        sensitive: false,
+                        attribution: parsed_attribution,
+                        author: speaker.as_deref().and_then(|s| Line::new(s).ok()),
+                        stale_after: None,
+                        fields: parsed_fields,
+                        aliases: parsed_aliases,
+                        sources: vec![source_line.clone()],
+                        valid_from: Some(captured_on),
+                        quotes: verified_quotes,
+                    });
+                }
+                CaptureCandidateOp::UpdateEntity {
+                    mention,
+                    expected_type,
+                    context_hints,
+                    body_append,
+                    fields,
+                    add_aliases,
+                    ..
+                } => {
+                    let parsed_expected = expected_type
+                        .as_deref()
+                        .map(|t| parse_known_type(&catalog, t))
+                        .transpose()?;
+                    let combined_hints = merge_hints(&context_hints, &known_text_hints, &mention);
+                    let target = self
+                        .resolve_mention_for_op(
+                            &mention,
+                            parsed_expected.as_ref(),
+                            &combined_hints,
+                            &declared_entity_temps,
+                            op_index,
+                            None,
+                            &mut clarifications,
+                            &mut entity_question_index,
+                        )
+                        .await?;
+                    let mut parsed_fields = BTreeMap::new();
+                    for (k, v) in fields {
+                        parsed_fields.insert(FieldName::new(&k)?, v);
+                    }
+                    let parsed_aliases = parse_aliases(add_aliases)?;
+                    operations.push(ChangeOp::UpdateEntity {
+                        target,
+                        title: None,
+                        body_append,
+                        body_replace: None,
+                        sensitive: None,
+                        stale_after: None,
+                        fields: parsed_fields,
+                        add_aliases: parsed_aliases,
+                        add_sources: vec![source_line.clone()],
+                        valid_from: Some(captured_on),
+                        quotes: verified_quotes,
+                    });
+                }
+                CaptureCandidateOp::CreateNote {
+                    temp_ref,
+                    entry_type,
+                    title,
+                    body,
+                    fields,
+                    entity_mentions,
+                    attribution,
+                    speaker,
+                    stale_after,
+                    ..
+                } => {
+                    let parsed_type = parse_extractable_type(&catalog, &entry_type)?;
+                    let parsed_temp = temp_ref.as_deref().map(TempRef::new).transpose()?;
+                    let parsed_title = Line::new(&title)?;
+                    let parsed_fields = parse_entry_fields(fields)?;
+                    let parsed_attribution =
+                        resolve_attribution(&attribution, speaker.as_deref(), &input.owner_names)?;
+                    let parsed_stale_after = stale_after
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|raw| {
+                            NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+                                IngestError::InvalidProposal(format!(
+                                    "invalid `stale_after` date `{raw}`"
+                                ))
+                            })
+                        })
+                        .transpose()?;
+
+                    let mut resolved_links = Vec::new();
+                    let mut resolved_body = body;
+                    for mention_spec in entity_mentions {
+                        let (mention, exp_type_raw, op_hints) = mention_spec.parts();
+                        let exp_type = exp_type_raw
+                            .map(|t| parse_known_type(&catalog, t))
+                            .transpose()?;
+                        let hints = merge_hints(op_hints, &known_text_hints, mention);
+                        let target = self
+                            .resolve_mention_for_op(
+                                mention,
+                                exp_type.as_ref(),
+                                &hints,
+                                &declared_entity_temps,
+                                op_index,
+                                None,
+                                &mut clarifications,
+                                &mut entity_question_index,
+                            )
+                            .await?;
+                        if let EntityTarget::Entry(ref id) = target {
+                            resolved_body =
+                                rewrite_mention_wikilink(&resolved_body, mention, id.as_str());
+                        } else if let EntityTarget::Temp(ref tref) = target {
+                            resolved_body =
+                                rewrite_mention_wikilink(&resolved_body, mention, tref.as_str());
+                        }
+                        if !resolved_links.contains(&target) {
+                            resolved_links.push(target);
+                        }
+                    }
+
+                    operations.push(ChangeOp::CreateNote {
+                        temp_ref: parsed_temp,
+                        entry_type: parsed_type,
+                        title: parsed_title,
+                        slug: None,
+                        body: resolved_body,
+                        sensitive: false,
+                        attribution: parsed_attribution,
+                        author: speaker.as_deref().and_then(|s| Line::new(s).ok()),
+                        stale_after: parsed_stale_after,
+                        fields: parsed_fields,
+                        links: resolved_links,
+                        sources: vec![source_line.clone()],
+                        quotes: verified_quotes,
+                    });
+                }
+                CaptureCandidateOp::InsertRow {
+                    temp_ref,
+                    table,
+                    cells,
+                    entity_mentions,
+                    context_hints,
+                    ..
+                } => {
+                    let table_slug = TableSlug::new(&table)?;
+                    let schema = table_map.get(&table_slug).ok_or_else(|| {
+                        IngestError::InvalidProposal(format!(
+                            "unknown or archived table `{table_slug}`"
+                        ))
+                    })?;
+                    let parsed_temp = temp_ref.as_deref().map(TempRef::new).transpose()?;
+
+                    let mut resolved_cells: BTreeMap<ColumnName, Value> = BTreeMap::new();
+                    for (raw_col, raw_val) in cells {
+                        let col_name = ColumnName::new(&raw_col)?;
+                        let Some(col_def) = schema.column(&col_name) else {
+                            return Err(IngestError::InvalidProposal(format!(
+                                "unknown column `{col_name}` on table `{table_slug}`"
+                            )));
+                        };
+                        if raw_val.is_null() {
+                            continue;
+                        }
+                        let next_val = self
+                            .resolve_row_cell_value(
+                                col_def,
+                                raw_val,
+                                entity_mentions.get(col_name.as_str()),
+                                &context_hints,
+                                &known_text_hints,
+                                &declared_entity_temps,
+                                &declared_row_temps,
+                                op_index,
+                                &mut clarifications,
+                                &mut entity_question_index,
+                            )
+                            .await?;
+                        resolved_cells.insert(col_name, next_val);
+                    }
+
+                    // Check required columns (if no default_value -> MissingField clarification).
+                    for col_def in &schema.columns {
+                        if col_def.required
+                            && !col_def.deprecated
+                            && !resolved_cells.contains_key(&col_def.name)
+                            && col_def.default_value.is_none()
+                        {
+                            let q_id = format!("q_{}", clarifications.len());
+                            clarifications.push(ClarificationQuestion {
+                                question_id: q_id,
+                                op_index,
+                                field: Some(col_def.name.as_str().to_owned()),
+                                prompt: format!(
+                                    "Missing required field `{}` for `{}`",
+                                    col_def.name, table_slug
+                                ),
+                                kind: ClarificationKind::MissingField {
+                                    op_index,
+                                    field: col_def.name.as_str().to_owned(),
+                                    table: Some(table_slug.clone()),
+                                },
+                                answer: None,
+                            });
+                        }
+                    }
+
+                    operations.push(ChangeOp::InsertRow {
+                        temp_ref: parsed_temp,
+                        table: table_slug,
+                        cells: resolved_cells,
+                        source: Some(source_line.clone()),
+                        quotes: verified_quotes,
+                    });
+                }
+                CaptureCandidateOp::UpdateRow {
+                    table,
+                    row_id,
+                    cells,
+                    entity_mentions,
+                    context_hints,
+                    ..
+                } => {
+                    let table_slug = TableSlug::new(&table)?;
+                    let schema = table_map.get(&table_slug).ok_or_else(|| {
+                        IngestError::InvalidProposal(format!(
+                            "unknown or archived table `{table_slug}`"
+                        ))
+                    })?;
+                    let parsed_row_id =
+                        RowTarget::parse(&row_id).map_err(IngestError::InvalidProposal)?;
+                    if let RowTarget::Row(ref rid) = parsed_row_id {
+                        let _ = self.memory.get_row(&table_slug, rid).await?;
+                    }
+
+                    let mut resolved_cells: BTreeMap<ColumnName, Option<Value>> = BTreeMap::new();
+                    for (raw_col, maybe_val) in cells {
+                        let col_name = ColumnName::new(&raw_col)?;
+                        let Some(col_def) = schema.column(&col_name) else {
+                            return Err(IngestError::InvalidProposal(format!(
+                                "unknown column `{col_name}` on table `{table_slug}`"
+                            )));
+                        };
+                        match maybe_val {
+                            Some(val) if !val.is_null() => {
+                                let next_val = self
+                                    .resolve_row_cell_value(
+                                        col_def,
+                                        val,
+                                        entity_mentions.get(col_name.as_str()),
+                                        &context_hints,
+                                        &known_text_hints,
+                                        &declared_entity_temps,
+                                        &declared_row_temps,
+                                        op_index,
+                                        &mut clarifications,
+                                        &mut entity_question_index,
+                                    )
+                                    .await?;
+                                resolved_cells.insert(col_name, Some(next_val));
+                            }
+                            _ => {
+                                resolved_cells.insert(col_name, None);
+                            }
+                        }
+                    }
+
+                    operations.push(ChangeOp::UpdateRow {
+                        table: table_slug,
+                        row_id: parsed_row_id,
+                        cells: resolved_cells,
+                        source: Some(Some(source_line.clone())),
+                        quotes: verified_quotes,
+                    });
+                }
+            }
+        }
+
+        // 6. Determine ChangeSetStatus & persist.
+        let now = Utc::now();
+        let changeset_id = new_changeset_id()?;
+        let final_summary = summary.unwrap_or_else(|| {
+            if operations.is_empty() {
+                "No durable changes captured".to_owned()
+            } else {
+                format!("Captured {} operation(s)", operations.len())
+            }
+        });
+
+        let mut changeset = ChangeSet {
+            id: changeset_id,
+            status: ChangeSetStatus::PendingReview,
+            source_kind: input.source_kind.clone(),
+            source_reference: input.source_reference.clone(),
+            raw_archive_hash,
+            summary: final_summary,
+            operations,
+            clarifications,
+            undo_log: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        if !changeset.clarifications.is_empty() {
+            changeset.status = ChangeSetStatus::NeedsClarification;
+            return Ok(self.memory.insert_changeset(&changeset).await?);
+        }
+
+        if is_auto_apply_eligible(&changeset, &table_map) {
+            let embeddings = self.compute_op_embeddings(&changeset.operations).await;
+            return Ok(self
+                .memory
+                .create_and_commit_changeset(changeset, &catalog, &embeddings)
+                .await?);
+        }
+
+        Ok(self.memory.insert_changeset(&changeset).await?)
+    }
+
+    pub async fn resolve_changeset(
+        &self,
+        id: &ChangeSetId,
+        responses: Vec<ClarificationResponse>,
+    ) -> Result<ChangeSet, IngestError> {
+        let mut changeset = self.memory.get_changeset(id).await?;
+        if changeset.status != ChangeSetStatus::NeedsClarification {
+            return Err(IngestError::Store(mnemosyne_store::StoreError::Conflict(
+                format!(
+                    "changeset `{id}` is `{}`; only `needs_clarification` changesets can be resolved",
+                    changeset.status.as_str()
+                ),
+            )));
+        }
+
+        let catalog = self.entry_types();
+        let table_records = self.memory.list_tables(false).await?;
+        let table_map: BTreeMap<TableSlug, TableSchema> = table_records
+            .into_iter()
+            .map(|rec| (rec.schema.slug.clone(), rec.schema))
+            .collect();
+
+        let mut skipped_ops: BTreeSet<usize> = BTreeSet::new();
+        let mut prepended_entities: Vec<ChangeOp> = Vec::new();
+        let mut used_temp_refs: BTreeSet<String> = collect_temp_ref_names(&changeset.operations);
+
+        for resp in responses {
+            let Some(q_idx) = changeset
+                .clarifications
+                .iter()
+                .position(|q| q.question_id == resp.question_id)
+            else {
+                return Err(IngestError::InvalidProposal(format!(
+                    "unknown clarification question `{}`",
+                    resp.question_id
+                )));
+            };
+
+            let question = changeset.clarifications[q_idx].clone();
+            match &resp.answer {
+                ClarificationAnswer::SelectEntity { entry_id } => {
+                    let entry = self.memory.get_entry(entry_id).await?;
+                    if entry.status == mnemosyne_core::LifecycleStatus::Archived {
+                        return Err(IngestError::InvalidProposal(format!(
+                            "selected entry `{entry_id}` is archived"
+                        )));
+                    }
+                    let mention = match &question.kind {
+                        ClarificationKind::AmbiguousEntity {
+                            mention,
+                            expected_type,
+                            ..
+                        } => {
+                            if let Some(exp) = expected_type
+                                && &entry.entry_type != exp
+                            {
+                                return Err(IngestError::InvalidProposal(format!(
+                                    "selected entry `{entry_id}` has type `{}`, expected `{exp}`",
+                                    entry.entry_type
+                                )));
+                            }
+                            mention.clone()
+                        }
+                        ClarificationKind::ConfirmNewEntity {
+                            mention,
+                            proposed_type: _,
+                        } => mention.clone(),
+                        ClarificationKind::MissingField { .. } => {
+                            return Err(IngestError::InvalidProposal(
+                                "cannot answer `missing_field` with `select_entity`".to_owned(),
+                            ));
+                        }
+                    };
+                    bind_mention_across_ops(
+                        &mut changeset.operations,
+                        &table_map,
+                        &mention,
+                        entry_id.as_str(),
+                    );
+                }
+                ClarificationAnswer::CreateNewEntity { title, entry_type } => {
+                    let (mention, default_type) = match &question.kind {
+                        ClarificationKind::ConfirmNewEntity {
+                            mention,
+                            proposed_type,
+                        } => (mention.clone(), proposed_type.clone()),
+                        ClarificationKind::AmbiguousEntity {
+                            mention,
+                            expected_type,
+                            ..
+                        } => (
+                            mention.clone(),
+                            expected_type
+                                .clone()
+                                .unwrap_or_else(|| EntryTypeName::new("person").expect("valid")),
+                        ),
+                        ClarificationKind::MissingField { .. } => {
+                            return Err(IngestError::InvalidProposal(
+                                "cannot answer `missing_field` with `create_new_entity`".to_owned(),
+                            ));
+                        }
+                    };
+                    let entity_type = entry_type.clone().unwrap_or(default_type);
+                    let _ = parse_extractable_type(&catalog, entity_type.as_str())?;
+                    let entity_title = match title {
+                        Some(t) => t.clone(),
+                        None => Line::new(&mention)?,
+                    };
+                    let temp_ref = fresh_temp_ref(&entity_type, &mut used_temp_refs);
+                    let source_line = Line::new(&format!(
+                        "{}:{}",
+                        changeset.source_kind, changeset.source_reference
+                    ))?;
+                    prepended_entities.push(ChangeOp::CreateEntity {
+                        temp_ref: Some(temp_ref.clone()),
+                        entry_type: entity_type,
+                        title: entity_title,
+                        slug: None,
+                        body: String::new(),
+                        sensitive: false,
+                        attribution: ClaimAttribution::StatedByOwner,
+                        author: None,
+                        stale_after: None,
+                        fields: BTreeMap::new(),
+                        aliases: Vec::new(),
+                        sources: vec![source_line],
+                        valid_from: Some(changeset.created_at.date_naive()),
+                        quotes: Vec::new(),
+                    });
+                    bind_mention_across_ops(
+                        &mut changeset.operations,
+                        &table_map,
+                        &mention,
+                        temp_ref.as_str(),
+                    );
+                }
+                ClarificationAnswer::ProvideField { value } => {
+                    let ClarificationKind::MissingField {
+                        op_index,
+                        field,
+                        table: _,
+                    } = &question.kind
+                    else {
+                        return Err(IngestError::InvalidProposal(
+                            "cannot answer entity question with `provide_field`".to_owned(),
+                        ));
+                    };
+                    let Some(op) = changeset.operations.get_mut(*op_index) else {
+                        return Err(IngestError::InvalidProposal(format!(
+                            "operation index {op_index} out of bounds"
+                        )));
+                    };
+                    match op {
+                        ChangeOp::InsertRow { table, cells, .. } => {
+                            let schema = table_map.get(table).ok_or_else(|| {
+                                IngestError::InvalidProposal(format!("unknown table `{table}`"))
+                            })?;
+                            let col_name = ColumnName::new(field)?;
+                            let col_def = schema.column(&col_name).ok_or_else(|| {
+                                IngestError::InvalidProposal(format!(
+                                    "unknown column `{col_name}` on `{table}`"
+                                ))
+                            })?;
+                            let parsed =
+                                CellValue::from_json(col_def, value)?.ok_or_else(|| {
+                                    IngestError::InvalidProposal(format!(
+                                        "required field `{col_name}` cannot be null"
+                                    ))
+                                })?;
+                            cells.insert(col_name, parsed.to_json_value());
+                        }
+                        ChangeOp::CreateEntity { fields, .. } => {
+                            fields.insert(FieldName::new(field)?, value.clone());
+                        }
+                        ChangeOp::UpdateEntity { fields, .. } => {
+                            fields.insert(FieldName::new(field)?, Some(value.clone()));
+                        }
+                        _ => {
+                            return Err(IngestError::InvalidProposal(
+                                "target operation does not accept field answers".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                ClarificationAnswer::SkipOperation => {
+                    skipped_ops.insert(question.op_index);
+                }
+            }
+
+            changeset.clarifications[q_idx].answer = Some(resp.answer);
+        }
+
+        if !skipped_ops.is_empty() {
+            let mut filtered_ops = Vec::with_capacity(changeset.operations.len());
+            for (idx, op) in changeset.operations.into_iter().enumerate() {
+                if !skipped_ops.contains(&idx) {
+                    filtered_ops.push(op);
+                }
+            }
+            changeset.operations = filtered_ops;
+            for q in &mut changeset.clarifications {
+                if skipped_ops.contains(&q.op_index) && q.answer.is_none() {
+                    q.answer = Some(ClarificationAnswer::SkipOperation);
+                }
+            }
+        }
+
+        if !prepended_entities.is_empty() {
+            let shift = prepended_entities.len();
+            prepended_entities.extend(changeset.operations);
+            changeset.operations = prepended_entities;
+            for q in &mut changeset.clarifications {
+                q.op_index += shift;
+            }
+        }
+
+        changeset.updated_at = Utc::now();
+
+        let all_answered = changeset.clarifications.iter().all(|q| q.answer.is_some());
+        if !all_answered {
+            changeset.status = ChangeSetStatus::NeedsClarification;
+            return Ok(self.memory.update_changeset(&changeset).await?);
+        }
+
+        if is_auto_apply_eligible(&changeset, &table_map) {
+            let embeddings = self.compute_op_embeddings(&changeset.operations).await;
+            return Ok(self
+                .memory
+                .update_and_commit_changeset(changeset, &catalog, &embeddings)
+                .await?);
+        }
+
+        changeset.status = ChangeSetStatus::PendingReview;
+        Ok(self.memory.update_changeset(&changeset).await?)
+    }
+
+    pub async fn commit_changeset(
+        &self,
+        id: &ChangeSetId,
+        edited_operations: Option<Vec<ChangeOp>>,
+    ) -> Result<ChangeSet, IngestError> {
+        let catalog = self.entry_types();
+        let ops_for_embed = match &edited_operations {
+            Some(ops) => ops.clone(),
+            None => self.memory.get_changeset(id).await?.operations,
+        };
+        let embeddings = self.compute_op_embeddings(&ops_for_embed).await;
+        Ok(self
+            .memory
+            .commit_changeset(id, edited_operations, &catalog, &embeddings)
+            .await?)
+    }
+
+    async fn compute_op_embeddings(&self, operations: &[ChangeOp]) -> BTreeMap<usize, Vec<f32>> {
+        let mut embeddings = BTreeMap::new();
+        let Some(embedder) = self.embedder() else {
+            return embeddings;
+        };
+        for (idx, op) in operations.iter().enumerate() {
+            let input = match op {
+                ChangeOp::CreateEntity {
+                    title,
+                    aliases,
+                    fields,
+                    body,
+                    ..
+                } => {
+                    let alias_strs: Vec<String> = aliases.iter().map(|a| a.normalized()).collect();
+                    let field_map: BTreeMap<String, Value> = fields
+                        .iter()
+                        .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
+                        .collect();
+                    Some(mnemosyne_store::embedding_input_for_entry(
+                        title.as_str(),
+                        &alias_strs,
+                        &field_map,
+                        body,
+                    ))
+                }
+                ChangeOp::CreateNote {
+                    title,
+                    fields,
+                    body,
+                    ..
+                } => {
+                    let field_map: BTreeMap<String, Value> = fields
+                        .iter()
+                        .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
+                        .collect();
+                    Some(mnemosyne_store::embedding_input_for_entry(
+                        title.as_str(),
+                        &[],
+                        &field_map,
+                        body,
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(text) = input
+                && let Ok(vec) = embedder.embed(&text).await
+            {
+                embeddings.insert(idx, vec);
+            }
+        }
+        embeddings
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_mention_for_op(
+        &self,
+        raw_mention: &str,
+        expected_type: Option<&EntryTypeName>,
+        context_hints: &[String],
+        declared_entity_temps: &BTreeMap<TempRef, (EntryTypeName, String)>,
+        op_index: usize,
+        field: Option<String>,
+        clarifications: &mut Vec<ClarificationQuestion>,
+        entity_question_index: &mut BTreeMap<ClarificationKey, usize>,
+    ) -> Result<EntityTarget, IngestError> {
+        let trimmed = raw_mention.trim();
+        if trimmed.is_empty() {
+            return Err(IngestError::InvalidProposal(
+                "entity mention cannot be empty".to_owned(),
+            ));
+        }
+
+        // Check intra-bundle $temp_ref or matching CreateEntity title.
+        if trimmed.starts_with('$') {
+            let temp_ref = TempRef::new(trimmed)?;
+            if !declared_entity_temps.contains_key(&temp_ref) {
+                return Err(IngestError::InvalidProposal(format!(
+                    "reference to undeclared entity temp_ref `{temp_ref}`"
+                )));
+            }
+            return Ok(EntityTarget::Temp(temp_ref));
+        }
+
+        let norm_mention = normalize_alias(trimmed);
+        for (temp_ref, (temp_type, temp_title_norm)) in declared_entity_temps {
+            if temp_title_norm == &norm_mention
+                && expected_type.is_none_or(|wanted| wanted == temp_type)
+            {
+                return Ok(EntityTarget::Temp(temp_ref.clone()));
+            }
+        }
+
+        match self
+            .memory
+            .resolve_entity_with_hints(trimmed, expected_type, context_hints)
+            .await?
+        {
+            ResolveEntityOutcome::Exact { entity } => Ok(EntityTarget::Entry(entity.entry_id)),
+            ResolveEntityOutcome::Ambiguous { candidates } => {
+                let mut candidate_ids: Vec<EntryId> =
+                    candidates.iter().map(|c| c.entry_id.clone()).collect();
+                candidate_ids.sort();
+                let key = ClarificationKey::Ambiguous(norm_mention, candidate_ids);
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    entity_question_index.entry(key)
+                {
+                    let q_idx = clarifications.len();
+                    entry.insert(q_idx);
+                    clarifications.push(ClarificationQuestion {
+                        question_id: format!("q_{q_idx}"),
+                        op_index,
+                        field,
+                        prompt: format!("Multiple entities match `{trimmed}`; which one?"),
+                        kind: ClarificationKind::AmbiguousEntity {
+                            mention: trimmed.to_owned(),
+                            expected_type: expected_type.cloned(),
+                            candidates: candidates
+                                .into_iter()
+                                .map(clarification_option_from_candidate)
+                                .collect(),
+                        },
+                        answer: None,
+                    });
+                }
+                Ok(EntityTarget::Unresolved(Line::new(trimmed)?))
+            }
+            ResolveEntityOutcome::NotFound => {
+                let proposed_type = expected_type
+                    .cloned()
+                    .unwrap_or_else(|| EntryTypeName::new("person").expect("valid"));
+                let key =
+                    ClarificationKey::NewEntity(norm_mention, proposed_type.as_str().to_owned());
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    entity_question_index.entry(key)
+                {
+                    let q_idx = clarifications.len();
+                    entry.insert(q_idx);
+                    clarifications.push(ClarificationQuestion {
+                        question_id: format!("q_{q_idx}"),
+                        op_index,
+                        field,
+                        prompt: format!(
+                            "No existing `{}` named `{trimmed}` found; create a new entity or select an existing one?",
+                            proposed_type
+                        ),
+                        kind: ClarificationKind::ConfirmNewEntity {
+                            mention: trimmed.to_owned(),
+                            proposed_type,
+                        },
+                        answer: None,
+                    });
+                }
+                Ok(EntityTarget::Unresolved(Line::new(trimmed)?))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_row_cell_value(
+        &self,
+        col_def: &mnemosyne_tables::ColumnDef,
+        raw_val: Value,
+        col_mention: Option<&CaptureEntityMention>,
+        op_hints: &[String],
+        known_text_hints: &[String],
+        declared_entity_temps: &BTreeMap<TempRef, (EntryTypeName, String)>,
+        declared_row_temps: &BTreeMap<TempRef, TableSlug>,
+        op_index: usize,
+        clarifications: &mut Vec<ClarificationQuestion>,
+        entity_question_index: &mut BTreeMap<ClarificationKey, usize>,
+    ) -> Result<Value, IngestError> {
+        match &col_def.column_type {
+            ColumnType::EntityRef { target_types } => {
+                let text = raw_val.as_str().ok_or_else(|| {
+                    IngestError::InvalidProposal(format!(
+                        "column `{}` expects an entity ID, temp_ref, or entity name",
+                        col_def.name
+                    ))
+                })?;
+                let (mention_str, extra_hints) = match col_mention {
+                    Some(m) => {
+                        let (m_name, _, m_hints) = m.parts();
+                        (if text.trim().is_empty() { m_name } else { text }, m_hints)
+                    }
+                    None => (text, &[][..]),
+                };
+                let expected_type = (target_types.len() == 1).then(|| &target_types[0]);
+                let mut combined = merge_hints(op_hints, known_text_hints, mention_str);
+                combined.extend(extra_hints.iter().cloned());
+
+                let resolved = self
+                    .resolve_mention_for_op(
+                        mention_str,
+                        expected_type,
+                        &combined,
+                        declared_entity_temps,
+                        op_index,
+                        Some(col_def.name.as_str().to_owned()),
+                        clarifications,
+                        entity_question_index,
+                    )
+                    .await?;
+                if let EntityTarget::Entry(ref id) = resolved {
+                    // Validate entry exists and matches target_types.
+                    let entry = self.memory.get_entry(id).await?;
+                    if !target_types.is_empty() && !target_types.contains(&entry.entry_type) {
+                        return Err(IngestError::InvalidProposal(format!(
+                            "column `{}` cannot reference `{}` of type `{}`",
+                            col_def.name, id, entry.entry_type
+                        )));
+                    }
+                }
+                Ok(Value::String(resolved.as_str().to_owned()))
+            }
+            ColumnType::MultiEntityRef { target_types } => {
+                let items = raw_val.as_array().ok_or_else(|| {
+                    IngestError::InvalidProposal(format!(
+                        "column `{}` expects an array of entity refs",
+                        col_def.name
+                    ))
+                })?;
+                let expected_type = (target_types.len() == 1).then(|| &target_types[0]);
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let mention_str = item.as_str().ok_or_else(|| {
+                        IngestError::InvalidProposal(format!(
+                            "column `{}` items must be strings",
+                            col_def.name
+                        ))
+                    })?;
+                    let combined = merge_hints(op_hints, known_text_hints, mention_str);
+                    let resolved = self
+                        .resolve_mention_for_op(
+                            mention_str,
+                            expected_type,
+                            &combined,
+                            declared_entity_temps,
+                            op_index,
+                            Some(col_def.name.as_str().to_owned()),
+                            clarifications,
+                            entity_question_index,
+                        )
+                        .await?;
+                    out.push(Value::String(resolved.as_str().to_owned()));
+                }
+                Ok(Value::Array(out))
+            }
+            ColumnType::RowRef { target_table } => {
+                let text = raw_val
+                    .as_str()
+                    .ok_or_else(|| {
+                        IngestError::InvalidProposal(format!(
+                            "column `{}` expects a row_id or $temp_ref",
+                            col_def.name
+                        ))
+                    })?
+                    .trim();
+                if text.starts_with('$') {
+                    let tref = TempRef::new(text)?;
+                    let Some(actual_table) = declared_row_temps.get(&tref) else {
+                        return Err(IngestError::InvalidProposal(format!(
+                            "column `{}` references undeclared row temp_ref `{tref}`",
+                            col_def.name
+                        )));
+                    };
+                    if actual_table != target_table {
+                        return Err(IngestError::InvalidProposal(format!(
+                            "column `{}` expects row in `{target_table}`, got `{actual_table}`",
+                            col_def.name
+                        )));
+                    }
+                    Ok(Value::String(tref.as_str().to_owned()))
+                } else {
+                    let cell = CellValue::from_json(col_def, &raw_val)?
+                        .ok_or_else(|| IngestError::InvalidProposal("empty row_ref".to_owned()))?;
+                    if let CellValue::RowRef(ref row_id) = cell {
+                        let _ = self.memory.get_row(target_table, row_id).await?;
+                    }
+                    Ok(cell.to_json_value())
+                }
+            }
+            _ => {
+                let cell = CellValue::from_json(col_def, &raw_val)?.ok_or_else(|| {
+                    IngestError::InvalidProposal(format!("null cell `{}`", col_def.name))
+                })?;
+                Ok(cell.to_json_value())
+            }
+        }
+    }
+}
+
+fn is_auto_apply_eligible(
+    changeset: &ChangeSet,
+    table_map: &BTreeMap<TableSlug, TableSchema>,
+) -> bool {
+    if changeset.operations.is_empty() || !is_owner_direct_source(&changeset.source_kind) {
+        return false;
+    }
+    changeset.operations.iter().all(|op| match op {
+        ChangeOp::InsertRow { table, .. } | ChangeOp::UpdateRow { table, .. } => table_map
+            .get(table)
+            .is_some_and(|schema| schema.review_policy == TableReviewPolicy::AutoApply),
+        ChangeOp::CreateEntity { .. }
+        | ChangeOp::UpdateEntity { .. }
+        | ChangeOp::CreateNote { .. }
+        | ChangeOp::CreateTrigger { .. } => false,
+    })
+}
+
+fn bind_mention_across_ops(
+    operations: &mut [ChangeOp],
+    table_map: &BTreeMap<TableSlug, TableSchema>,
+    mention: &str,
+    replacement: &str,
+) {
+    let norm_mention = normalize_alias(mention);
+    for op in operations {
+        match op {
+            ChangeOp::UpdateEntity { target, .. } => {
+                if let EntityTarget::Unresolved(line) = target
+                    && normalize_alias(line.as_str()) == norm_mention
+                    && let Ok(next) = EntityTarget::parse(replacement)
+                {
+                    *target = next;
+                }
+            }
+            ChangeOp::CreateNote { body, links, .. } => {
+                for link in links.iter_mut() {
+                    if let EntityTarget::Unresolved(line) = link
+                        && normalize_alias(line.as_str()) == norm_mention
+                        && let Ok(next) = EntityTarget::parse(replacement)
+                    {
+                        *link = next;
+                    }
+                }
+                *body = rewrite_mention_wikilink(body, mention, replacement);
+            }
+            ChangeOp::InsertRow { table, cells, .. } => {
+                let Some(schema) = table_map.get(table) else {
+                    continue;
+                };
+                for (col_name, val) in cells.iter_mut() {
+                    let Some(col_def) = schema.column(col_name) else {
+                        continue;
+                    };
+                    replace_unresolved_in_cell(col_def, val, &norm_mention, replacement);
+                }
+            }
+            ChangeOp::UpdateRow { table, cells, .. } => {
+                let Some(schema) = table_map.get(table) else {
+                    continue;
+                };
+                for (col_name, maybe_val) in cells.iter_mut() {
+                    let Some(val) = maybe_val else {
+                        continue;
+                    };
+                    let Some(col_def) = schema.column(col_name) else {
+                        continue;
+                    };
+                    replace_unresolved_in_cell(col_def, val, &norm_mention, replacement);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn replace_unresolved_in_cell(
+    col_def: &mnemosyne_tables::ColumnDef,
+    val: &mut Value,
+    norm_mention: &str,
+    replacement: &str,
+) {
+    match &col_def.column_type {
+        ColumnType::EntityRef { .. } => {
+            if let Some(s) = val.as_str()
+                && normalize_alias(s) == norm_mention
+            {
+                *val = Value::String(replacement.to_owned());
+            }
+        }
+        ColumnType::MultiEntityRef { .. } => {
+            if let Some(items) = val.as_array_mut() {
+                for item in items {
+                    if let Some(s) = item.as_str()
+                        && normalize_alias(s) == norm_mention
+                    {
+                        *item = Value::String(replacement.to_owned());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_mention_wikilink(body: &str, mention: &str, target_id: &str) -> String {
+    let norm_mention = normalize_alias(mention);
+    rewrite_links(body, |target| {
+        (normalize_alias(target) == norm_mention).then(|| target_id.to_owned())
+    })
+}
+
+fn collect_temp_ref_names(operations: &[ChangeOp]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for op in operations {
+        match op {
+            ChangeOp::CreateEntity {
+                temp_ref: Some(t), ..
+            }
+            | ChangeOp::CreateNote {
+                temp_ref: Some(t), ..
+            }
+            | ChangeOp::InsertRow {
+                temp_ref: Some(t), ..
+            } => {
+                names.insert(t.as_str().to_owned());
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+fn fresh_temp_ref(entry_type: &EntryTypeName, used: &mut BTreeSet<String>) -> TempRef {
+    for n in 1usize.. {
+        let candidate = format!("$new_{}_{n}", entry_type.as_str().replace('.', "_"));
+        if used.insert(candidate.clone())
+            && let Ok(tref) = TempRef::new(&candidate)
+        {
+            return tref;
+        }
+    }
+    unreachable!("infinite counter")
+}
+
+fn clarification_option_from_candidate(candidate: EntityCandidate) -> ClarificationOption {
+    let mut details = Vec::new();
+    if let Some(org) = candidate
+        .fields
+        .get("org")
+        .or_else(|| candidate.fields.get("organization"))
+        .and_then(Value::as_str)
+    {
+        details.push(org.to_owned());
+    }
+    if let Some(role) = candidate.fields.get("role").and_then(Value::as_str) {
+        details.push(role.to_owned());
+    }
+    if let Some(phone) = candidate.fields.get("phone").and_then(Value::as_str) {
+        details.push(phone.to_owned());
+    }
+    let detail = (!details.is_empty()).then(|| details.join(", "));
+    ClarificationOption {
+        entry_id: candidate.entry_id,
+        label: candidate.title,
+        detail,
+    }
+}
+
+fn merge_hints(op_hints: &[String], known_text_hints: &[String], mention: &str) -> Vec<String> {
+    let norm_mention = normalize_alias(mention);
+    let mut merged = Vec::new();
+    for hint in op_hints.iter().chain(known_text_hints.iter()) {
+        let norm_hint = normalize_alias(hint);
+        if !norm_hint.is_empty() && norm_hint != norm_mention && !merged.contains(hint) {
+            merged.push(hint.clone());
+        }
+    }
+    merged
+}
+
+fn collect_declared_temp_refs(
+    candidates: &[(CaptureCandidateOp, Vec<String>)],
+) -> Result<DeclaredTempRefs, IngestError> {
+    let mut entity_temps = BTreeMap::new();
+    let mut row_temps = BTreeMap::new();
+    for (op, _) in candidates {
+        match op {
+            CaptureCandidateOp::CreateEntity {
+                temp_ref: Some(raw),
+                entry_type,
+                title,
+                ..
+            }
+            | CaptureCandidateOp::CreateNote {
+                temp_ref: Some(raw),
+                entry_type,
+                title,
+                ..
+            } => {
+                let tref = TempRef::new(raw)?;
+                if entity_temps.contains_key(&tref) || row_temps.contains_key(&tref) {
+                    return Err(IngestError::InvalidProposal(format!(
+                        "duplicate temp_ref `{tref}`"
+                    )));
+                }
+                entity_temps.insert(
+                    tref,
+                    (EntryTypeName::new(entry_type)?, normalize_alias(title)),
+                );
+            }
+            CaptureCandidateOp::InsertRow {
+                temp_ref: Some(raw),
+                table,
+                ..
+            } => {
+                let tref = TempRef::new(raw)?;
+                if entity_temps.contains_key(&tref) || row_temps.contains_key(&tref) {
+                    return Err(IngestError::InvalidProposal(format!(
+                        "duplicate temp_ref `{tref}`"
+                    )));
+                }
+                row_temps.insert(tref, TableSlug::new(table)?);
+            }
+            _ => {}
+        }
+    }
+    Ok((entity_temps, row_temps))
+}
+
+fn parse_extractable_type(
+    catalog: &EntryTypeCatalog,
+    raw: &str,
+) -> Result<EntryTypeName, IngestError> {
+    let name = EntryTypeName::new(raw)?;
+    let Some(def) = catalog.get(name.as_str()) else {
+        return Err(IngestError::InvalidProposal(format!(
+            "unknown entry type `{name}`"
+        )));
+    };
+    if !def.extractable {
+        return Err(IngestError::InvalidProposal(format!(
+            "entry type `{name}` is not extractable"
+        )));
+    }
+    Ok(name)
+}
+
+fn parse_known_type(catalog: &EntryTypeCatalog, raw: &str) -> Result<EntryTypeName, IngestError> {
+    let name = EntryTypeName::new(raw)?;
+    if catalog.get(name.as_str()).is_none() {
+        return Err(IngestError::InvalidProposal(format!(
+            "unknown entry type `{name}`"
+        )));
+    }
+    Ok(name)
+}
+
+fn parse_entry_fields(
+    raw: BTreeMap<String, Value>,
+) -> Result<BTreeMap<FieldName, Value>, IngestError> {
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        if !v.is_null() {
+            out.insert(FieldName::new(&k)?, v);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_aliases(raw: Vec<String>) -> Result<Vec<EntityAlias>, IngestError> {
+    raw.into_iter()
+        .map(|s| EntityAlias::new(&s).map_err(IngestError::from))
+        .collect()
+}
+
+fn resolve_attribution(
+    claimed: &str,
+    speaker: Option<&str>,
+    owner_names: &[String],
+) -> Result<ClaimAttribution, IngestError> {
+    let claimed: ClaimAttribution = claimed
+        .parse()
+        .map_err(|err| IngestError::InvalidProposal(format!("{err}")))?;
+    if claimed.is_inferred() || owner_names.is_empty() {
+        return Ok(claimed);
+    }
+    let Some(speaker) = speaker.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(claimed);
+    };
+    let norm_speaker = normalize_for_matching(speaker);
+    let spoken_by_owner = owner_names.iter().any(|owner| {
+        let owner = normalize_for_matching(owner);
+        !owner.is_empty()
+            && (norm_speaker == owner || norm_speaker.split(' ').any(|word| word == owner))
+    });
+    Ok(if spoken_by_owner {
+        ClaimAttribution::StatedByOwner
+    } else {
+        ClaimAttribution::StatedByOther
+    })
+}
+
+fn candidate_confidence(op: &CaptureCandidateOp) -> Option<f64> {
+    match op {
+        CaptureCandidateOp::CreateEntity { confidence, .. }
+        | CaptureCandidateOp::UpdateEntity { confidence, .. }
+        | CaptureCandidateOp::CreateNote { confidence, .. }
+        | CaptureCandidateOp::InsertRow { confidence, .. }
+        | CaptureCandidateOp::UpdateRow { confidence, .. } => *confidence,
+    }
+}
+
+fn candidate_quotes(op: &CaptureCandidateOp) -> &[String] {
+    match op {
+        CaptureCandidateOp::CreateEntity { quotes, .. }
+        | CaptureCandidateOp::UpdateEntity { quotes, .. }
+        | CaptureCandidateOp::CreateNote { quotes, .. }
+        | CaptureCandidateOp::InsertRow { quotes, .. }
+        | CaptureCandidateOp::UpdateRow { quotes, .. } => quotes,
+    }
+}
+
+fn verify_quotes(part_text: &str, quotes: &[String]) -> Vec<String> {
+    let searchable = normalize_for_matching(part_text);
+    quotes
+        .iter()
+        .map(|quote| quote.trim())
+        .filter(|quote| !quote.is_empty() && quote.chars().count() <= MAX_QUOTE_CHARS)
+        .filter(|quote| searchable.contains(&normalize_for_matching(quote)))
+        .take(MAX_QUOTES)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn check_candidate_secrets(op: &CaptureCandidateOp) -> Result<(), IngestError> {
+    let mut texts: Vec<String> = Vec::new();
+    match op {
+        CaptureCandidateOp::CreateEntity {
+            title,
+            body,
+            fields,
+            aliases,
+            quotes,
+            ..
+        } => {
+            texts.push(title.clone());
+            texts.push(body.clone());
+            texts.extend(aliases.iter().cloned());
+            texts.extend(quotes.iter().cloned());
+            collect_json_strings(fields, &mut texts);
+        }
+        CaptureCandidateOp::UpdateEntity {
+            mention,
+            body_append,
+            fields,
+            add_aliases,
+            quotes,
+            ..
+        } => {
+            texts.push(mention.clone());
+            if let Some(b) = body_append {
+                texts.push(b.clone());
+            }
+            texts.extend(add_aliases.iter().cloned());
+            texts.extend(quotes.iter().cloned());
+            for val in fields.values().flatten() {
+                collect_json_value_strings(val, &mut texts);
+            }
+        }
+        CaptureCandidateOp::CreateNote {
+            title,
+            body,
+            fields,
+            quotes,
+            ..
+        } => {
+            texts.push(title.clone());
+            texts.push(body.clone());
+            texts.extend(quotes.iter().cloned());
+            collect_json_strings(fields, &mut texts);
+        }
+        CaptureCandidateOp::InsertRow { cells, quotes, .. } => {
+            texts.extend(quotes.iter().cloned());
+            collect_json_strings(cells, &mut texts);
+        }
+        CaptureCandidateOp::UpdateRow { cells, quotes, .. } => {
+            texts.extend(quotes.iter().cloned());
+            for val in cells.values().flatten() {
+                collect_json_value_strings(val, &mut texts);
+            }
+        }
+    }
+    let joined = texts.join("\n");
+    if let Some(kind) = find_secret(&joined) {
+        return Err(IngestError::InvalidProposal(format!(
+            "extracted operation contains {kind}; refusing"
+        )));
+    }
+    Ok(())
+}
+
+fn collect_json_strings(map: &BTreeMap<String, Value>, out: &mut Vec<String>) {
+    for val in map.values() {
+        collect_json_value_strings(val, out);
+    }
+}
+
+fn collect_json_value_strings(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_json_value_strings(item, out);
+            }
+        }
+        Value::Object(obj) => {
+            for v in obj.values() {
+                collect_json_value_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn format_column_type(column_type: &ColumnType) -> String {
+    match column_type {
+        ColumnType::Text => "text".to_owned(),
+        ColumnType::Integer => "integer".to_owned(),
+        ColumnType::Decimal { scale } => format!("decimal(scale={scale})"),
+        ColumnType::Money {
+            default_currency: Some(curr),
+        } => format!("money({curr})"),
+        ColumnType::Money {
+            default_currency: None,
+        } => "money".to_owned(),
+        ColumnType::Bool => "bool".to_owned(),
+        ColumnType::Date => "date(YYYY-MM-DD)".to_owned(),
+        ColumnType::DateTime => "datetime(RFC3339)".to_owned(),
+        ColumnType::Enum { values } => format!("enum({})", values.join(",")),
+        ColumnType::EntityRef { target_types } => {
+            if target_types.is_empty() {
+                "entity_ref".to_owned()
+            } else {
+                let types: Vec<&str> = target_types.iter().map(|t| t.as_str()).collect();
+                format!("entity_ref({})", types.join("|"))
+            }
+        }
+        ColumnType::RowRef { target_table } => format!("row_ref({target_table})"),
+        ColumnType::MultiEntityRef { target_types } => {
+            if target_types.is_empty() {
+                "multi_entity_ref".to_owned()
+            } else {
+                let types: Vec<&str> = target_types.iter().map(|t| t.as_str()).collect();
+                format!("multi_entity_ref({})", types.join("|"))
+            }
+        }
+        ColumnType::Attachment => "attachment".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mnemosyne_core::{ClaimAttribution, LifecycleStatus, seed_types};
+    use mnemosyne_llm::{ModelRouter, ScriptedChatModel};
+    use mnemosyne_store::NewEntry;
+    use mnemosyne_tables::{
+        ColumnDef, ColumnName, ColumnType, CurrencyCode, TableReviewPolicy, TableSchemaFields,
+        TableStatus,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    async fn test_env(
+        scripted_answers: Vec<String>,
+    ) -> (tempfile::TempDir, Arc<MemoryStore>, CapturePipeline) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryStore::open_in_memory().await.unwrap());
+        store.migrate().await.unwrap();
+        let raw = Arc::new(RawArchive::open(&dir.path().join("raw")).unwrap());
+        let chat: Arc<dyn mnemosyne_llm::ChatModel> =
+            Arc::new(ScriptedChatModel::new("scripted/test", scripted_answers));
+        let router = ModelRouter::default().with_chat_model(chat);
+        let pipeline = CapturePipeline::new(
+            Some(raw),
+            router,
+            store.clone(),
+            IngestSettings::default(),
+            EntryTypeCatalog::new(seed_types()),
+            None,
+        );
+        (dir, store, pipeline)
+    }
+
+    #[tokio::test]
+    async fn secret_scan_rejects_before_llm_or_db() {
+        let (_dir, _store, pipeline) = test_env(vec![]).await;
+        let err = pipeline
+            .capture(CaptureInput {
+                source_kind: "cli".to_owned(),
+                source_reference: "s1".to_owned(),
+                format: SourceFormat::Text,
+                payload: b"API key ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_vec(),
+                attachment_refs: Vec::new(),
+                captured_at: Utc::now(),
+                owner_names: Vec::new(),
+                instructions: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IngestError::InvalidSource(_)));
+    }
+
+    #[tokio::test]
+    async fn missing_required_column_triggers_clarification_and_resolves() {
+        let salary_answer = json!({
+            "summary": "Aram raise to $120k",
+            "operations": [{
+                "op": "insert_row",
+                "table": "salary-history",
+                "cells": { "person_id": "Aram", "amount": 120000 },
+                "quotes": ["Aram got a raise to $120k"]
+            }]
+        })
+        .to_string();
+        let (_dir, store, pipeline) = test_env(vec![salary_answer]).await;
+        let catalog = EntryTypeCatalog::new(seed_types());
+        let aram = store
+            .create_entry(
+                NewEntry {
+                    slug: None,
+                    entry_type: EntryTypeName::new("person").unwrap(),
+                    title: Line::new("Aram").unwrap(),
+                    status: LifecycleStatus::Active,
+                    sensitive: false,
+                    attribution: ClaimAttribution::StatedByOwner,
+                    author: None,
+                    stale_after: None,
+                    fields: BTreeMap::new(),
+                    sources: Vec::new(),
+                    aliases: Vec::new(),
+                    body: String::new(),
+                    recorded_at: None,
+                    valid_from: None,
+                },
+                &catalog,
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .create_table(
+                TableSchema::from_fields(TableSchemaFields {
+                    slug: TableSlug::new("salary-history").unwrap(),
+                    title: Line::new("Salary History").unwrap(),
+                    description: String::new(),
+                    sensitive: true,
+                    review_policy: TableReviewPolicy::PendingReview,
+                    status: TableStatus::Active,
+                    columns: vec![
+                        ColumnDef {
+                            name: ColumnName::new("person_id").unwrap(),
+                            column_type: ColumnType::EntityRef {
+                                target_types: vec![EntryTypeName::new("person").unwrap()],
+                            },
+                            required: true,
+                            deprecated: false,
+                            default_value: None,
+                            description: None,
+                        },
+                        ColumnDef {
+                            name: ColumnName::new("amount").unwrap(),
+                            column_type: ColumnType::Money {
+                                default_currency: Some(CurrencyCode::new("USD").unwrap()),
+                            },
+                            required: true,
+                            deprecated: false,
+                            default_value: None,
+                            description: None,
+                        },
+                        ColumnDef {
+                            name: ColumnName::new("valid_from").unwrap(),
+                            column_type: ColumnType::Date,
+                            required: true,
+                            deprecated: false,
+                            default_value: None,
+                            description: None,
+                        },
+                    ],
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let cs = pipeline
+            .capture(CaptureInput {
+                source_kind: "cli".to_owned(),
+                source_reference: "c1".to_owned(),
+                format: SourceFormat::Text,
+                payload: b"Aram got a raise to $120k".to_vec(),
+                attachment_refs: Vec::new(),
+                captured_at: Utc::now(),
+                owner_names: Vec::new(),
+                instructions: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cs.status, ChangeSetStatus::NeedsClarification);
+        assert_eq!(cs.clarifications.len(), 1);
+        assert!(matches!(
+            cs.clarifications[0].kind,
+            ClarificationKind::MissingField { ref field, .. } if field == "valid_from"
+        ));
+
+        let resolved = pipeline
+            .resolve_changeset(
+                &cs.id,
+                vec![ClarificationResponse {
+                    question_id: cs.clarifications[0].question_id.clone(),
+                    answer: ClarificationAnswer::ProvideField {
+                        value: json!("2026-03-01"),
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, ChangeSetStatus::PendingReview);
+        let committed = pipeline.commit_changeset(&cs.id, None).await.unwrap();
+        assert_eq!(committed.status, ChangeSetStatus::Applied);
+        let dossier = store.entity_dossier(&aram.entry_id).await.unwrap();
+        assert_eq!(dossier.table_slices[0].rows.len(), 1);
+    }
+}

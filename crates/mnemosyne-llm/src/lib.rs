@@ -10,6 +10,7 @@
 mod adapter;
 pub mod agent;
 mod anthropic;
+pub mod capture;
 mod config;
 mod error;
 mod hashing;

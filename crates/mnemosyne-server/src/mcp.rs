@@ -7,7 +7,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use chrono::NaiveDate;
-use mnemosyne_core::{EntryId, EntryTypeName, FieldName, Line, ProviderName};
+use mnemosyne_core::{
+    ChangeOp, ChangeSetId, ClarificationResponse, EntryId, EntryTypeName, FieldName, Line,
+    ProviderName,
+};
 use mnemosyne_tables::{AlterTableOp, ColumnName, QuerySpec, RowId, TableSlug};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -15,11 +18,13 @@ use serde_json::{Value, json};
 
 use crate::admin::{AdminAction, HistoryQueryParams};
 use crate::api_types::{
-    AlterTableRequest, ArchiveRowQuery, AttachmentParams, AttachmentUploadResponse,
-    ConverseRequest, CreateEntryRequest, CreateTableRequest, DeleteEntryQuery, EntityHistoryQuery,
-    IngestRequest, InsertRowRequest, ListTablesQuery, MergeEntitiesRequest,
-    NotificationPreferenceUpdate, Patch, RemindersQueryParams, ResolveEntityQuery, SearchRequest,
-    SetReminderRequest, SnoozeRequest, UpcomingQuery, UpdateEntryRequest, UpdateRowRequest,
+    AlterTableRequest, ArchiveRowQuery, AttachmentParams, AttachmentUploadResponse, CaptureRequest,
+    CommitChangeSetRequest, ConverseRequest, CreateEntryRequest, CreateTableRequest,
+    DeleteEntryQuery, EntityHistoryQuery, IngestRequest, InsertRowRequest, ListChangeSetsQuery,
+    ListTablesQuery, MergeEntitiesRequest, NotificationPreferenceUpdate, Patch,
+    RejectChangeSetRequest, RemindersQueryParams, ResolveChangeSetRequest, ResolveEntityQuery,
+    SearchRequest, SetReminderRequest, SnoozeRequest, UpcomingQuery, UpdateEntryRequest,
+    UpdateRowRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
@@ -679,6 +684,102 @@ async fn handle_tool_call(
             let jobs = service.ingest_jobs(raw_token, query).await?;
             Ok(serde_json::to_value(jobs).expect("serializable IngestJobsResponse"))
         }
+        "capture" => {
+            let mut arguments = parsed.arguments;
+            if let Some(fields) = arguments.as_object_mut() {
+                fields
+                    .entry("source_kind")
+                    .or_insert_with(|| Value::String("mcp".to_owned()));
+            }
+            let request: CaptureRequest = body("capture", arguments)?;
+            let changeset = service.capture(raw_token, request).await?;
+            Ok(serde_json::to_value(changeset).expect("serializable ChangeSet"))
+        }
+        "list_changesets" => {
+            let query: ListChangeSetsQuery = body("list_changesets", parsed.arguments)?;
+            let response = service.list_changesets(raw_token, query).await?;
+            Ok(serde_json::to_value(response).expect("serializable ListChangeSetsResponse"))
+        }
+        "get_changeset" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct GetChangeSetArgs {
+                changeset_id: ChangeSetId,
+            }
+            let args: GetChangeSetArgs = body("get_changeset", parsed.arguments)?;
+            let changeset = service.get_changeset(raw_token, &args.changeset_id).await?;
+            Ok(serde_json::to_value(changeset).expect("serializable ChangeSet"))
+        }
+        "resolve_changeset" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ResolveChangeSetArgs {
+                changeset_id: ChangeSetId,
+                answers: Vec<ClarificationResponse>,
+            }
+            let args: ResolveChangeSetArgs = body("resolve_changeset", parsed.arguments)?;
+            let request =
+                ResolveChangeSetRequest::try_from(crate::api_types::ResolveChangeSetFields {
+                    answers: args.answers,
+                })
+                .map_err(McpCallFailure::InvalidParams)?;
+            let changeset = service
+                .resolve_changeset(raw_token, &args.changeset_id, request)
+                .await?;
+            Ok(serde_json::to_value(changeset).expect("serializable ChangeSet"))
+        }
+        "commit_changeset" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CommitChangeSetArgs {
+                changeset_id: ChangeSetId,
+                #[serde(default)]
+                edited_operations: Option<Vec<ChangeOp>>,
+            }
+            let args: CommitChangeSetArgs = body("commit_changeset", parsed.arguments)?;
+            let changeset = service
+                .commit_changeset(
+                    raw_token,
+                    &args.changeset_id,
+                    CommitChangeSetRequest {
+                        edited_operations: args.edited_operations,
+                    },
+                )
+                .await?;
+            Ok(serde_json::to_value(changeset).expect("serializable ChangeSet"))
+        }
+        "reject_changeset" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct RejectChangeSetArgs {
+                changeset_id: ChangeSetId,
+                #[serde(default)]
+                reason: Option<Line>,
+            }
+            let args: RejectChangeSetArgs = body("reject_changeset", parsed.arguments)?;
+            let changeset = service
+                .reject_changeset(
+                    raw_token,
+                    &args.changeset_id,
+                    RejectChangeSetRequest {
+                        reason: args.reason,
+                    },
+                )
+                .await?;
+            Ok(serde_json::to_value(changeset).expect("serializable ChangeSet"))
+        }
+        "revert_changeset" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct RevertChangeSetArgs {
+                changeset_id: ChangeSetId,
+            }
+            let args: RevertChangeSetArgs = body("revert_changeset", parsed.arguments)?;
+            let changeset = service
+                .revert_changeset(raw_token, &args.changeset_id)
+                .await?;
+            Ok(serde_json::to_value(changeset).expect("serializable ChangeSet"))
+        }
         "ingest_job" | "cancel_ingest_job" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -1096,6 +1197,89 @@ pub(crate) fn tool_definitions() -> Value {
                     "sha256": { "type": "string" }
                 },
                 "required": ["sha256"]
+            }
+        }),
+        json!({
+            "name": "capture",
+            "description": "Route raw text/transcripts through the Capture Pipeline into an atomic ChangeSet (needs_clarification, pending_review, or auto-applied).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string" },
+                    "source_reference": { "type": "string" },
+                    "source_kind": { "type": "string" },
+                    "format": { "type": "string", "enum": ["text", "markdown", "chat-json"], "default": "text" },
+                    "attachment_refs": { "type": "array", "items": { "type": "string" } },
+                    "captured_at": { "type": "string", "format": "date-time" },
+                    "owner_names": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["content", "source_reference"]
+            }
+        }),
+        json!({
+            "name": "list_changesets",
+            "description": "List ChangeSets, newest first, optionally filtered by status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["needs_clarification", "pending_review", "applied", "reverted", "rejected"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
+                }
+            }
+        }),
+        json!({
+            "name": "get_changeset",
+            "description": "Fetch a single ChangeSet by its `chg_<ulid>` id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "changeset_id": { "type": "string" } },
+                "required": ["changeset_id"]
+            }
+        }),
+        json!({
+            "name": "resolve_changeset",
+            "description": "Provide answers to a ChangeSet's clarification questions and re-validate operations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "changeset_id": { "type": "string" },
+                    "answers": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["changeset_id", "answers"]
+            }
+        }),
+        json!({
+            "name": "commit_changeset",
+            "description": "Atomically execute all operations of a pending_review ChangeSet in one SQLite transaction and record its undo log.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "changeset_id": { "type": "string" },
+                    "edited_operations": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["changeset_id"]
+            }
+        }),
+        json!({
+            "name": "reject_changeset",
+            "description": "Reject a pending_review or needs_clarification ChangeSet without applying changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "changeset_id": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["changeset_id"]
+            }
+        }),
+        json!({
+            "name": "revert_changeset",
+            "description": "Atomically revert an applied ChangeSet using its undo log (returns conflict if modified since apply).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "changeset_id": { "type": "string" } },
+                "required": ["changeset_id"]
             }
         }),
         json!({
