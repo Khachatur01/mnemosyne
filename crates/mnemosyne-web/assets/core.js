@@ -233,6 +233,10 @@ const ICON_PATHS = {
   list: [
     ["path", { d: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" }],
   ],
+  duplicates: [
+    ["rect", { x: 8, y: 8, width: 12, height: 12, rx: 2 }],
+    ["path", { d: "M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" }],
+  ],
 };
 
 export function svgIcon(name, size = 16) {
@@ -717,12 +721,14 @@ export function entityPicker(initialValue, options = {}) {
       for (const hit of res.hits || []) {
         cacheEntityTitle(hit.entry_id, hit.title);
       }
-      if (!res.hits || !res.hits.length) {
+      const excluded = options.excludeIds || [];
+      const hits = (res.hits || []).filter((hit) => !excluded.includes(hit.entry_id));
+      if (!hits.length) {
         setChildren(dropdown, el("div", { class: "hint pad-menu" }, "No matching entities."));
       } else {
         setChildren(
           dropdown,
-          res.hits.map((hit) =>
+          hits.map((hit) =>
             el(
               "button",
               {
@@ -740,6 +746,8 @@ export function entityPicker(initialValue, options = {}) {
               },
               el("span", null, hit.title || hit.entry_id),
               badge(hit.entry_type),
+              el("span", { class: "picker-id" }, `…${hit.entry_id.slice(-6)}`),
+              hit.snippet ? el("span", { class: "hint" }, hit.snippet.slice(0, 60)) : null,
             ),
           ),
         );

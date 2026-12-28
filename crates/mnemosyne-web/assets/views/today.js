@@ -70,15 +70,79 @@ function describeOp(op) {
   }
 }
 
+const NEW_TYPE_OPTION = "__new__";
+const ENTRY_TYPE_SLUG_RE = /^[a-z][a-z0-9_-]{0,47}$/;
+
+function validateNewEntryTypeName(rawValue) {
+  const name = String(rawValue || "").trim().toLowerCase();
+  if (!name) {
+    return { error: "Enter a name for the new entry type." };
+  }
+  if (!ENTRY_TYPE_SLUG_RE.test(name)) {
+    return { error: "Use 1–48 lowercase letters, digits, '-' or '_', starting with a letter." };
+  }
+  if (name === "index") {
+    return { error: "“index” is a reserved type name; choose another." };
+  }
+  return { name };
+}
+
 function renderClarificationSection(cs, openQuestions, onUpdated) {
   const msg = el("div");
   const singleQuestion = openQuestions.length === 1;
   const answers = new Map();
 
+  const pendingCustomTypes = new Map();
+
+  const ensureEntryType = async (newName) => {
+    if (!entryTypes().some((t) => t.name === newName)) {
+      await api("POST", "/v1/admin/actions", {
+        action: "put_entry_type",
+        name: newName,
+        folder: newName,
+        description: `Custom entity type: ${newName}`,
+        extractable: true,
+        identifiable: true,
+        tracked_fields: [],
+      });
+      state.session = await api("GET", "/v1/session");
+      toast("success", `Created entry type “${newName}”.`);
+    }
+  };
+
   const submitAnswers = async (btn, explicitAnswers) => {
-    const list = explicitAnswers || [...answers.entries()].map(([question_id, answer]) => ({ question_id, answer }));
-    if (!list.length) return;
+    setChildren(msg);
+    let list;
+    let customToCreate = [];
+    if (explicitAnswers) {
+      list = explicitAnswers;
+    } else {
+      const merged = new Map(answers);
+      for (const [questionId, pending] of pendingCustomTypes.entries()) {
+        const check = validateNewEntryTypeName(pending.input.value);
+        if (check.error) {
+          setChildren(pending.msgHost, notice("error", check.error));
+          pending.input.focus();
+          return;
+        }
+        pending.input.value = check.name;
+        customToCreate.push(check.name);
+        merged.set(questionId, {
+          kind: "create_new_entity",
+          entry_type: check.name,
+          title: pending.mention,
+        });
+      }
+      list = [...merged.entries()].map(([question_id, answer]) => ({ question_id, answer }));
+    }
+    if (!list.length) {
+      setChildren(msg, notice("warning", "Select an answer for at least one question first."));
+      return;
+    }
     await busy(btn, msg, async () => {
+      for (const name of new Set(customToCreate)) {
+        await ensureEntryType(name);
+      }
       const updated = await api("POST", `/v1/changesets/${encodeURIComponent(cs.id)}/resolve`, { answers: list });
       toast("success", updated.status === "applied" ? "Resolved and applied." : "Clarification resolved.");
       await onUpdated(updated);
@@ -107,7 +171,10 @@ function renderClarificationSection(cs, openQuestions, onUpdated) {
         btn.addEventListener("click", () => selectChoice(btn, { kind: "select_entity", entry_id: cand.entry_id }));
         btnRow.append(btn);
       }
-      const createBtn = el("button", { type: "button", class: "small" }, `Create new “${kind.mention}”`);
+      const createLabel = kind.expected_type
+        ? `Create new ${kind.expected_type} “${kind.mention}”`
+        : `Create new “${kind.mention}”`;
+      const createBtn = el("button", { type: "button", class: "small" }, createLabel);
       createBtn.addEventListener("click", () => selectChoice(createBtn, { kind: "create_new_entity" }));
       const skipBtn = el("button", { type: "button", class: "small" }, "Skip");
       skipBtn.addEventListener("click", () => selectChoice(skipBtn, { kind: "skip_operation" }));
@@ -130,6 +197,25 @@ function renderClarificationSection(cs, openQuestions, onUpdated) {
       if (!typeSelect.options.length) {
         typeSelect.append(el("option", { value: defaultType, selected: true }, defaultType));
       }
+      typeSelect.append(el("option", { value: NEW_TYPE_OPTION }, "+ New type…"));
+      if (!singleQuestion) {
+        answers.set(q.question_id, {
+          kind: "create_new_entity",
+          entry_type: typeSelect.value,
+          title: kind.mention,
+        });
+      }
+      const newTypeInput = el("input", {
+        type: "text",
+        class: "path inline-type-input",
+        placeholder: "e.g. protocol, tool, hobby",
+        "aria-label": `New entry type name for ${kind.mention}`,
+        maxlength: 48,
+        spellcheck: "false",
+        autocomplete: "off",
+        hidden: true,
+      });
+      const qMsg = el("div");
       const btnRow = el("div", { class: "actions" });
       const createBtn = el("button", { type: "button", class: "small primary" }, `Create “${kind.mention}”`);
       const skipBtn = el("button", { type: "button", class: "small" }, "Skip");
@@ -142,26 +228,90 @@ function renderClarificationSection(cs, openQuestions, onUpdated) {
           skipBtn.classList.toggle("primary", btn === skipBtn);
         }
       };
+      const syncNewTypeVisibility = () => {
+        const isNew = typeSelect.value === NEW_TYPE_OPTION;
+        newTypeInput.hidden = !isNew;
+        setChildren(qMsg);
+        if (isNew) {
+          newTypeInput.focus();
+        }
+      };
       typeSelect.addEventListener("change", () => {
-        const current = answers.get(q.question_id);
-        if (current && current.kind === "create_new_entity") {
-          answers.set(q.question_id, {
+        syncNewTypeVisibility();
+        if (typeSelect.value === NEW_TYPE_OPTION) {
+          answers.delete(q.question_id);
+          pendingCustomTypes.set(q.question_id, {
+            input: newTypeInput,
+            msgHost: qMsg,
+            mention: kind.mention,
+          });
+          createBtn.classList.add("primary");
+          skipBtn.classList.remove("primary");
+          return;
+        }
+        pendingCustomTypes.delete(q.question_id);
+        createBtn.classList.add("primary");
+        skipBtn.classList.remove("primary");
+        answers.set(q.question_id, {
+          kind: "create_new_entity",
+          entry_type: typeSelect.value,
+          title: kind.mention,
+        });
+      });
+      newTypeInput.addEventListener("input", () => {
+        setChildren(qMsg);
+      });
+      newTypeInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          createBtn.click();
+        }
+      });
+      createBtn.addEventListener("click", () => {
+        if (typeSelect.value !== NEW_TYPE_OPTION) {
+          pendingCustomTypes.delete(q.question_id);
+          setChildren(qMsg);
+          pick(createBtn, {
             kind: "create_new_entity",
             entry_type: typeSelect.value,
             title: kind.mention,
           });
+          return;
         }
+        const check = validateNewEntryTypeName(newTypeInput.value);
+        if (check.error) {
+          setChildren(qMsg, notice("error", check.error));
+          newTypeInput.focus();
+          return;
+        }
+        const newName = check.name;
+        newTypeInput.value = newName;
+        busy(createBtn, qMsg, async () => {
+          await ensureEntryType(newName);
+          pendingCustomTypes.delete(q.question_id);
+          const updated = await api("POST", `/v1/changesets/${encodeURIComponent(cs.id)}/resolve`, {
+            answers: [
+              {
+                question_id: q.question_id,
+                answer: {
+                  kind: "create_new_entity",
+                  entry_type: newName,
+                  title: kind.mention,
+                },
+              },
+            ],
+          });
+          toast("success", updated.status === "applied" ? "Resolved and applied." : "Clarification resolved.");
+          await onUpdated(updated);
+        });
       });
-      createBtn.addEventListener("click", () =>
-        pick(createBtn, {
-          kind: "create_new_entity",
-          entry_type: typeSelect.value,
-          title: kind.mention,
-        }),
-      );
-      skipBtn.addEventListener("click", () => pick(skipBtn, { kind: "skip_operation" }));
-      btnRow.append(typeSelect, createBtn, skipBtn);
-      return el("div", { class: "clarify-box stack-sm" }, el("strong", null, q.prompt), btnRow);
+      skipBtn.addEventListener("click", () => {
+        pendingCustomTypes.delete(q.question_id);
+        setChildren(qMsg);
+        pick(skipBtn, { kind: "skip_operation" });
+      });
+      btnRow.append(typeSelect, newTypeInput, createBtn, skipBtn);
+      return el("div", { class: "clarify-box stack-sm" }, el("strong", null, q.prompt), btnRow, qMsg);
     }
 
     // missing_field
@@ -222,12 +372,245 @@ function renderClarificationSection(cs, openQuestions, onUpdated) {
   return el("div", { class: "stack-sm" }, ...blocks, batchBtn ? el("div", { class: "actions" }, batchBtn) : null, msg);
 }
 
+function opPreviewText(op) {
+  const raw =
+    op.op === "update_entity"
+      ? op.body_append || op.body_replace || ""
+      : op.body || "";
+  const text = String(raw || "").trim().replace(/\s+/g, " ");
+  if (!text) return "";
+  return text.length > 120 ? `${text.slice(0, 120)}…` : text;
+}
+
+function openEditChangeSetModal(cs, onUpdated) {
+  const cloned = JSON.parse(JSON.stringify(cs.operations || []));
+  const drafts = cloned.map((op) => ({ op, removed: false, applyEdits: () => op }));
+  const msg = el("div");
+  const saveBtn = el("button", { type: "submit", class: "primary" }, "Save & Confirm");
+  const cancelBtn = el("button", { type: "button" }, "Cancel");
+
+  const opCards = drafts.map((draft, index) => {
+    const { op } = draft;
+    const desc = describeOp(op);
+    const toggleBtn = el("button", { type: "button", class: "small" }, "Remove");
+    const fieldsHost = el("div", { class: "stack-sm" });
+    const card = el(
+      "div",
+      { class: "card stack-sm op-edit-card" },
+      el(
+        "div",
+        { class: "row-inline between" },
+        el(
+          "div",
+          { class: "row-inline" },
+          badge(desc.tag, "accent"),
+          el("strong", null, `${index + 1}. ${desc.text}`),
+        ),
+        toggleBtn,
+      ),
+      fieldsHost,
+    );
+
+    toggleBtn.addEventListener("click", () => {
+      draft.removed = !draft.removed;
+      card.classList.toggle("removed", draft.removed);
+      toggleBtn.textContent = draft.removed ? "Restore" : "Remove";
+    });
+
+    if (op.op === "create_entity" || op.op === "create_note") {
+      const typeSelect = entryTypeSelect(op.entry_type, null, {
+        "aria-label": `Entry type for operation ${index + 1}`,
+      });
+      const titleInput = el("input", {
+        type: "text",
+        value: op.title || "",
+        maxlength: 300,
+        placeholder: "Title",
+      });
+      const bodyInput = el("textarea", {
+        rows: 4,
+        placeholder: "Markdown body (optional)",
+      });
+      bodyInput.value = op.body || "";
+      const sensitiveBox = checkbox("Sensitive (restricts to allow_sensitive providers)", Boolean(op.sensitive));
+      setChildren(
+        fieldsHost,
+        el("div", { class: "row" }, labelled("Type", typeSelect), labelled("Title", titleInput)),
+        labelled("Body", bodyInput),
+        sensitiveBox.label,
+      );
+      draft.applyEdits = () => {
+        const nextTitle = titleInput.value.trim();
+        if (!nextTitle) {
+          throw new Error(`Operation ${index + 1}: title cannot be empty.`);
+        }
+        return {
+          ...op,
+          entry_type: typeSelect.value,
+          title: nextTitle,
+          body: bodyInput.value,
+          sensitive: sensitiveBox.input.checked,
+        };
+      };
+    } else if (op.op === "update_entity") {
+      const targetLabel = cachedEntityTitle(op.target) || op.target;
+      const titleInput = el("input", {
+        type: "text",
+        value: op.title || "",
+        maxlength: 300,
+        placeholder: "Leave blank to keep existing title",
+      });
+      const bodyAppendInput = el("textarea", {
+        rows: 4,
+        placeholder: "Text to append to body (leave blank for none)",
+      });
+      bodyAppendInput.value = op.body_append || "";
+      const hasBodyReplace = op.body_replace !== null && op.body_replace !== undefined;
+      const bodyReplaceInput = hasBodyReplace
+        ? el("textarea", { rows: 4, placeholder: "Replacement body (leave blank for none)" })
+        : null;
+      if (bodyReplaceInput) {
+        bodyReplaceInput.value = op.body_replace || "";
+      }
+      setChildren(
+        fieldsHost,
+        el("div", { class: "hint" }, `Target: ${targetLabel}`),
+        labelled("Rename title (optional)", titleInput),
+        labelled("Append to body (optional)", bodyAppendInput),
+        bodyReplaceInput ? labelled("Replace body (optional)", bodyReplaceInput) : null,
+      );
+      draft.applyEdits = () => {
+        const nextTitle = titleInput.value.trim();
+        const nextAppend = bodyAppendInput.value.trim();
+        const next = {
+          ...op,
+          title: nextTitle || null,
+          body_append: nextAppend || null,
+        };
+        if (bodyReplaceInput) {
+          const nextReplace = bodyReplaceInput.value.trim();
+          next.body_replace = nextReplace || null;
+        }
+        return next;
+      };
+    } else if (op.op === "insert_row" || op.op === "update_row") {
+      const cellsInput = el("textarea", {
+        class: "path",
+        rows: 6,
+        spellcheck: "false",
+        placeholder: "{}",
+      });
+      cellsInput.value = JSON.stringify(op.cells || {}, null, 2);
+      setChildren(
+        fieldsHost,
+        el("div", { class: "hint" }, `Table: ${op.table}`),
+        labelled("Cells (JSON)", cellsInput),
+      );
+      draft.applyEdits = () => {
+        let parsed;
+        try {
+          parsed = JSON.parse(cellsInput.value);
+        } catch (err) {
+          throw new Error(`Operation ${index + 1}: invalid cells JSON (${err.message}).`);
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error(`Operation ${index + 1}: cells must be a JSON object.`);
+        }
+        return { ...op, cells: parsed };
+      };
+    } else if (op.op === "create_trigger") {
+      const titleInput = el("input", {
+        type: "text",
+        value: op.title || "",
+        maxlength: 300,
+        placeholder: "Trigger title",
+      });
+      const bodyInput = el("textarea", {
+        rows: 3,
+        placeholder: "Details (optional)",
+      });
+      bodyInput.value = op.body || "";
+      setChildren(fieldsHost, labelled("Title", titleInput), labelled("Body (optional)", bodyInput));
+      draft.applyEdits = () => {
+        const nextTitle = titleInput.value.trim();
+        if (!nextTitle) {
+          throw new Error(`Operation ${index + 1}: title cannot be empty.`);
+        }
+        const nextBody = bodyInput.value.trim();
+        return { ...op, title: nextTitle, body: nextBody || null };
+      };
+    } else {
+      const rawInput = el("textarea", {
+        class: "path",
+        rows: 6,
+        spellcheck: "false",
+      });
+      rawInput.value = JSON.stringify(op, null, 2);
+      setChildren(fieldsHost, labelled("Operation (JSON)", rawInput));
+      draft.applyEdits = () => {
+        try {
+          return JSON.parse(rawInput.value);
+        } catch (err) {
+          throw new Error(`Operation ${index + 1}: invalid JSON (${err.message}).`);
+        }
+      };
+    }
+
+    return card;
+  });
+
+  const form = el(
+    "form",
+    {
+      class: "stack",
+      onsubmit: (event) => {
+        event.preventDefault();
+        setChildren(msg);
+        const kept = drafts.filter((draft) => !draft.removed);
+        if (!kept.length) {
+          setChildren(
+            msg,
+            notice("warning", "At least one operation is required; use Discard to drop the whole ChangeSet."),
+          );
+          return;
+        }
+        busy(saveBtn, msg, async () => {
+          const editedOperations = kept.map((draft) => draft.applyEdits());
+          const updated = await api("POST", `/v1/changesets/${encodeURIComponent(cs.id)}/commit`, {
+            edited_operations: editedOperations,
+          });
+          modal.close();
+          toast("success", "Edited ChangeSet applied.");
+          await onUpdated(updated);
+        });
+      },
+    },
+    el("div", { class: "stack-sm" }, ...opCards),
+    msg,
+    el("div", { class: "actions end" }, cancelBtn, saveBtn),
+  );
+
+  const modal = openModal({
+    title: `Edit ChangeSet — ${cs.summary || cs.id}`,
+    body: form,
+    wide: true,
+  });
+  cancelBtn.addEventListener("click", () => modal.close());
+}
+
 export function renderChangeSetCard(cs, onUpdated) {
   const msg = el("div");
   const openQuestions = (cs.clarifications || []).filter((q) => !q.answer);
   const ops = (cs.operations || []).map((op) => {
     const d = describeOp(op);
-    return el("li", { class: "op-item" }, badge(d.tag, "accent"), el("span", null, d.text));
+    const preview = opPreviewText(op);
+    return el(
+      "li",
+      { class: "op-item" },
+      badge(d.tag, "accent"),
+      el("span", null, d.text),
+      preview ? el("div", { class: "hint op-preview" }, preview) : null,
+    );
   });
 
   const actions = [];
@@ -240,6 +623,8 @@ export function renderChangeSetCard(cs, onUpdated) {
         await onUpdated(updated);
       }),
     );
+    const editBtn = el("button", { type: "button", class: "small" }, "Edit…");
+    editBtn.addEventListener("click", () => openEditChangeSetModal(cs, onUpdated));
     const discardBtn = el("button", { type: "button", class: "small danger" }, "Discard");
     discardBtn.addEventListener("click", () =>
       busy(discardBtn, msg, async () => {
@@ -248,7 +633,7 @@ export function renderChangeSetCard(cs, onUpdated) {
         await onUpdated(updated);
       }),
     );
-    actions.push(confirmBtn, discardBtn);
+    actions.push(confirmBtn, editBtn, discardBtn);
   } else if (cs.status === "needs_clarification") {
     const discardBtn = el("button", { type: "button", class: "small danger" }, "Discard");
     discardBtn.addEventListener("click", () =>
@@ -433,10 +818,69 @@ function quickCaptureCard(onCaptured) {
   );
   const captureBtn = el("button", { type: "submit", class: "primary small" }, "Capture");
 
+  const pollQueuedJob = (jobId) => {
+    let attempts = 0;
+    const maxAttempts = 40;
+    const tick = async () => {
+      attempts += 1;
+      if (!statusArea.isConnected) {
+        return;
+      }
+      try {
+        const job = await api("GET", `/v1/capture/jobs/${encodeURIComponent(jobId)}`);
+        if (!statusArea.isConnected) {
+          return;
+        }
+        if (job.state === "done") {
+          setChildren(statusArea);
+          toast("success", "Capture finished.");
+          await onCaptured();
+          return;
+        }
+        if (job.state === "failed" || job.state === "cancelled") {
+          setChildren(
+            statusArea,
+            notice("error", job.error || `Capture ${job.state}.`),
+          );
+          return;
+        }
+      } catch {
+        // Keep polling briefly across transient errors.
+      }
+      if (attempts < maxAttempts && statusArea.isConnected) {
+        setTimeout(tick, 2500);
+      }
+    };
+    setTimeout(tick, 2500);
+  };
+
   const submitCapture = async () => {
     const content = textarea.value.trim();
     if (!content && !attachedRefs.length) {
       setChildren(statusArea, notice("warning", "Write a note or attach a file first."));
+      return;
+    }
+    if (attachedRefs.length === 0 && !sensitive) {
+      await busy(captureBtn, statusArea, async () => {
+        const job = await api("POST", "/v1/capture/batch", {
+          source_kind: "web",
+          source_reference: `quick-capture-${localToday()}`,
+          format: "text",
+          content,
+          force: true,
+        });
+        textarea.value = "";
+        autoResize();
+        setChildren(
+          statusArea,
+          notice(
+            "info",
+            "Queued for background capture. It will appear below once extracted. ",
+            el("a", { href: "#/jobs" }, "View Capture Jobs"),
+          ),
+        );
+        pollQueuedJob(job.job_id);
+      });
       return;
     }
     await busy(captureBtn, statusArea, async () => {
@@ -448,7 +892,9 @@ function quickCaptureCard(onCaptured) {
         attachment_refs: attachedRefs.map((a) => a.ref),
         sensitive,
       };
+      setChildren(statusArea, spinnerNotice("Extracting with model…"));
       const cs = await api("POST", "/v1/capture", body);
+      setChildren(statusArea);
       textarea.value = "";
       attachedRefs.length = 0;
       renderChips();

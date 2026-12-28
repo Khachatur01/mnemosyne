@@ -165,7 +165,8 @@ function openNewEntryModal() {
 // Knowledge Browser (#/knowledge)
 
 export async function knowledgeView(route) {
-  let viewMode = route.query.get("view") === "graph" ? "graph" : "list";
+  const rawView = route.query.get("view");
+  let viewMode = rawView === "graph" ? "graph" : rawView === "duplicates" ? "duplicates" : "list";
   let queryText = route.query.get("q") || "";
   let selectedType = route.query.get("type") || "";
   let entitiesOnly = route.query.has("entity_only");
@@ -265,8 +266,151 @@ export async function knowledgeView(route) {
     }
   };
 
+  const loadDuplicates = async () => {
+    setChildren(listHost, spinnerNotice("Scanning entities for duplicates…"));
+    try {
+      const allEntities = [];
+      let pageOffset = 0;
+      while (allEntities.length < 1000) {
+        const response = await api("POST", "/v1/search", {
+          query: "",
+          is_entity: true,
+          include_archived: false,
+          limit: 200,
+          offset: pageOffset,
+        });
+        const hits = response.hits || [];
+        for (const h of hits) {
+          cacheEntityTitle(h.entry_id, h.title);
+          allEntities.push(h);
+        }
+        if (response.page.next_offset === null || response.page.next_offset === undefined || !hits.length) {
+          break;
+        }
+        pageOffset = response.page.next_offset;
+      }
+
+      const byTitle = new Map();
+      for (const item of allEntities) {
+        const key = (item.title || "").trim().toLowerCase().replace(/\s+/g, " ");
+        if (!key) continue;
+        if (!byTitle.has(key)) byTitle.set(key, []);
+        byTitle.get(key).push(item);
+      }
+
+      const groups = [];
+      for (const items of byTitle.values()) {
+        if (items.length < 2) continue;
+        const typeCounts = new Map();
+        for (const item of items) {
+          typeCounts.set(item.entry_type, (typeCounts.get(item.entry_type) || 0) + 1);
+        }
+        const hasSameTypeDup = [...typeCounts.values()].some((count) => count >= 2);
+        groups.push({
+          title: items[0].title || items[0].entry_id,
+          items,
+          hasSameTypeDup,
+        });
+      }
+
+      groups.sort((a, b) => {
+        if (a.hasSameTypeDup !== b.hasSameTypeDup) return a.hasSameTypeDup ? -1 : 1;
+        return a.title.localeCompare(b.title);
+      });
+
+      if (!groups.length) {
+        setChildren(
+          listHost,
+          emptyState("No duplicate entities found", "All active entities have distinct titles."),
+        );
+        return;
+      }
+
+      setChildren(
+        listHost,
+        groups.map((group) =>
+          el(
+            "article",
+            { class: "card stack-sm" },
+            el(
+              "div",
+              { class: "row-inline between" },
+              el("strong", null, group.title),
+              el(
+                "div",
+                { class: "row-inline" },
+                badge(`${group.items.length} entities`),
+                badge(
+                  group.hasSameTypeDup ? "same type" : "different types",
+                  group.hasSameTypeDup ? "warning" : "accent",
+                ),
+              ),
+            ),
+            el(
+              "div",
+              { class: "stack-sm" },
+              group.items.map((item) => {
+                const mergeBtn = el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "small",
+                    onclick: async () => {
+                      const others = group.items.filter((other) => other.entry_id !== item.entry_id);
+                      const ok = await confirmDialog({
+                        title: `Keep “${item.title}” (${item.entry_type})`,
+                        message: `Merge ${others.length} other “${group.title}” entit${others.length === 1 ? "y" : "ies"} (${others.map((o) => `${o.entry_type} …${o.entry_id.slice(-6)}`).join(", ")}) into ${item.entry_type} …${item.entry_id.slice(-6)}? Aliases, links, and table references will be rewritten atomically.`,
+                        confirmLabel: "Keep & merge others",
+                        tone: "primary",
+                      });
+                      if (!ok) return;
+                      await busy(mergeBtn, null, async () => {
+                        for (const other of others) {
+                          await api("POST", "/v1/entities/merge", {
+                            source_id: other.entry_id,
+                            target_id: item.entry_id,
+                          });
+                        }
+                        toast(
+                          "success",
+                          `Merged ${others.length} duplicate${others.length === 1 ? "" : "s"} into ${item.title} (${item.entry_type}).`,
+                        );
+                        await loadDuplicates();
+                      });
+                    },
+                  },
+                  "Keep & merge others",
+                );
+                return el(
+                  "div",
+                  { class: "row-inline between" },
+                  el(
+                    "div",
+                    { class: "stack-sm grow" },
+                    el(
+                      "div",
+                      { class: "row-inline" },
+                      el("a", { href: entryHref(item.entry_id) }, item.title || item.entry_id),
+                      badge(item.entry_type, "accent"),
+                      el("span", { class: "path hint" }, `…${item.entry_id.slice(-6)}`),
+                    ),
+                    item.snippet ? el("div", { class: "hint" }, item.snippet) : null,
+                  ),
+                  mergeBtn,
+                );
+              }),
+            ),
+          ),
+        ),
+      );
+    } catch (error) {
+      setChildren(listHost, errorNotice(error));
+    }
+  };
+
   const refresh = () => {
     if (viewMode === "graph") loadGraph();
+    else if (viewMode === "duplicates") loadDuplicates();
     else loadList();
   };
 
@@ -339,6 +483,7 @@ export async function knowledgeView(route) {
   const toggleBtns = [
     ["list", "List", "list"],
     ["graph", "Graph", "graph"],
+    ["duplicates", "Duplicates", "duplicates"],
   ].map(([mode, label, icon]) =>
     el(
       "button",
@@ -348,7 +493,7 @@ export async function knowledgeView(route) {
         onclick: () => {
           navigate(
             routeHref("knowledge", {
-              view: mode === "graph" ? "graph" : "",
+              view: mode === "list" ? "" : mode,
               q: queryText.trim(),
               type: selectedType,
               entity_only: entitiesOnly,
@@ -380,12 +525,14 @@ export async function knowledgeView(route) {
       el("div", { class: "segmented" }, toggleBtns),
       newBtn,
     ),
-    el(
-      "div",
-      { class: "row-inline" },
-      el("div", { class: "grow-min-220" }, searchInput),
-      archivedBox.label,
-    ),
+    viewMode !== "duplicates"
+      ? el(
+          "div",
+          { class: "row-inline" },
+          el("div", { class: "grow-min-220" }, searchInput),
+          archivedBox.label,
+        )
+      : null,
     viewMode === "list" ? pillsBar : null,
     listHost,
   );
@@ -484,7 +631,11 @@ function openEditEntryModal(entry) {
 }
 
 function openMergeModal(entry) {
-  const targetPicker = entityPicker("", { required: true, placeholder: "Search target entity to merge into…" });
+  const targetPicker = entityPicker("", {
+    required: true,
+    excludeIds: [entry.entry_id],
+    placeholder: "Search target entity to merge into…",
+  });
   const msg = el("div");
   const mergeBtn = el("button", { type: "submit", class: "primary" }, "Merge Into Target");
 
@@ -496,6 +647,9 @@ function openMergeModal(entry) {
         event.preventDefault();
         busy(mergeBtn, msg, async () => {
           const targetId = targetPicker.input.value.trim();
+          if (targetId === entry.entry_id) {
+            throw new Error("Pick a different entity than the one being merged.");
+          }
           const res = await api("POST", "/v1/entities/merge", {
             source_id: entry.entry_id,
             target_id: targetId,

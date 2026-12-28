@@ -194,7 +194,7 @@ pub fn plan_retrieval_request(context: &PlannerContext<'_>) -> ChatRequest {
             context.instructions,
         ),
         user,
-        json_schema: Some(planner_schema()),
+        json_schema: Some(planner_schema(context.tables)),
         max_tokens: Some(4_000),
     }
 }
@@ -243,19 +243,35 @@ fn entity_lookup_schema() -> Value {
     })
 }
 
-fn planner_schema() -> Value {
+fn planner_schema(tables: &[PlannerTable<'_>]) -> Value {
+    let table_queries = if tables.is_empty() {
+        json!({
+            "type": "array",
+            "maxItems": 0
+        })
+    } else {
+        let slugs: Vec<&str> = tables.iter().map(|table| table.slug).collect();
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": {
+                        "type": "string",
+                        "enum": slugs
+                    }
+                },
+                "additionalProperties": true
+            }
+        })
+    };
     json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["table_queries", "entity_dossiers", "briefings", "searches"],
         "properties": {
-            "table_queries": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": true
-                }
-            },
+            "table_queries": table_queries,
             "entity_dossiers": {
                 "type": "array",
                 "items": entity_lookup_schema()
@@ -456,10 +472,28 @@ mod tests {
 
     #[test]
     fn planner_schema_declares_all_lookup_shapes_and_open_table_queries() {
-        let schema = planner_schema();
+        let empty_schema = planner_schema(&[]);
+        assert_eq!(empty_schema["properties"]["table_queries"]["maxItems"], 0);
+
+        let tables = [PlannerTable {
+            slug: "renovation-payments",
+            title: "Renovation Payments",
+            description: "Track payments",
+            sensitive: false,
+            columns: Vec::new(),
+        }];
+        let schema = planner_schema(&tables);
         assert_eq!(
             schema["properties"]["table_queries"]["items"]["additionalProperties"],
             true
+        );
+        assert_eq!(
+            schema["properties"]["table_queries"]["items"]["required"],
+            json!(["from"])
+        );
+        assert_eq!(
+            schema["properties"]["table_queries"]["items"]["properties"]["from"]["enum"],
+            json!(["renovation-payments"])
         );
         let dossier_variants = schema["properties"]["entity_dossiers"]["items"]["oneOf"]
             .as_array()

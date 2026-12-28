@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{SecondsFormat, Utc};
 use mnemosyne_core::{
     ChangeOp, ChangeSet, ChangeSetId, ChangeSetStatus, ClarificationQuestion, ColumnName,
-    EntityTarget, EntryAliasSnapshot, EntryEmbeddingSnapshot, EntryId, EntryLinkSnapshot,
-    EntrySnapshot, EntryTermSnapshot, EntryTypeCatalog, FieldHistorySnapshot, FieldName,
-    LifecycleStatus, Line, LinkedRowRef, RowId, RowSnapshot, RowTarget, TempRef, UndoLog,
-    UndoRecord,
+    EntityAlias, EntityTarget, EntryAliasSnapshot, EntryEmbeddingSnapshot, EntryId,
+    EntryLinkSnapshot, EntrySnapshot, EntryTermSnapshot, EntryTypeCatalog, FieldHistorySnapshot,
+    FieldName, LifecycleStatus, Line, LinkedRowRef, RowId, RowSnapshot, RowTarget, TempRef,
+    UndoLog, UndoRecord, normalize_alias,
 };
 use mnemosyne_notify::{NewTrigger, Trigger, TriggerCondition};
 use mnemosyne_okf::{extract_links, rewrite_links};
@@ -17,7 +17,7 @@ use turso::{Connection, Row, Value};
 
 use crate::error::StoreError;
 use crate::memory::{MemoryStore, optional_text, truncate_to_seconds};
-use crate::model::{EntryRecord, EntryUpdate, FieldPatch, NewEntry};
+use crate::model::{EntryRecord, EntryUpdate, FieldPatch, NewEntry, ResolveEntityOutcome};
 use crate::tables::parse_rfc3339_utc;
 
 /// Generates a new canonical `chg_<26-char-ulid>` identifier.
@@ -590,6 +590,141 @@ impl MemoryStore {
                     }
                     let resolved_body = rewrite_temp_links(body, &entity_temp_map)?;
                     let resolved_fields = substitute_temp_refs_in_fields(fields, &entity_temp_map)?;
+                    let existing_match = if catalog
+                        .get(entry_type.as_str())
+                        .is_some_and(|def| def.identifiable)
+                    {
+                        let mut matched = match Self::resolve_entity_locked(
+                            connection,
+                            title.as_str(),
+                            Some(entry_type),
+                            &[],
+                        )
+                        .await?
+                        {
+                            ResolveEntityOutcome::Exact { entity } => Some(entity),
+                            _ => None,
+                        };
+                        if matched.is_none() {
+                            for alias in aliases {
+                                if let ResolveEntityOutcome::Exact { entity } =
+                                    Self::resolve_entity_locked(
+                                        connection,
+                                        alias.as_str(),
+                                        Some(entry_type),
+                                        &[],
+                                    )
+                                    .await?
+                                {
+                                    matched = Some(entity);
+                                    break;
+                                }
+                            }
+                        }
+                        matched
+                    } else {
+                        None
+                    };
+
+                    if let Some(existing) = existing_match {
+                        let target_id = existing.entry_id;
+                        let before = Self::fetch_entry_locked(connection, &target_id).await?;
+                        let (
+                            before_aliases,
+                            before_field_history,
+                            before_links,
+                            before_terms,
+                            before_embedding,
+                        ) = Self::capture_entry_aux_locked(connection, &target_id).await?;
+
+                        let next_body = if resolved_body.trim().is_empty() {
+                            None
+                        } else if before.body.trim().is_empty() {
+                            Some(resolved_body)
+                        } else if !before.body.contains(resolved_body.trim()) {
+                            Some(format!("{}\n\n{resolved_body}", before.body.trim_end()))
+                        } else {
+                            None
+                        };
+
+                        let fields_patch: BTreeMap<FieldName, Option<JsonValue>> = resolved_fields
+                            .into_iter()
+                            .map(|(field_name, value)| (field_name, Some(value)))
+                            .collect();
+
+                        let mut seen_aliases: BTreeSet<String> = BTreeSet::new();
+                        let mut merged_aliases: Vec<EntityAlias> = Vec::new();
+                        for raw in &before.aliases {
+                            if let Ok(alias) = EntityAlias::new(raw) {
+                                let norm = normalize_alias(alias.as_str());
+                                if seen_aliases.insert(norm) {
+                                    merged_aliases.push(alias);
+                                }
+                            }
+                        }
+                        for alias in aliases {
+                            let norm = normalize_alias(alias.as_str());
+                            if seen_aliases.insert(norm) {
+                                merged_aliases.push(alias.clone());
+                            }
+                        }
+                        let norm_title = normalize_alias(title.as_str());
+                        if norm_title != normalize_alias(&before.title)
+                            && seen_aliases.insert(norm_title)
+                            && let Ok(title_alias) = EntityAlias::new(title.as_str())
+                        {
+                            merged_aliases.push(title_alias);
+                        }
+                        let next_aliases = (!merged_aliases.is_empty()).then_some(merged_aliases);
+
+                        let mut merged_sources: Vec<Line> = before
+                            .sources
+                            .iter()
+                            .filter_map(|raw| Line::new(raw).ok())
+                            .collect();
+                        for src in sources {
+                            if !merged_sources.contains(src) {
+                                merged_sources.push(src.clone());
+                            }
+                        }
+                        let next_sources = (!merged_sources.is_empty()).then_some(merged_sources);
+
+                        let update = EntryUpdate {
+                            slug: None,
+                            entry_type: None,
+                            title: None,
+                            status: None,
+                            sensitive: (*sensitive && !before.sensitive).then_some(true),
+                            attribution: None,
+                            author: None,
+                            stale_after: stale_after.map(FieldPatch::Set),
+                            fields: fields_patch,
+                            sources: next_sources,
+                            aliases: next_aliases,
+                            body: next_body,
+                            recorded_at: None,
+                            valid_from: *valid_from,
+                        };
+                        let updated = Self::update_entry_locked(
+                            connection, &target_id, update, catalog, embedding,
+                        )
+                        .await?;
+                        if let Some(tref) = temp_ref {
+                            entity_temp_map.insert(tref.clone(), target_id.clone());
+                        }
+                        undo_records.push(UndoRecord::UpdatedEntry {
+                            entry_id: target_id,
+                            before: Box::new(snapshot_from_entry(&before)),
+                            before_aliases,
+                            before_field_history,
+                            before_links,
+                            before_terms,
+                            before_embedding,
+                            after: Box::new(snapshot_from_entry(&updated)),
+                        });
+                        continue;
+                    }
+
                     let new_entry = NewEntry {
                         slug: slug.clone(),
                         entry_type: entry_type.clone(),
@@ -2007,5 +2142,110 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(restored_row, row);
+    }
+
+    #[tokio::test]
+    async fn commit_changeset_deduplicates_same_type_entity_and_reverts_cleanly() {
+        let store = MemoryStore::open_in_memory().await.unwrap();
+        store.migrate().await.unwrap();
+        let catalog = test_catalog();
+        let now = truncate_to_seconds(Utc::now());
+
+        let first_id = new_changeset_id().unwrap();
+        let first_cs = ChangeSet {
+            id: first_id.clone(),
+            status: ChangeSetStatus::PendingReview,
+            source_kind: "web".to_owned(),
+            source_reference: "part-1".to_owned(),
+            raw_archive_hash: "c".repeat(64),
+            summary: "Create Ephen org".to_owned(),
+            operations: vec![ChangeOp::CreateEntity {
+                temp_ref: None,
+                entry_type: mnemosyne_core::EntryTypeName::new("organization").unwrap(),
+                title: Line::new("Ephen").unwrap(),
+                slug: None,
+                body: "Initial org note.".to_owned(),
+                sensitive: false,
+                attribution: ClaimAttribution::StatedByOwner,
+                author: None,
+                stale_after: None,
+                fields: BTreeMap::from([(FieldName::new("city").unwrap(), json!("Yerevan"))]),
+                aliases: vec![mnemosyne_core::EntityAlias::new("Ephen Org").unwrap()],
+                sources: vec![Line::new("web:part-1").unwrap()],
+                valid_from: chrono::NaiveDate::from_ymd_opt(2026, 1, 1),
+                quotes: Vec::new(),
+            }],
+            clarifications: Vec::new(),
+            undo_log: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .create_and_commit_changeset(first_cs, &catalog, &BTreeMap::new())
+            .await
+            .unwrap();
+
+        let first_ephen = match store.resolve_entity("Ephen", None).await.unwrap() {
+            ResolveEntityOutcome::Exact { entity } => {
+                store.get_entry(&entity.entry_id).await.unwrap()
+            }
+            other => panic!("expected Exact Ephen after first commit, got {other:?}"),
+        };
+
+        // Second ChangeSet tries to create the same organization title again.
+        let second_id = new_changeset_id().unwrap();
+        let second_cs = ChangeSet {
+            id: second_id.clone(),
+            status: ChangeSetStatus::PendingReview,
+            source_kind: "web".to_owned(),
+            source_reference: "part-2".to_owned(),
+            raw_archive_hash: "d".repeat(64),
+            summary: "Duplicate Ephen org".to_owned(),
+            operations: vec![ChangeOp::CreateEntity {
+                temp_ref: Some(TempRef::new("$ephen_dup").unwrap()),
+                entry_type: mnemosyne_core::EntryTypeName::new("organization").unwrap(),
+                title: Line::new("Ephen").unwrap(),
+                slug: None,
+                body: "Second org detail.".to_owned(),
+                sensitive: false,
+                attribution: ClaimAttribution::StatedByOwner,
+                author: None,
+                stale_after: None,
+                fields: BTreeMap::from([(FieldName::new("focus").unwrap(), json!("Automation"))]),
+                aliases: vec![mnemosyne_core::EntityAlias::new("Ephen Inc").unwrap()],
+                sources: vec![Line::new("web:part-2").unwrap()],
+                valid_from: chrono::NaiveDate::from_ymd_opt(2026, 2, 1),
+                quotes: Vec::new(),
+            }],
+            clarifications: Vec::new(),
+            undo_log: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .create_and_commit_changeset(second_cs, &catalog, &BTreeMap::new())
+            .await
+            .unwrap();
+
+        let after_second = match store.resolve_entity("Ephen", None).await.unwrap() {
+            ResolveEntityOutcome::Exact { entity } => {
+                store.get_entry(&entity.entry_id).await.unwrap()
+            }
+            other => panic!("expected single Exact Ephen after dedup commit, got {other:?}"),
+        };
+        assert_eq!(after_second.entry_id, first_ephen.entry_id);
+        assert!(after_second.body.contains("Initial org note."));
+        assert!(after_second.body.contains("Second org detail."));
+        assert_eq!(after_second.fields.get("city"), Some(&json!("Yerevan")));
+        assert_eq!(after_second.fields.get("focus"), Some(&json!("Automation")));
+        assert!(after_second.aliases.iter().any(|a| a == "ephen org"));
+        assert!(after_second.aliases.iter().any(|a| a == "ephen inc"));
+        assert!(after_second.sources.iter().any(|s| s == "web:part-1"));
+        assert!(after_second.sources.iter().any(|s| s == "web:part-2"));
+
+        // Reverting second ChangeSet restores first_ephen cleanly.
+        store.revert_changeset(&second_id).await.unwrap();
+        let restored = store.get_entry(&first_ephen.entry_id).await.unwrap();
+        assert_eq!(restored, first_ephen);
     }
 }

@@ -732,6 +732,14 @@ button:disabled {
   width: auto;
 }
 
+.actions .inline-type-input {
+  font-size: 0.82rem;
+  min-height: 1.9rem;
+  padding: 0.2rem 0.6rem;
+  width: 13rem;
+  max-width: 100%;
+}
+
 .segmented {
   background: var(--surface-muted);
   border: 1px solid var(--border-subtle);
@@ -1595,6 +1603,13 @@ details.editor[open] > summary {
   min-height: 0;
 }
 
+.picker-id {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  margin-left: auto;
+  opacity: 0.6;
+}
+
 .picker-option:hover {
   background: var(--surface-muted);
 }
@@ -1741,3 +1756,8 @@ details.editor[open] > summary {
 .compact-list { margin: 0.25rem 0; padding-left: 1.1rem; }
 .history-list { display: grid; gap: 0.45rem; margin: 0; padding-left: 1.3rem; }
 .graph-swatch-svg { display: inline-block; flex-shrink: 0; }
+.op-preview { flex-basis: 100%; }
+.op-edit-card.removed { opacity: 0.45; }
+.op-edit-card.removed input,
+.op-edit-card.removed textarea,
+.op-edit-card.removed select { pointer-events: none; }

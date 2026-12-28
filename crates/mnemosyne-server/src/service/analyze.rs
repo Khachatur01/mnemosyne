@@ -132,14 +132,25 @@ impl MnemosyneService {
 
         // Step 3: Execute RetrievalPlan deterministically against MemoryStore.
         let mut bundle = RetrievedBundle::default();
-        self.execute_retrieval_plan(
-            &plan,
-            &table_map,
-            request.as_of.unwrap_or(today),
-            query_sensitive,
-            &mut bundle,
-        )
-        .await?;
+        let as_of = request.as_of.unwrap_or(today);
+        self.execute_retrieval_plan(&plan, &table_map, as_of, query_sensitive, &mut bundle)
+            .await?;
+
+        if bundle.retrieved_entries.is_empty()
+            && bundle.summary.table_rows_returned == 0
+            && bundle.prompt_sections.is_empty()
+        {
+            self.run_and_record_search(
+                request.question.as_str(),
+                Vec::new(),
+                None,
+                10,
+                as_of,
+                query_sensitive,
+                &mut bundle,
+            )
+            .await?;
+        }
 
         // Step 4 & 5: Privacy gate + Synthesizer LLM call (or raw fallback).
         self.synthesize_or_fallback(
@@ -260,8 +271,37 @@ impl MnemosyneService {
         bundle: &mut RetrievedBundle,
     ) -> Result<(), ServerError> {
         for spec in &plan.table_queries {
-            self.run_and_record_table_query(spec.clone(), table_map, bundle)
+            if !table_map.contains_key(&spec.from) {
+                eprintln!(
+                    "ask planner referenced unknown table `{}`; falling back to search",
+                    spec.from
+                );
+                self.run_and_record_search(
+                    spec.from.as_str(),
+                    Vec::new(),
+                    None,
+                    5,
+                    as_of,
+                    query_sensitive,
+                    bundle,
+                )
                 .await?;
+                continue;
+            }
+            if let Err(err) = self
+                .run_and_record_table_query(spec.clone(), table_map, bundle)
+                .await
+            {
+                match err {
+                    ServerError::Store(mnemosyne_store::StoreError::Table(table_err)) => {
+                        eprintln!(
+                            "ask planner produced invalid table query for `{}`: {table_err}",
+                            spec.from
+                        );
+                    }
+                    other => return Err(other),
+                }
+            }
         }
 
         for target in &plan.entity_dossiers {

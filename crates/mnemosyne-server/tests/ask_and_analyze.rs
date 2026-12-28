@@ -1016,3 +1016,67 @@ async fn m5_ask_world_sql_sum_and_analyze_world_presets_over_http_and_mcp() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn ask_world_survives_hallucinated_unknown_table_query() {
+    let model = Arc::new(ScriptedChatModel::new("fake-local", []));
+    let router = ModelRouter::default()
+        .with_chat_model(LlmTask::Plan, model.clone() as Arc<dyn ChatModel>, true)
+        .with_chat_model(LlmTask::Ask, model.clone() as Arc<dyn ChatModel>, true);
+    let server = start_with_router(router).await;
+    let http = Client::new();
+    let base = &server.base_url;
+
+    let (status, created) = rest(
+        &http,
+        base,
+        reqwest::Method::POST,
+        "/v1/entries",
+        Some(json!({
+            "entry_type": "concept",
+            "title": "DRN",
+            "body": "DRN is a distributed resource naming protocol."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let drn_id = created["entry_id"].as_str().unwrap().to_owned();
+
+    model.push_answer(
+        json!({
+            "table_queries": [{
+                "from": "concept",
+                "select": []
+            }],
+            "entity_dossiers": [],
+            "briefings": [],
+            "searches": []
+        })
+        .to_string(),
+    );
+    model.push_answer(
+        json!({
+            "answer": format!("DRN is a distributed resource naming protocol [entry:{drn_id}]."),
+            "cited_ids": [format!("entry:{drn_id}")]
+        })
+        .to_string(),
+    );
+
+    let (status, reply) = rest(
+        &http,
+        base,
+        reqwest::Method::POST,
+        "/v1/ask",
+        Some(json!({ "question": "What is DRN?" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["retrieval_summary"]["table_queries_run"], 0);
+    assert!(
+        reply["answer"]
+            .as_str()
+            .unwrap()
+            .contains("distributed resource naming protocol")
+    );
+    assert_eq!(reply["citations"].as_array().unwrap().len(), 1);
+}

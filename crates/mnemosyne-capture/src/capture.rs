@@ -36,6 +36,12 @@ type DeclaredTempRefs = (
     BTreeMap<TempRef, TableSlug>,
 );
 
+#[derive(Debug, Clone)]
+enum BundleEntityRef {
+    Target(EntityTarget),
+    OpIndex(usize),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ClarificationKey {
     Ambiguous(String, Vec<EntryId>),
@@ -348,6 +354,18 @@ impl CapturePipeline {
         let mut operations: Vec<ChangeOp> = Vec::with_capacity(verified_candidates.len());
         let mut clarifications: Vec<ClarificationQuestion> = Vec::new();
         let mut entity_question_index: BTreeMap<ClarificationKey, usize> = BTreeMap::new();
+        let mut resolved_temp_targets: BTreeMap<TempRef, EntityTarget> = BTreeMap::new();
+        let mut seen_bundle_entities: BTreeMap<(EntryTypeName, String), BundleEntityRef> =
+            BTreeMap::new();
+        let mut used_bundle_temp_refs: BTreeSet<String> = declared_entity_temps
+            .keys()
+            .map(|tref| tref.as_str().to_owned())
+            .chain(
+                declared_row_temps
+                    .keys()
+                    .map(|tref| tref.as_str().to_owned()),
+            )
+            .collect();
         let source_line = Line::new(&source_label)
             .map_err(|err| CaptureError::InvalidSource(format!("source label: {err}")))?;
 
@@ -373,12 +391,159 @@ impl CapturePipeline {
                     let parsed_attribution =
                         resolve_attribution(&attribution, speaker.as_deref(), &input.owner_names)?;
 
+                    let is_identifiable = catalog
+                        .get(parsed_type.as_str())
+                        .is_some_and(|def| def.identifiable);
+                    if is_identifiable {
+                        let norm_title = normalize_alias(&title);
+                        let bundle_key = (parsed_type.clone(), norm_title.clone());
+                        let update_target = if let Some(seen) =
+                            seen_bundle_entities.get(&bundle_key).cloned()
+                        {
+                            Some(match seen {
+                                BundleEntityRef::Target(target) => target,
+                                BundleEntityRef::OpIndex(first_op_idx) => {
+                                    let tref = match &mut operations[first_op_idx] {
+                                        ChangeOp::CreateEntity { temp_ref, .. } => {
+                                            if let Some(existing) = temp_ref {
+                                                existing.clone()
+                                            } else {
+                                                let minted = fresh_temp_ref(
+                                                    &parsed_type,
+                                                    &mut used_bundle_temp_refs,
+                                                );
+                                                *temp_ref = Some(minted.clone());
+                                                minted
+                                            }
+                                        }
+                                        _ => {
+                                            fresh_temp_ref(&parsed_type, &mut used_bundle_temp_refs)
+                                        }
+                                    };
+                                    let target = EntityTarget::Temp(tref);
+                                    seen_bundle_entities.insert(
+                                        bundle_key.clone(),
+                                        BundleEntityRef::Target(target.clone()),
+                                    );
+                                    target
+                                }
+                            })
+                        } else {
+                            match self
+                                .memory
+                                .resolve_entity_with_hints(
+                                    &title,
+                                    Some(&parsed_type),
+                                    &known_text_hints,
+                                )
+                                .await?
+                            {
+                                ResolveEntityOutcome::Exact { entity } => {
+                                    Some(EntityTarget::Entry(entity.entry_id))
+                                }
+                                ResolveEntityOutcome::Ambiguous { candidates } => {
+                                    record_ambiguous_question(
+                                        &title,
+                                        Some(&parsed_type),
+                                        candidates,
+                                        format!(
+                                            "Multiple `{parsed_type}` entities match `{title}`; which one?"
+                                        ),
+                                        op_index,
+                                        None,
+                                        &mut clarifications,
+                                        &mut entity_question_index,
+                                    );
+                                    Some(EntityTarget::Unresolved(parsed_title.clone()))
+                                }
+                                ResolveEntityOutcome::NotFound => {
+                                    match self
+                                        .memory
+                                        .resolve_entity_with_hints(&title, None, &known_text_hints)
+                                        .await?
+                                    {
+                                        ResolveEntityOutcome::Exact { entity } => {
+                                            let existing_type = entity.entry_type.to_string();
+                                            record_ambiguous_question(
+                                                &title,
+                                                Some(&parsed_type),
+                                                vec![entity],
+                                                format!(
+                                                    "`{title}` already exists as `{existing_type}`, but capture proposed `{parsed_type}`. Use an existing entity or create a new `{parsed_type}`?"
+                                                ),
+                                                op_index,
+                                                None,
+                                                &mut clarifications,
+                                                &mut entity_question_index,
+                                            );
+                                            Some(EntityTarget::Unresolved(parsed_title.clone()))
+                                        }
+                                        ResolveEntityOutcome::Ambiguous { candidates } => {
+                                            let existing_types = format_entity_types(&candidates);
+                                            record_ambiguous_question(
+                                                &title,
+                                                Some(&parsed_type),
+                                                candidates,
+                                                format!(
+                                                    "`{title}` already exists as {existing_types}, but capture proposed `{parsed_type}`. Use an existing entity or create a new `{parsed_type}`?"
+                                                ),
+                                                op_index,
+                                                None,
+                                                &mut clarifications,
+                                                &mut entity_question_index,
+                                            );
+                                            Some(EntityTarget::Unresolved(parsed_title.clone()))
+                                        }
+                                        ResolveEntityOutcome::NotFound => None,
+                                    }
+                                }
+                            }
+                        };
+
+                        if let Some(target) = update_target {
+                            seen_bundle_entities
+                                .insert(bundle_key, BundleEntityRef::Target(target.clone()));
+                            if let Some(ref tref) = parsed_temp {
+                                resolved_temp_targets.insert(tref.clone(), target.clone());
+                            }
+                            let resolved_body =
+                                rewrite_resolved_temp_links(&body, &resolved_temp_targets);
+                            let fields_patch = parsed_fields
+                                .into_iter()
+                                .map(|(field_name, value)| (field_name, Some(value)))
+                                .collect();
+                            operations.push(ChangeOp::UpdateEntity {
+                                target,
+                                title: None,
+                                body_append: (!resolved_body.trim().is_empty())
+                                    .then_some(resolved_body),
+                                body_replace: None,
+                                sensitive: input.sensitive.then_some(true),
+                                stale_after: None,
+                                fields: fields_patch,
+                                add_aliases: parsed_aliases,
+                                add_sources: vec![source_line.clone()],
+                                valid_from: Some(captured_on),
+                                quotes: verified_quotes,
+                            });
+                            continue;
+                        }
+
+                        let new_op_index = operations.len();
+                        let tracked = match &parsed_temp {
+                            Some(tref) => BundleEntityRef::Target(EntityTarget::Temp(tref.clone())),
+                            None => BundleEntityRef::OpIndex(new_op_index),
+                        };
+                        seen_bundle_entities.insert(bundle_key, tracked);
+                    }
+
+                    let resolved_body = rewrite_resolved_temp_links(&body, &resolved_temp_targets);
                     operations.push(ChangeOp::CreateEntity {
                         temp_ref: parsed_temp,
                         entry_type: parsed_type,
                         title: parsed_title,
                         slug: None,
-                        body,
+                        body: resolved_body,
                         sensitive: input.sensitive,
                         attribution: parsed_attribution,
                         author: speaker.as_deref().and_then(|s| Line::new(s).ok()),
@@ -410,6 +575,7 @@ impl CapturePipeline {
                             parsed_expected.as_ref(),
                             &combined_hints,
                             &declared_entity_temps,
+                            &resolved_temp_targets,
                             op_index,
                             None,
                             &mut clarifications,
@@ -421,10 +587,12 @@ impl CapturePipeline {
                         parsed_fields.insert(FieldName::new(&k)?, v);
                     }
                     let parsed_aliases = parse_aliases(add_aliases)?;
+                    let resolved_body_append = body_append
+                        .map(|text| rewrite_resolved_temp_links(&text, &resolved_temp_targets));
                     operations.push(ChangeOp::UpdateEntity {
                         target,
                         title: None,
-                        body_append,
+                        body_append: resolved_body_append,
                         body_replace: None,
                         sensitive: input.sensitive.then_some(true),
                         stale_after: None,
@@ -467,7 +635,8 @@ impl CapturePipeline {
                         .transpose()?;
 
                     let mut resolved_links = Vec::new();
-                    let mut resolved_body = body;
+                    let mut resolved_body =
+                        rewrite_resolved_temp_links(&body, &resolved_temp_targets);
                     for mention_spec in entity_mentions {
                         let (mention, exp_type_raw, op_hints) = mention_spec.parts();
                         let exp_type = exp_type_raw
@@ -480,6 +649,7 @@ impl CapturePipeline {
                                 exp_type.as_ref(),
                                 &hints,
                                 &declared_entity_temps,
+                                &resolved_temp_targets,
                                 op_index,
                                 None,
                                 &mut clarifications,
@@ -550,6 +720,7 @@ impl CapturePipeline {
                                 &context_hints,
                                 &known_text_hints,
                                 &declared_entity_temps,
+                                &resolved_temp_targets,
                                 &declared_row_temps,
                                 op_index,
                                 &mut clarifications,
@@ -632,6 +803,7 @@ impl CapturePipeline {
                                         &context_hints,
                                         &known_text_hints,
                                         &declared_entity_temps,
+                                        &resolved_temp_targets,
                                         &declared_row_temps,
                                         op_index,
                                         &mut clarifications,
@@ -686,6 +858,7 @@ impl CapturePipeline {
                                 exp_type.as_ref(),
                                 &hints,
                                 &declared_entity_temps,
+                                &resolved_temp_targets,
                                 op_index,
                                 None,
                                 &mut clarifications,
@@ -711,6 +884,7 @@ impl CapturePipeline {
                                     exp_type.as_ref(),
                                     &combined,
                                     &declared_entity_temps,
+                                    &resolved_temp_targets,
                                     op_index,
                                     None,
                                     &mut clarifications,
@@ -852,9 +1026,11 @@ impl CapturePipeline {
                         ClarificationKind::AmbiguousEntity {
                             mention,
                             expected_type,
-                            ..
+                            candidates,
                         } => {
-                            if let Some(exp) = expected_type
+                            let offered = candidates.iter().any(|c| &c.entry_id == entry_id);
+                            if !offered
+                                && let Some(exp) = expected_type
                                 && &entry.entry_type != exp
                             {
                                 return Err(CaptureError::InvalidProposal(format!(
@@ -1162,6 +1338,7 @@ impl CapturePipeline {
         expected_type: Option<&EntryTypeName>,
         context_hints: &[String],
         declared_entity_temps: &BTreeMap<TempRef, (EntryTypeName, String)>,
+        resolved_temp_targets: &BTreeMap<TempRef, EntityTarget>,
         op_index: usize,
         field: Option<String>,
         clarifications: &mut Vec<ClarificationQuestion>,
@@ -1177,6 +1354,9 @@ impl CapturePipeline {
         // Check intra-bundle $temp_ref or matching CreateEntity title.
         if trimmed.starts_with('$') {
             let temp_ref = TempRef::new(trimmed)?;
+            if let Some(mapped) = resolved_temp_targets.get(&temp_ref) {
+                return Ok(mapped.clone());
+            }
             if !declared_entity_temps.contains_key(&temp_ref) {
                 return Err(CaptureError::InvalidProposal(format!(
                     "reference to undeclared entity temp_ref `{temp_ref}`"
@@ -1190,6 +1370,9 @@ impl CapturePipeline {
             if temp_title_norm == &norm_mention
                 && expected_type.is_none_or(|wanted| wanted == temp_type)
             {
+                if let Some(mapped) = resolved_temp_targets.get(temp_ref) {
+                    return Ok(mapped.clone());
+                }
                 return Ok(EntityTarget::Temp(temp_ref.clone()));
             }
         }
@@ -1201,34 +1384,60 @@ impl CapturePipeline {
         {
             ResolveEntityOutcome::Exact { entity } => Ok(EntityTarget::Entry(entity.entry_id)),
             ResolveEntityOutcome::Ambiguous { candidates } => {
-                let mut candidate_ids: Vec<EntryId> =
-                    candidates.iter().map(|c| c.entry_id.clone()).collect();
-                candidate_ids.sort();
-                let key = ClarificationKey::Ambiguous(norm_mention, candidate_ids);
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    entity_question_index.entry(key)
-                {
-                    let q_idx = clarifications.len();
-                    entry.insert(q_idx);
-                    clarifications.push(ClarificationQuestion {
-                        question_id: format!("q_{q_idx}"),
-                        op_index,
-                        field,
-                        prompt: format!("Multiple entities match `{trimmed}`; which one?"),
-                        kind: ClarificationKind::AmbiguousEntity {
-                            mention: trimmed.to_owned(),
-                            expected_type: expected_type.cloned(),
-                            candidates: candidates
-                                .into_iter()
-                                .map(clarification_option_from_candidate)
-                                .collect(),
-                        },
-                        answer: None,
-                    });
-                }
+                record_ambiguous_question(
+                    trimmed,
+                    expected_type,
+                    candidates,
+                    format!("Multiple entities match `{trimmed}`; which one?"),
+                    op_index,
+                    field,
+                    clarifications,
+                    entity_question_index,
+                );
                 Ok(EntityTarget::Unresolved(Line::new(trimmed)?))
             }
             ResolveEntityOutcome::NotFound => {
+                if let Some(exp_type) = expected_type {
+                    match self
+                        .memory
+                        .resolve_entity_with_hints(trimmed, None, context_hints)
+                        .await?
+                    {
+                        ResolveEntityOutcome::Exact { entity } => {
+                            let existing_type = entity.entry_type.to_string();
+                            record_ambiguous_question(
+                                trimmed,
+                                Some(exp_type),
+                                vec![entity],
+                                format!(
+                                    "`{trimmed}` already exists as `{existing_type}`, but capture proposed `{exp_type}`. Use an existing entity or create a new `{exp_type}`?"
+                                ),
+                                op_index,
+                                field,
+                                clarifications,
+                                entity_question_index,
+                            );
+                            return Ok(EntityTarget::Unresolved(Line::new(trimmed)?));
+                        }
+                        ResolveEntityOutcome::Ambiguous { candidates } => {
+                            let existing_types = format_entity_types(&candidates);
+                            record_ambiguous_question(
+                                trimmed,
+                                Some(exp_type),
+                                candidates,
+                                format!(
+                                    "`{trimmed}` already exists as {existing_types}, but capture proposed `{exp_type}`. Use an existing entity or create a new `{exp_type}`?"
+                                ),
+                                op_index,
+                                field,
+                                clarifications,
+                                entity_question_index,
+                            );
+                            return Ok(EntityTarget::Unresolved(Line::new(trimmed)?));
+                        }
+                        ResolveEntityOutcome::NotFound => {}
+                    }
+                }
                 let proposed_type = expected_type.cloned();
                 let key = ClarificationKey::NewEntity(
                     norm_mention,
@@ -1274,6 +1483,7 @@ impl CapturePipeline {
         op_hints: &[String],
         known_text_hints: &[String],
         declared_entity_temps: &BTreeMap<TempRef, (EntryTypeName, String)>,
+        resolved_temp_targets: &BTreeMap<TempRef, EntityTarget>,
         declared_row_temps: &BTreeMap<TempRef, TableSlug>,
         op_index: usize,
         clarifications: &mut Vec<ClarificationQuestion>,
@@ -1321,6 +1531,7 @@ impl CapturePipeline {
                         expected_type.as_ref(),
                         &combined,
                         declared_entity_temps,
+                        resolved_temp_targets,
                         op_index,
                         Some(col_def.name.as_str().to_owned()),
                         clarifications,
@@ -1362,6 +1573,7 @@ impl CapturePipeline {
                             expected_type,
                             &combined,
                             declared_entity_temps,
+                            resolved_temp_targets,
                             op_index,
                             Some(col_def.name.as_str().to_owned()),
                             clarifications,
@@ -1591,8 +1803,68 @@ fn fresh_temp_ref(entry_type: &EntryTypeName, used: &mut BTreeSet<String>) -> Te
     unreachable!("infinite counter")
 }
 
+fn format_entity_types(candidates: &[EntityCandidate]) -> String {
+    let types: BTreeSet<String> = candidates
+        .iter()
+        .map(|candidate| format!("`{}`", candidate.entry_type))
+        .collect();
+    types.into_iter().collect::<Vec<_>>().join(", ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_ambiguous_question(
+    mention: &str,
+    expected_type: Option<&EntryTypeName>,
+    candidates: Vec<EntityCandidate>,
+    prompt: String,
+    op_index: usize,
+    field: Option<String>,
+    clarifications: &mut Vec<ClarificationQuestion>,
+    entity_question_index: &mut BTreeMap<ClarificationKey, usize>,
+) {
+    let mut candidate_ids: Vec<EntryId> = candidates.iter().map(|c| c.entry_id.clone()).collect();
+    candidate_ids.sort();
+    let key = ClarificationKey::Ambiguous(normalize_alias(mention), candidate_ids);
+    if let std::collections::btree_map::Entry::Vacant(entry) = entity_question_index.entry(key) {
+        let q_idx = clarifications.len();
+        entry.insert(q_idx);
+        clarifications.push(ClarificationQuestion {
+            question_id: format!("q_{q_idx}"),
+            op_index,
+            field,
+            prompt,
+            kind: ClarificationKind::AmbiguousEntity {
+                mention: mention.to_owned(),
+                expected_type: expected_type.cloned(),
+                candidates: candidates
+                    .into_iter()
+                    .map(clarification_option_from_candidate)
+                    .collect(),
+            },
+            answer: None,
+        });
+    }
+}
+
+fn rewrite_resolved_temp_links(
+    body: &str,
+    resolved_temp_targets: &BTreeMap<TempRef, EntityTarget>,
+) -> String {
+    let mut out = body.to_owned();
+    for (tref, target) in resolved_temp_targets {
+        let replacement = target.as_str();
+        if replacement == tref.as_str() {
+            continue;
+        }
+        out = rewrite_links(&out, |raw_target| {
+            (raw_target.trim() == tref.as_str()).then(|| replacement.to_owned())
+        });
+    }
+    out
+}
+
 fn clarification_option_from_candidate(candidate: EntityCandidate) -> ClarificationOption {
-    let mut details = Vec::new();
+    let mut details = vec![candidate.entry_type.to_string()];
     if let Some(org) = candidate
         .fields
         .get("org")
@@ -1607,7 +1879,7 @@ fn clarification_option_from_candidate(candidate: EntityCandidate) -> Clarificat
     if let Some(phone) = candidate.fields.get("phone").and_then(Value::as_str) {
         details.push(phone.to_owned());
     }
-    let detail = (!details.is_empty()).then(|| details.join(", "));
+    let detail = Some(details.join(", "));
     ClarificationOption {
         entry_id: candidate.entry_id,
         label: candidate.title,
@@ -2301,5 +2573,154 @@ mod tests {
             }
             other => panic!("expected Exact organization entity, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn capture_dedups_same_type_create_entity_and_prompts_cross_type() {
+        let same_type_answer = json!({
+            "summary": "Update existing Ephen org",
+            "operations": [
+                {
+                    "op": "create_entity",
+                    "temp_ref": "$ephen",
+                    "entry_type": "organization",
+                    "title": "Ephen",
+                    "body": "Builds local home automation.",
+                    "quotes": ["Ephen builds local home automation."]
+                },
+                {
+                    "op": "create_entity",
+                    "entry_type": "organization",
+                    "title": "Ephen",
+                    "body": "Based in Yerevan.",
+                    "quotes": ["Ephen is based in Yerevan."]
+                }
+            ]
+        })
+        .to_string();
+
+        let cross_type_answer = json!({
+            "summary": "Proposed Ephen as project",
+            "operations": [
+                {
+                    "op": "create_entity",
+                    "entry_type": "project",
+                    "title": "Ephen",
+                    "body": "Embedded firmware project.",
+                    "quotes": ["Ephen embedded firmware project."]
+                }
+            ]
+        })
+        .to_string();
+
+        let (_dir, store, pipeline) = test_env(vec![same_type_answer, cross_type_answer]).await;
+        let catalog = pipeline.entry_types();
+        let existing_ephen = store
+            .create_entry(
+                mnemosyne_store::NewEntry {
+                    slug: None,
+                    entry_type: EntryTypeName::new("organization").unwrap(),
+                    title: Line::new("Ephen").unwrap(),
+                    status: mnemosyne_core::LifecycleStatus::Active,
+                    sensitive: false,
+                    attribution: ClaimAttribution::StatedByOwner,
+                    author: None,
+                    stale_after: None,
+                    fields: BTreeMap::new(),
+                    sources: Vec::new(),
+                    aliases: Vec::new(),
+                    body: "Existing org.".to_owned(),
+                    recorded_at: None,
+                    valid_from: None,
+                },
+                &catalog,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 1. Same-type create_entity becomes UpdateEntity targeting existing Ephen.
+        let cs1 = pipeline
+            .capture(CaptureInput {
+                source_kind: "web".to_owned(),
+                source_reference: "dedup-1".to_owned(),
+                format: SourceFormat::Text,
+                payload: b"Ephen builds local home automation. Ephen is based in Yerevan.".to_vec(),
+                attachment_refs: Vec::new(),
+                captured_at: Utc::now(),
+                owner_names: Vec::new(),
+                instructions: None,
+                sensitive: false,
+                auto_apply_hint: Some(false),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cs1.status, ChangeSetStatus::PendingReview);
+        assert_eq!(cs1.operations.len(), 2);
+        for op in &cs1.operations {
+            match op {
+                ChangeOp::UpdateEntity { target, .. } => {
+                    assert_eq!(
+                        target,
+                        &EntityTarget::Entry(existing_ephen.entry_id.clone())
+                    );
+                }
+                other => panic!("expected UpdateEntity, got {other:?}"),
+            }
+        }
+
+        // 2. Different-type create_entity prompts AmbiguousEntity and allows selecting existing org.
+        let cs2 = pipeline
+            .capture(CaptureInput {
+                source_kind: "web".to_owned(),
+                source_reference: "dedup-2".to_owned(),
+                format: SourceFormat::Text,
+                payload: b"Ephen embedded firmware project.".to_vec(),
+                attachment_refs: Vec::new(),
+                captured_at: Utc::now(),
+                owner_names: Vec::new(),
+                instructions: None,
+                sensitive: false,
+                auto_apply_hint: Some(false),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cs2.status, ChangeSetStatus::NeedsClarification);
+        assert_eq!(cs2.clarifications.len(), 1);
+        match &cs2.clarifications[0].kind {
+            ClarificationKind::AmbiguousEntity {
+                mention,
+                expected_type,
+                candidates,
+            } => {
+                assert_eq!(mention, "Ephen");
+                assert_eq!(
+                    expected_type.as_ref().map(|ty| ty.as_str()),
+                    Some("project")
+                );
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].entry_id, existing_ephen.entry_id);
+                assert_eq!(candidates[0].detail.as_deref(), Some("organization"));
+            }
+            other => panic!("expected AmbiguousEntity, got {other:?}"),
+        }
+
+        let resolved = pipeline
+            .resolve_changeset(
+                &cs2.id,
+                vec![ClarificationResponse {
+                    question_id: cs2.clarifications[0].question_id.clone(),
+                    answer: ClarificationAnswer::SelectEntity {
+                        entry_id: existing_ephen.entry_id.clone(),
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, ChangeSetStatus::PendingReview);
+        let committed = pipeline.commit_changeset(&cs2.id, None).await.unwrap();
+        assert_eq!(committed.status, ChangeSetStatus::Applied);
+        let updated = store.get_entry(&existing_ephen.entry_id).await.unwrap();
+        assert!(updated.body.contains("Embedded firmware project."));
     }
 }
