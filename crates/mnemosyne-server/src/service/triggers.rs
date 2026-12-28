@@ -3,14 +3,17 @@
 use chrono::{DateTime, Duration, Utc};
 use mnemosyne_core::{DeliveryMode, TriggerId};
 use mnemosyne_notify::{
-    AttemptStatus, AttentionEvent, BriefingReport, NewTrigger, Trigger, TriggerFilter,
+    AttemptStatus, AttentionEvent, BriefingReport, NewTrigger, NotificationPreference,
+    PreferenceSource, Trigger, TriggerFilter,
 };
 use mnemosyne_store::{NewDeliveryAttempt, PendingDigestBatch, PendingPushDelivery};
 
 use super::MnemosyneService;
 use crate::api_types::{
-    BriefingQuery, CreateTriggerRequest, DEFAULT_PAGE_SIZE, ListTriggersQuery,
-    ListTriggersResponse, SnoozeTriggerRequest, TriggerDetailView,
+    AttentionEventsQuery, BriefingQuery, CreateTriggerRequest, DEFAULT_PAGE_SIZE,
+    ListAttentionEventsResponse, ListTriggersQuery, ListTriggersResponse,
+    NotificationPreferenceUpdate, NotificationPreferenceView, PreferenceOrigin,
+    SnoozeTriggerRequest, TriggerDetailView,
 };
 use crate::error::ServerError;
 use crate::paging::Page;
@@ -44,7 +47,7 @@ impl MnemosyneService {
             channels: fields.channels,
         };
         let created = self.memory.create_trigger(new_trigger).await?;
-        self.reminder_changes.notify_one();
+        self.trigger_changes.notify_one();
         Ok(created)
     }
 
@@ -84,7 +87,7 @@ impl MnemosyneService {
     ) -> Result<Trigger, ServerError> {
         self.authenticate(raw_token)?;
         let updated = self.memory.mark_trigger_done(trigger_id).await?;
-        self.reminder_changes.notify_one();
+        self.trigger_changes.notify_one();
         Ok(updated)
     }
 
@@ -97,7 +100,7 @@ impl MnemosyneService {
         self.authenticate(raw_token)?;
         let until = request.resolve_until(Utc::now());
         let updated = self.memory.snooze_trigger(trigger_id, until).await?;
-        self.reminder_changes.notify_one();
+        self.trigger_changes.notify_one();
         Ok(updated)
     }
 
@@ -108,8 +111,109 @@ impl MnemosyneService {
     ) -> Result<Trigger, ServerError> {
         self.authenticate(raw_token)?;
         let updated = self.memory.dismiss_trigger(trigger_id).await?;
-        self.reminder_changes.notify_one();
+        self.trigger_changes.notify_one();
         Ok(updated)
+    }
+
+    pub async fn notification_preferences(
+        &self,
+        raw_token: Option<&str>,
+    ) -> Result<NotificationPreferenceView, ServerError> {
+        self.authenticate(raw_token)?;
+        self.preference_view().await
+    }
+
+    pub async fn update_notification_preferences(
+        &self,
+        raw_token: Option<&str>,
+        update: NotificationPreferenceUpdate,
+    ) -> Result<NotificationPreferenceView, ServerError> {
+        self.authenticate(raw_token)?;
+        let runtime = self.runtime();
+        let mut preference = match self.memory.get_owner_preference().await? {
+            Some(stored) => stored.preference,
+            None => NotificationPreference::default(),
+        };
+        if let Some(enabled) = update.enabled {
+            preference.enabled = enabled;
+        }
+        if let Some(channels) = update.channels {
+            preference.channels = channels;
+        }
+        if let Some(lead_days) = update.lead_days {
+            preference.lead_days = lead_days;
+        }
+        if let Some(remind_on_due_date) = update.remind_on_due_date {
+            preference.remind_on_due_date = remind_on_due_date;
+        }
+        if let Some(overdue_repeat_days) = update.overdue_repeat_days {
+            preference.overdue_repeat_days = overdue_repeat_days;
+        }
+        if let Some(overdue_horizon_days) = update.overdue_horizon_days {
+            preference.overdue_horizon_days = overdue_horizon_days;
+        }
+        if let Some(deliver_at) = update.deliver_at {
+            preference.deliver_at = deliver_at;
+        }
+        if let Some(timezone) = update.timezone {
+            preference.timezone = timezone;
+        }
+        let preference = preference.normalize()?;
+        if let Some(unknown) = preference
+            .channels
+            .iter()
+            .find(|name| !runtime.channels.contains_key(name.as_str()))
+        {
+            return Err(ServerError::BadRequest(format!(
+                "unknown channel `{unknown}`; available: {}",
+                runtime
+                    .channels
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        self.memory.set_owner_preference(&preference).await?;
+        self.trigger_changes.notify_one();
+        self.preference_view().await
+    }
+
+    async fn preference_view(&self) -> Result<NotificationPreferenceView, ServerError> {
+        let runtime = self.runtime();
+        let available_channels = runtime.channels.keys().cloned().collect();
+        Ok(match self.memory.get_owner_preference().await? {
+            Some(stored) => NotificationPreferenceView {
+                preference: stored.preference,
+                source: match stored.source {
+                    PreferenceSource::Config => PreferenceOrigin::Config,
+                    PreferenceSource::User => PreferenceOrigin::User,
+                },
+                updated_at: Some(stored.updated_at),
+                available_channels,
+            },
+            None => NotificationPreferenceView {
+                preference: NotificationPreference {
+                    enabled: false,
+                    ..NotificationPreference::default()
+                },
+                source: PreferenceOrigin::Default,
+                updated_at: None,
+                available_channels,
+            },
+        })
+    }
+
+    pub async fn list_attention_events(
+        &self,
+        raw_token: Option<&str>,
+        query: AttentionEventsQuery,
+    ) -> Result<ListAttentionEventsResponse, ServerError> {
+        self.authenticate(raw_token)?;
+        let page = Page::new(query.offset, query.limit, DEFAULT_PAGE_SIZE);
+        let events = self.memory.list_attention_events(page.read_up_to()).await?;
+        let (events, page) = page.cut(events);
+        Ok(ListAttentionEventsResponse { events, page })
     }
 
     pub async fn get_briefing(
@@ -130,7 +234,7 @@ impl MnemosyneService {
     ) -> Result<TriggerTickReport, ServerError> {
         let eval_report = self.memory.evaluate_due_triggers(now).await?;
         let runtime = self.runtime();
-        let settings = runtime.settings.reminders.delivery_settings();
+        let settings = runtime.settings.triggers.delivery_settings();
         let max_age = Duration::hours(i64::from(settings.max_delivery_age_hours));
 
         let pending = self

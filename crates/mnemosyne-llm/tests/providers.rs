@@ -101,7 +101,7 @@ max_retries = 1
 [tasks.capture]
 provider = "claude"
 model = "claude-opus-5-5"
-effort = "medium"
+reasoning_effort = "medium"
 "#
     )))
     .unwrap();
@@ -142,7 +142,7 @@ async fn anthropic_refusal_and_truncation_are_errors() {
     let router = ModelRouter::from_config(&config(&format!(
         r#"
 [providers.claude]
-kind = "anthropic"
+adapter = "anthropic"
 base_url = "{base_url}"
 api_key_file = "{}"
 options = {{ server_fallbacks = false }}

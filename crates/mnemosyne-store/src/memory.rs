@@ -171,11 +171,6 @@ impl MemoryStore {
         embedding: Option<&[f32]>,
     ) -> Result<EntryRecord, StoreError> {
         let type_def = require_type(catalog, &new_entry.entry_type)?.clone();
-        if new_entry.status == LifecycleStatus::Inbox {
-            return Err(StoreError::InvalidInput(
-                "`inbox` status is not valid for canonical entries".to_owned(),
-            ));
-        }
 
         let entry_id = new_entry_id()?;
         let now = truncate_to_seconds(new_entry.recorded_at.unwrap_or_else(Utc::now));
@@ -425,11 +420,6 @@ impl MemoryStore {
     ) -> Result<EntryRecord, StoreError> {
         if let Some(ref entry_type) = update.entry_type {
             require_type(catalog, entry_type)?;
-        }
-        if update.status == Some(LifecycleStatus::Inbox) {
-            return Err(StoreError::InvalidInput(
-                "`inbox` status is not valid for canonical entries".to_owned(),
-            ));
         }
 
         let now = truncate_to_seconds(update.recorded_at.unwrap_or_else(Utc::now));

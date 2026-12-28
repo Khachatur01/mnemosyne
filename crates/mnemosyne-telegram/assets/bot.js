@@ -450,7 +450,7 @@ function paintStatusDependents() {
   paintStatus();
   paintToken();
   paintChats();
-  paintReminders();
+  paintAttention();
 }
 
 // ---------------------------------------------------------------------------
@@ -476,11 +476,11 @@ function dashboardView() {
     settings: card("Conversation"),
     model: card("Model"),
     instructions: card("Instructions"),
-    reminders: card("Reminders"),
+    attention: card("Attention & Triggers"),
     tokenKey: null,
   };
   const cards = state.cards;
-  for (const name of ["status", "token", "chats", "settings", "model", "instructions", "reminders"]) {
+  for (const name of ["status", "token", "chats", "settings", "model", "instructions", "attention"]) {
     cards[name].body.replaceChildren(spinnerNotice("Loading…"));
   }
 
@@ -494,7 +494,7 @@ function dashboardView() {
     cards.settings.node,
     cards.model.node,
     cards.instructions.node,
-    cards.reminders.node,
+    cards.attention.node,
   );
 
   Promise.all([state.status ? Promise.resolve() : loadStatus(), loadChats(), loadSettings(), loadModel(), loadInstructions()])
@@ -716,7 +716,7 @@ function paintChats() {
     element(
       "p",
       { class: "hint" },
-      "Chats linked to the bot can talk to your memory and receive reminders. Linking needs a one-time code sent from the chat.",
+      "Chats linked to the bot can talk to your memory and receive trigger notifications. Linking needs a one-time code sent from the chat.",
     ),
     chatList(),
     pairingPanel(),
@@ -749,7 +749,7 @@ function chatItem(chat) {
   const messageArea = element("div");
   const unlink = element("button", { type: "button", class: "small danger" }, "Unlink");
   unlink.addEventListener("click", () => {
-    if (!confirm(`Unlink ${chatName(chat)}? It can no longer use the bot or receive reminders until it is paired again.`)) {
+    if (!confirm(`Unlink ${chatName(chat)}? It can no longer use the bot or receive notifications until it is paired again.`)) {
       return;
     }
     busy(unlink, messageArea, async () => {
@@ -1873,28 +1873,28 @@ function paintInstructions(message) {
   );
 }
 
-// Reminders ------------------------------------------------------------------
+// Attention ------------------------------------------------------------------
 
-function paintReminders() {
-  const body = state.cards.reminders.body;
+function paintAttention() {
+  const body = state.cards.attention.body;
   const status = state.status;
   if (!status) {
     body.replaceChildren(state.statusError ? errorNotice(state.statusError) : spinnerNotice("Loading…"));
     return;
   }
-  const pushUrl = (status.reminders && status.reminders.push_url) || "";
+  const pushUrl = (status.attention && status.attention.push_url) || "";
   const messageArea = element("div");
-  const connect = element("button", { type: "button", class: "primary" }, "Send reminders here");
+  const connect = element("button", { type: "button", class: "primary" }, "Send attention events here");
   const guard = guardedButton(connect, () =>
     status.server && status.server.connected ? "" : "The bot is not connected to the server.",
   );
   connect.addEventListener("click", () => {
     busy(connect, messageArea, async () => {
-      const result = await api("POST", "/reminders/connect");
+      const result = await api("POST", "/attention/connect");
       messageArea.replaceChildren(
         notice(
           "success",
-          "The server now sends reminders to this bot through the channel ",
+          "The server now sends attention events to this bot through the channel ",
           element("code", null, String(result.channel)),
           " at ",
           element("code", null, String(result.push_url)),
@@ -1908,8 +1908,8 @@ function paintReminders() {
     element(
       "p",
       { class: "hint" },
-      "The Mnemosyne server pushes reminders to this address; the bot sends each one to every linked chat. "
-        + "“Send reminders here” asks the server to set up a webhook channel named telegram for this address and to add it to the reminder channels.",
+      "The Mnemosyne server pushes trigger attention events to this address; the bot sends each one to every linked chat. "
+        + "“Send attention events here” asks the server to set up a webhook channel named telegram for this address and to add it to notification channels.",
     ),
     labelled(
       "Push URL",

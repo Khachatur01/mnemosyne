@@ -90,9 +90,9 @@ flowchart TB
 | `mnemosyne-store` | **Rewrite (Turso)** | **Drop `git2` dependency.** Owns `MemoryStore` over `memory.turso` (Entries, Aliases, Field History, Links/Graph, BM25 FTS, Vectors, Dynamic `tbl_<slug>` Tables, `table_refs`, `ChangeSet`s + undo log, atomic `merge_entities`, `hard_forget`) plus `RawArchive` and `AttachmentStore` on disk. |
 | `mnemosyne-index` | **Merge / Remove** | No separate disposable cache DB needed; BM25 tokenizer/ranking and vector cosine scoring move into `mnemosyne-store` (or stay as a pure `mnemosyne-search` helper module used directly inside `MemoryStore` transactions). |
 | `mnemosyne-okf` | **Keep (Interchange)** | Pure OKF Markdown + YAML frontmatter serializer/parser + `[[wikilink]]` extractor, used for `body` wikilink parsing and Obsidian/OKF export & import. |
-| `mnemosyne-config` | **Extend** | `identifiable` + `tracked_fields` on `StoredEntryType`; `CapturePolicy` (`auto_apply` vs `pending_review`); `ModelRoute::SensitiveChat` (local-only, never falls back to cloud). |
+| `mnemosyne-config` | **Extend** | `identifiable` + `tracked_fields` on `EntryTypeDefinition`; `CapturePolicy` (`auto_apply` vs `pending_review`); `ModelRoute::SensitiveChat` (local-only, never falls back to cloud). |
 | `mnemosyne-llm` | **Extend** | Schema-catalog prompt builder, `CaptureRouter` structured output schema (nonce-fenced), entity disambiguation prompt, and `QueryPlanner` / `AnalysisSynthesizer` prompts. |
-| `mnemosyne-ingest` | **Refactor** | `CapturePipeline`: raw archive -> secret scan -> catalog load -> LLM multi-op extraction -> deterministic server-side entity resolution & schema validation -> `ChangeSet` (`NeedsClarification` / `PendingReview` / `Applied`). |
+| `mnemosyne-capture` | **Refactor** | `CapturePipeline`: raw archive -> secret scan -> catalog load -> LLM multi-op extraction -> deterministic server-side entity resolution & schema validation -> `ChangeSet` (`NeedsClarification` / `PendingReview` / `Applied`). |
 | `mnemosyne-notify` | **Refactor** | Unified `Trigger` engine (`Once`, `Cron`, `Deadline`, `DataDateRelative`, `DataThreshold`, `Drift`, `Context`), Push (`AttentionEvent` webhook + digest) vs Pull (`Briefing`), stored directly in `memory.turso`. |
 | `mnemosyne-server` | **Refactor** | Clean v2 REST + MCP endpoints for Entries/Entities, Tables, Attachments, Capture/`ChangeSet`, Triggers/Briefing, Query/Ask/Analyze, and Export; keep `parity.rs` 100% green. |
 | `mnemosyne-cli` | **Update** | Subcommands: `entity`, `note`, `table`, `attach`, `capture`, `changeset`, `trigger`, `brief`, `ask`, `export`. |
@@ -352,7 +352,7 @@ Implement strictly in order; pass the full validation gate (`cargo fmt`, `cargo 
 - `ChangeOp`: `CreateEntity`, `UpdateEntity`, `CreateNote`, `InsertRow`, `UpdateRow`, `CreateTrigger` (wired in M4), with `$temp_ref` support for intra-bundle cross-references (e.g., create new `Person` + insert `salary-history` row referencing `$new_person_1` in one atomic commit).
 - `ClarificationKind`: `AmbiguousEntity { mention, candidates }`, `MissingField { op_index, field }`, `ConfirmNewEntity { mention, proposed_type }`.
 
-#### 2. Capture Pipeline (`crates/mnemosyne-ingest/src/capture.rs`)
+#### 2. Capture Pipeline (`crates/mnemosyne-capture/src/capture.rs`)
 1. Archive raw input in `<state-dir>/raw/` (transcribe audio via `TranscriptionModel`; save images to `attachments/` + vision extraction).
 2. Secret scan (rejects API keys/private keys).
 3. Load live Schema Catalog (`EntryTypeDefinition`s + `TableSchema`s).
@@ -447,7 +447,7 @@ Implement strictly in order; pass the full validation gate (`cargo fmt`, `cargo 
     - Wraps the eligible ordered list in a `FallbackChatModel` / `FallbackEmbeddingModel` / `FallbackTranscriptionModel` that tries candidates strictly in order on retryable/provider failures (timeout, `429`, `5xx`, network error, provider error) and returns an explicit error if all fail.
 - **No implicit fallbacks:** `agent` does NOT fall back to `chat`; `analyze` does NOT fall back to `ask`; empty list = explicit error.
 
-#### 2. Server & Sensitivity Propagation (`mnemosyne-server`, `mnemosyne-ingest`)
+#### 2. Server & Sensitivity Propagation (`mnemosyne-server`, `mnemosyne-capture`)
 - **Reads (`ask`, `analyze`, `agent`):**
   - `ask`: Planner uses `LlmTask::Plan` (`sensitive = request.sensitive.unwrap_or(false)`). After deterministic retrieval, `is_sensitive_data_present` checks retrieved entries/tables -> Synthesizer uses `LlmTask::Ask` with `sensitive = sensitive_touched`.
   - `analyze`: Synthesizer uses `LlmTask::Analyze` with `sensitive = sensitive_touched`.

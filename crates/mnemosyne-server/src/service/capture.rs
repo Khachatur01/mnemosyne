@@ -1,8 +1,8 @@
 //! Channel-agnostic Capture and atomic `ChangeSet` lifecycle service methods.
 
 use chrono::Utc;
+use mnemosyne_capture::CaptureInput;
 use mnemosyne_core::{ChangeSet, ChangeSetId};
-use mnemosyne_ingest::CaptureInput;
 
 use super::MnemosyneService;
 use crate::api_types::{
@@ -33,7 +33,7 @@ impl MnemosyneService {
             attachment_refs: request.attachment_refs,
             captured_at: request.captured_at.unwrap_or_else(Utc::now),
             owner_names,
-            instructions: runtime.settings.instructions.extraction.clone(),
+            instructions: runtime.settings.instructions.capture.clone(),
             sensitive: request.sensitive.unwrap_or(false),
             auto_apply_hint: None,
         };

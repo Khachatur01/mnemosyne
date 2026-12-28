@@ -25,9 +25,9 @@ use mnemosyne_store::{
 use mnemosyne_tables::{CellValue, ColumnType, TableReviewPolicy, TableSchema};
 use serde_json::Value;
 
-use crate::error::IngestError;
+use crate::error::CaptureError;
 use crate::normalize::{normalize_for_matching, normalize_payload, split_into_parts};
-use crate::pipeline::IngestSettings;
+use crate::pipeline::CaptureSettings;
 use crate::secrets::find_secret;
 use crate::source::SourceFormat;
 
@@ -74,7 +74,7 @@ pub struct CapturePipeline {
     raw_archive: Option<Arc<RawArchive>>,
     router: RwLock<ModelRouter>,
     memory: Arc<MemoryStore>,
-    settings: RwLock<IngestSettings>,
+    settings: RwLock<CaptureSettings>,
     entry_types: RwLock<EntryTypeCatalog>,
 }
 
@@ -83,7 +83,7 @@ impl CapturePipeline {
         raw_archive: Option<Arc<RawArchive>>,
         router: ModelRouter,
         memory: Arc<MemoryStore>,
-        settings: IngestSettings,
+        settings: CaptureSettings,
         entry_types: EntryTypeCatalog,
     ) -> Self {
         Self {
@@ -98,7 +98,7 @@ impl CapturePipeline {
     pub fn reconfigure(
         &self,
         router: ModelRouter,
-        settings: IngestSettings,
+        settings: CaptureSettings,
         entry_types: EntryTypeCatalog,
     ) {
         *self.router.write().expect("router lock poisoned") = router;
@@ -106,34 +106,48 @@ impl CapturePipeline {
         *self.entry_types.write().expect("entry type lock poisoned") = entry_types;
     }
 
-    fn router(&self) -> ModelRouter {
+    pub(crate) fn router_snapshot(&self) -> ModelRouter {
         self.router.read().expect("router lock poisoned").clone()
     }
 
-    fn settings(&self) -> IngestSettings {
+    pub(crate) fn settings_snapshot(&self) -> CaptureSettings {
         self.settings
             .read()
             .expect("settings lock poisoned")
             .clone()
     }
 
-    fn entry_types(&self) -> EntryTypeCatalog {
+    pub(crate) fn entry_types(&self) -> EntryTypeCatalog {
         self.entry_types
             .read()
             .expect("entry type lock poisoned")
             .clone()
     }
 
-    pub async fn capture(&self, input: CaptureInput) -> Result<ChangeSet, IngestError> {
+    pub(crate) fn raw_archive_ref(&self) -> Result<&Arc<RawArchive>, CaptureError> {
+        self.raw_archive
+            .as_ref()
+            .ok_or_else(|| CaptureError::NotConfigured("`raw_archive_path` is not set".to_owned()))
+    }
+
+    fn router(&self) -> ModelRouter {
+        self.router_snapshot()
+    }
+
+    fn settings(&self) -> CaptureSettings {
+        self.settings_snapshot()
+    }
+
+    pub async fn capture(&self, input: CaptureInput) -> Result<ChangeSet, CaptureError> {
         self.capture_inner(input, true)
             .await?
-            .ok_or_else(|| IngestError::InvalidProposal("empty capture".to_owned()))
+            .ok_or_else(|| CaptureError::InvalidProposal("empty capture".to_owned()))
     }
 
     pub async fn capture_non_empty(
         &self,
         input: CaptureInput,
-    ) -> Result<Option<ChangeSet>, IngestError> {
+    ) -> Result<Option<ChangeSet>, CaptureError> {
         self.capture_inner(input, false).await
     }
 
@@ -141,10 +155,10 @@ impl CapturePipeline {
         &self,
         input: CaptureInput,
         persist_empty: bool,
-    ) -> Result<Option<ChangeSet>, IngestError> {
+    ) -> Result<Option<ChangeSet>, CaptureError> {
         let settings = self.settings();
         if input.payload.len() > settings.max_source_bytes.get() {
-            return Err(IngestError::InvalidSource(format!(
+            return Err(CaptureError::InvalidSource(format!(
                 "source payload exceeds {} bytes",
                 settings.max_source_bytes.get()
             )));
@@ -152,21 +166,21 @@ impl CapturePipeline {
 
         let normalized = normalize_payload(input.format, &input.payload)?;
         if normalized.trim().is_empty() {
-            return Err(IngestError::InvalidSource(
+            return Err(CaptureError::InvalidSource(
                 "capture content cannot be empty".to_owned(),
             ));
         }
 
         // 1. Secret scan BEFORE LLM or DB.
         if let Some(kind) = find_secret(&normalized) {
-            return Err(IngestError::InvalidSource(format!(
+            return Err(CaptureError::InvalidSource(format!(
                 "capture appears to contain {kind}; strip credentials before capturing"
             )));
         }
 
         let parts = split_into_parts(&normalized, settings.max_part_chars.get());
         if parts.len() > settings.max_parts.get() {
-            return Err(IngestError::InvalidSource(format!(
+            return Err(CaptureError::InvalidSource(format!(
                 "capture needs {} parts; the limit is {}",
                 parts.len(),
                 settings.max_parts.get()
@@ -175,7 +189,7 @@ impl CapturePipeline {
 
         // 2. Archive raw payload in <state-dir>/raw/.
         let raw_archive = self.raw_archive.as_ref().ok_or_else(|| {
-            IngestError::NotConfigured("`raw_archive_path` is not set".to_owned())
+            CaptureError::NotConfigured("`raw_archive_path` is not set".to_owned())
         })?;
         let raw_outcome = raw_archive.store_at(
             &input.source_kind,
@@ -188,7 +202,7 @@ impl CapturePipeline {
         // 3. Load live Schema Catalog (EntryTypes + active TableSchemas).
         let catalog = self.entry_types();
         if catalog.extractable().next().is_none() {
-            return Err(IngestError::NotConfigured(
+            return Err(CaptureError::NotConfigured(
                 "no entry type is marked extractable".to_owned(),
             ));
         }
@@ -304,7 +318,7 @@ impl CapturePipeline {
         }
 
         if total_proposed > 0 && verified_candidates.is_empty() && dropped_for_quotes > 0 {
-            return Err(IngestError::InvalidProposal(
+            return Err(CaptureError::InvalidProposal(
                 "all proposed operations failed verbatim quote verification".to_owned(),
             ));
         }
@@ -318,7 +332,7 @@ impl CapturePipeline {
         let mut clarifications: Vec<ClarificationQuestion> = Vec::new();
         let mut entity_question_index: BTreeMap<ClarificationKey, usize> = BTreeMap::new();
         let source_line = Line::new(&source_label)
-            .map_err(|err| IngestError::InvalidSource(format!("source label: {err}")))?;
+            .map_err(|err| CaptureError::InvalidSource(format!("source label: {err}")))?;
 
         for (op_index, (candidate, verified_quotes)) in verified_candidates.into_iter().enumerate()
         {
@@ -428,7 +442,7 @@ impl CapturePipeline {
                         .filter(|s| !s.is_empty())
                         .map(|raw| {
                             NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
-                                IngestError::InvalidProposal(format!(
+                                CaptureError::InvalidProposal(format!(
                                     "invalid `stale_after` date `{raw}`"
                                 ))
                             })
@@ -493,7 +507,7 @@ impl CapturePipeline {
                 } => {
                     let table_slug = TableSlug::new(&table)?;
                     let schema = table_map.get(&table_slug).ok_or_else(|| {
-                        IngestError::InvalidProposal(format!(
+                        CaptureError::InvalidProposal(format!(
                             "unknown or archived table `{table_slug}`"
                         ))
                     })?;
@@ -503,7 +517,7 @@ impl CapturePipeline {
                     for (raw_col, raw_val) in cells {
                         let col_name = ColumnName::new(&raw_col)?;
                         let Some(col_def) = schema.column(&col_name) else {
-                            return Err(IngestError::InvalidProposal(format!(
+                            return Err(CaptureError::InvalidProposal(format!(
                                 "unknown column `{col_name}` on table `{table_slug}`"
                             )));
                         };
@@ -571,12 +585,12 @@ impl CapturePipeline {
                 } => {
                     let table_slug = TableSlug::new(&table)?;
                     let schema = table_map.get(&table_slug).ok_or_else(|| {
-                        IngestError::InvalidProposal(format!(
+                        CaptureError::InvalidProposal(format!(
                             "unknown or archived table `{table_slug}`"
                         ))
                     })?;
                     let parsed_row_id =
-                        RowTarget::parse(&row_id).map_err(IngestError::InvalidProposal)?;
+                        RowTarget::parse(&row_id).map_err(CaptureError::InvalidProposal)?;
                     if let RowTarget::Row(ref rid) = parsed_row_id {
                         let _ = self.memory.get_row(&table_slug, rid).await?;
                     }
@@ -585,7 +599,7 @@ impl CapturePipeline {
                     for (raw_col, maybe_val) in cells {
                         let col_name = ColumnName::new(&raw_col)?;
                         let Some(col_def) = schema.column(&col_name) else {
-                            return Err(IngestError::InvalidProposal(format!(
+                            return Err(CaptureError::InvalidProposal(format!(
                                 "unknown column `{col_name}` on table `{table_slug}`"
                             )));
                         };
@@ -637,7 +651,7 @@ impl CapturePipeline {
                         .as_deref()
                         .map(|raw| {
                             raw.parse::<DeliveryMode>()
-                                .map_err(IngestError::InvalidProposal)
+                                .map_err(CaptureError::InvalidProposal)
                         })
                         .transpose()?;
                     let mut resolved_linked = Vec::with_capacity(linked_entities.len());
@@ -693,7 +707,7 @@ impl CapturePipeline {
                         .map(serde_json::from_value::<LinkedRowTarget>)
                         .transpose()
                         .map_err(|err| {
-                            IngestError::InvalidProposal(format!(
+                            CaptureError::InvalidProposal(format!(
                                 "invalid trigger linked_row: {err}"
                             ))
                         })?;
@@ -763,10 +777,10 @@ impl CapturePipeline {
         &self,
         id: &ChangeSetId,
         responses: Vec<ClarificationResponse>,
-    ) -> Result<ChangeSet, IngestError> {
+    ) -> Result<ChangeSet, CaptureError> {
         let mut changeset = self.memory.get_changeset(id).await?;
         if changeset.status != ChangeSetStatus::NeedsClarification {
-            return Err(IngestError::Store(mnemosyne_store::StoreError::Conflict(
+            return Err(CaptureError::Store(mnemosyne_store::StoreError::Conflict(
                 format!(
                     "changeset `{id}` is `{}`; only `needs_clarification` changesets can be resolved",
                     changeset.status.as_str()
@@ -791,7 +805,7 @@ impl CapturePipeline {
                 .iter()
                 .position(|q| q.question_id == resp.question_id)
             else {
-                return Err(IngestError::InvalidProposal(format!(
+                return Err(CaptureError::InvalidProposal(format!(
                     "unknown clarification question `{}`",
                     resp.question_id
                 )));
@@ -802,7 +816,7 @@ impl CapturePipeline {
                 ClarificationAnswer::SelectEntity { entry_id } => {
                     let entry = self.memory.get_entry(entry_id).await?;
                     if entry.status == mnemosyne_core::LifecycleStatus::Archived {
-                        return Err(IngestError::InvalidProposal(format!(
+                        return Err(CaptureError::InvalidProposal(format!(
                             "selected entry `{entry_id}` is archived"
                         )));
                     }
@@ -815,7 +829,7 @@ impl CapturePipeline {
                             if let Some(exp) = expected_type
                                 && &entry.entry_type != exp
                             {
-                                return Err(IngestError::InvalidProposal(format!(
+                                return Err(CaptureError::InvalidProposal(format!(
                                     "selected entry `{entry_id}` has type `{}`, expected `{exp}`",
                                     entry.entry_type
                                 )));
@@ -827,7 +841,7 @@ impl CapturePipeline {
                             proposed_type: _,
                         } => mention.clone(),
                         ClarificationKind::MissingField { .. } => {
-                            return Err(IngestError::InvalidProposal(
+                            return Err(CaptureError::InvalidProposal(
                                 "cannot answer `missing_field` with `select_entity`".to_owned(),
                             ));
                         }
@@ -856,7 +870,7 @@ impl CapturePipeline {
                                 .unwrap_or_else(|| EntryTypeName::new("person").expect("valid")),
                         ),
                         ClarificationKind::MissingField { .. } => {
-                            return Err(IngestError::InvalidProposal(
+                            return Err(CaptureError::InvalidProposal(
                                 "cannot answer `missing_field` with `create_new_entity`".to_owned(),
                             ));
                         }
@@ -917,29 +931,29 @@ impl CapturePipeline {
                         table: _,
                     } = &question.kind
                     else {
-                        return Err(IngestError::InvalidProposal(
+                        return Err(CaptureError::InvalidProposal(
                             "cannot answer entity question with `provide_field`".to_owned(),
                         ));
                     };
                     let Some(op) = changeset.operations.get_mut(*op_index) else {
-                        return Err(IngestError::InvalidProposal(format!(
+                        return Err(CaptureError::InvalidProposal(format!(
                             "operation index {op_index} out of bounds"
                         )));
                     };
                     match op {
                         ChangeOp::InsertRow { table, cells, .. } => {
                             let schema = table_map.get(table).ok_or_else(|| {
-                                IngestError::InvalidProposal(format!("unknown table `{table}`"))
+                                CaptureError::InvalidProposal(format!("unknown table `{table}`"))
                             })?;
                             let col_name = ColumnName::new(field)?;
                             let col_def = schema.column(&col_name).ok_or_else(|| {
-                                IngestError::InvalidProposal(format!(
+                                CaptureError::InvalidProposal(format!(
                                     "unknown column `{col_name}` on `{table}`"
                                 ))
                             })?;
                             let parsed =
                                 CellValue::from_json(col_def, value)?.ok_or_else(|| {
-                                    IngestError::InvalidProposal(format!(
+                                    CaptureError::InvalidProposal(format!(
                                         "required field `{col_name}` cannot be null"
                                     ))
                                 })?;
@@ -952,7 +966,7 @@ impl CapturePipeline {
                             fields.insert(FieldName::new(field)?, Some(value.clone()));
                         }
                         _ => {
-                            return Err(IngestError::InvalidProposal(
+                            return Err(CaptureError::InvalidProposal(
                                 "target operation does not accept field answers".to_owned(),
                             ));
                         }
@@ -1014,7 +1028,7 @@ impl CapturePipeline {
         &self,
         id: &ChangeSetId,
         edited_operations: Option<Vec<ChangeOp>>,
-    ) -> Result<ChangeSet, IngestError> {
+    ) -> Result<ChangeSet, CaptureError> {
         let catalog = self.entry_types();
         let ops_for_embed = match &edited_operations {
             Some(ops) => ops.clone(),
@@ -1112,10 +1126,10 @@ impl CapturePipeline {
         field: Option<String>,
         clarifications: &mut Vec<ClarificationQuestion>,
         entity_question_index: &mut BTreeMap<ClarificationKey, usize>,
-    ) -> Result<EntityTarget, IngestError> {
+    ) -> Result<EntityTarget, CaptureError> {
         let trimmed = raw_mention.trim();
         if trimmed.is_empty() {
-            return Err(IngestError::InvalidProposal(
+            return Err(CaptureError::InvalidProposal(
                 "entity mention cannot be empty".to_owned(),
             ));
         }
@@ -1124,7 +1138,7 @@ impl CapturePipeline {
         if trimmed.starts_with('$') {
             let temp_ref = TempRef::new(trimmed)?;
             if !declared_entity_temps.contains_key(&temp_ref) {
-                return Err(IngestError::InvalidProposal(format!(
+                return Err(CaptureError::InvalidProposal(format!(
                     "reference to undeclared entity temp_ref `{temp_ref}`"
                 )));
             }
@@ -1218,11 +1232,11 @@ impl CapturePipeline {
         op_index: usize,
         clarifications: &mut Vec<ClarificationQuestion>,
         entity_question_index: &mut BTreeMap<ClarificationKey, usize>,
-    ) -> Result<Value, IngestError> {
+    ) -> Result<Value, CaptureError> {
         match &col_def.column_type {
             ColumnType::EntityRef { target_types } => {
                 let text = raw_val.as_str().ok_or_else(|| {
-                    IngestError::InvalidProposal(format!(
+                    CaptureError::InvalidProposal(format!(
                         "column `{}` expects an entity ID, temp_ref, or entity name",
                         col_def.name
                     ))
@@ -1254,7 +1268,7 @@ impl CapturePipeline {
                     // Validate entry exists and matches target_types.
                     let entry = self.memory.get_entry(id).await?;
                     if !target_types.is_empty() && !target_types.contains(&entry.entry_type) {
-                        return Err(IngestError::InvalidProposal(format!(
+                        return Err(CaptureError::InvalidProposal(format!(
                             "column `{}` cannot reference `{}` of type `{}`",
                             col_def.name, id, entry.entry_type
                         )));
@@ -1264,7 +1278,7 @@ impl CapturePipeline {
             }
             ColumnType::MultiEntityRef { target_types } => {
                 let items = raw_val.as_array().ok_or_else(|| {
-                    IngestError::InvalidProposal(format!(
+                    CaptureError::InvalidProposal(format!(
                         "column `{}` expects an array of entity refs",
                         col_def.name
                     ))
@@ -1273,7 +1287,7 @@ impl CapturePipeline {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     let mention_str = item.as_str().ok_or_else(|| {
-                        IngestError::InvalidProposal(format!(
+                        CaptureError::InvalidProposal(format!(
                             "column `{}` items must be strings",
                             col_def.name
                         ))
@@ -1299,7 +1313,7 @@ impl CapturePipeline {
                 let text = raw_val
                     .as_str()
                     .ok_or_else(|| {
-                        IngestError::InvalidProposal(format!(
+                        CaptureError::InvalidProposal(format!(
                             "column `{}` expects a row_id or $temp_ref",
                             col_def.name
                         ))
@@ -1308,13 +1322,13 @@ impl CapturePipeline {
                 if text.starts_with('$') {
                     let tref = TempRef::new(text)?;
                     let Some(actual_table) = declared_row_temps.get(&tref) else {
-                        return Err(IngestError::InvalidProposal(format!(
+                        return Err(CaptureError::InvalidProposal(format!(
                             "column `{}` references undeclared row temp_ref `{tref}`",
                             col_def.name
                         )));
                     };
                     if actual_table != target_table {
-                        return Err(IngestError::InvalidProposal(format!(
+                        return Err(CaptureError::InvalidProposal(format!(
                             "column `{}` expects row in `{target_table}`, got `{actual_table}`",
                             col_def.name
                         )));
@@ -1322,7 +1336,7 @@ impl CapturePipeline {
                     Ok(Value::String(tref.as_str().to_owned()))
                 } else {
                     let cell = CellValue::from_json(col_def, &raw_val)?
-                        .ok_or_else(|| IngestError::InvalidProposal("empty row_ref".to_owned()))?;
+                        .ok_or_else(|| CaptureError::InvalidProposal("empty row_ref".to_owned()))?;
                     if let CellValue::RowRef(ref row_id) = cell {
                         let _ = self.memory.get_row(target_table, row_id).await?;
                     }
@@ -1331,7 +1345,7 @@ impl CapturePipeline {
             }
             _ => {
                 let cell = CellValue::from_json(col_def, &raw_val)?.ok_or_else(|| {
-                    IngestError::InvalidProposal(format!("null cell `{}`", col_def.name))
+                    CaptureError::InvalidProposal(format!("null cell `{}`", col_def.name))
                 })?;
                 Ok(cell.to_json_value())
             }
@@ -1552,7 +1566,7 @@ fn merge_hints(op_hints: &[String], known_text_hints: &[String], mention: &str) 
 
 fn collect_declared_temp_refs(
     candidates: &[(CaptureCandidateOp, Vec<String>)],
-) -> Result<DeclaredTempRefs, IngestError> {
+) -> Result<DeclaredTempRefs, CaptureError> {
     let mut entity_temps = BTreeMap::new();
     let mut row_temps = BTreeMap::new();
     for (op, _) in candidates {
@@ -1571,7 +1585,7 @@ fn collect_declared_temp_refs(
             } => {
                 let tref = TempRef::new(raw)?;
                 if entity_temps.contains_key(&tref) || row_temps.contains_key(&tref) {
-                    return Err(IngestError::InvalidProposal(format!(
+                    return Err(CaptureError::InvalidProposal(format!(
                         "duplicate temp_ref `{tref}`"
                     )));
                 }
@@ -1587,7 +1601,7 @@ fn collect_declared_temp_refs(
             } => {
                 let tref = TempRef::new(raw)?;
                 if entity_temps.contains_key(&tref) || row_temps.contains_key(&tref) {
-                    return Err(IngestError::InvalidProposal(format!(
+                    return Err(CaptureError::InvalidProposal(format!(
                         "duplicate temp_ref `{tref}`"
                     )));
                 }
@@ -1602,25 +1616,25 @@ fn collect_declared_temp_refs(
 fn parse_extractable_type(
     catalog: &EntryTypeCatalog,
     raw: &str,
-) -> Result<EntryTypeName, IngestError> {
+) -> Result<EntryTypeName, CaptureError> {
     let name = EntryTypeName::new(raw)?;
     let Some(def) = catalog.get(name.as_str()) else {
-        return Err(IngestError::InvalidProposal(format!(
+        return Err(CaptureError::InvalidProposal(format!(
             "unknown entry type `{name}`"
         )));
     };
     if !def.extractable {
-        return Err(IngestError::InvalidProposal(format!(
+        return Err(CaptureError::InvalidProposal(format!(
             "entry type `{name}` is not extractable"
         )));
     }
     Ok(name)
 }
 
-fn parse_known_type(catalog: &EntryTypeCatalog, raw: &str) -> Result<EntryTypeName, IngestError> {
+fn parse_known_type(catalog: &EntryTypeCatalog, raw: &str) -> Result<EntryTypeName, CaptureError> {
     let name = EntryTypeName::new(raw)?;
     if catalog.get(name.as_str()).is_none() {
-        return Err(IngestError::InvalidProposal(format!(
+        return Err(CaptureError::InvalidProposal(format!(
             "unknown entry type `{name}`"
         )));
     }
@@ -1629,7 +1643,7 @@ fn parse_known_type(catalog: &EntryTypeCatalog, raw: &str) -> Result<EntryTypeNa
 
 fn parse_entry_fields(
     raw: BTreeMap<String, Value>,
-) -> Result<BTreeMap<FieldName, Value>, IngestError> {
+) -> Result<BTreeMap<FieldName, Value>, CaptureError> {
     let mut out = BTreeMap::new();
     for (k, v) in raw {
         if !v.is_null() {
@@ -1639,9 +1653,9 @@ fn parse_entry_fields(
     Ok(out)
 }
 
-fn parse_aliases(raw: Vec<String>) -> Result<Vec<EntityAlias>, IngestError> {
+fn parse_aliases(raw: Vec<String>) -> Result<Vec<EntityAlias>, CaptureError> {
     raw.into_iter()
-        .map(|s| EntityAlias::new(&s).map_err(IngestError::from))
+        .map(|s| EntityAlias::new(&s).map_err(CaptureError::from))
         .collect()
 }
 
@@ -1649,10 +1663,10 @@ fn resolve_attribution(
     claimed: &str,
     speaker: Option<&str>,
     owner_names: &[String],
-) -> Result<ClaimAttribution, IngestError> {
+) -> Result<ClaimAttribution, CaptureError> {
     let claimed: ClaimAttribution = claimed
         .parse()
-        .map_err(|err| IngestError::InvalidProposal(format!("{err}")))?;
+        .map_err(|err| CaptureError::InvalidProposal(format!("{err}")))?;
     if claimed.is_inferred() || owner_names.is_empty() {
         return Ok(claimed);
     }
@@ -1706,7 +1720,7 @@ fn verify_quotes(part_text: &str, quotes: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn check_candidate_secrets(op: &CaptureCandidateOp) -> Result<(), IngestError> {
+fn check_candidate_secrets(op: &CaptureCandidateOp) -> Result<(), CaptureError> {
     let mut texts: Vec<String> = Vec::new();
     match op {
         CaptureCandidateOp::CreateEntity {
@@ -1778,7 +1792,7 @@ fn check_candidate_secrets(op: &CaptureCandidateOp) -> Result<(), IngestError> {
     }
     let joined = texts.join("\n");
     if let Some(kind) = find_secret(&joined) {
-        return Err(IngestError::InvalidProposal(format!(
+        return Err(CaptureError::InvalidProposal(format!(
             "extracted operation contains {kind}; refusing"
         )));
     }
@@ -1871,7 +1885,7 @@ mod tests {
             Some(raw),
             router,
             store.clone(),
-            IngestSettings::default(),
+            CaptureSettings::default(),
             EntryTypeCatalog::new(seed_types()),
         );
         (dir, store, pipeline)
@@ -1895,7 +1909,7 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(matches!(err, IngestError::InvalidSource(_)));
+        assert!(matches!(err, CaptureError::InvalidSource(_)));
     }
 
     #[tokio::test]
@@ -2068,7 +2082,7 @@ mod tests {
                 .with_chat_model(LlmTask::Capture, untrusted_chat, false)
                 .with_embedder(untrusted_embed.clone(), false),
             store.clone(),
-            IngestSettings::default(),
+            CaptureSettings::default(),
             EntryTypeCatalog::new(seed_types()),
         );
         let err = pipeline_untrusted
@@ -2088,7 +2102,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            IngestError::Llm(mnemosyne_llm::LlmError::SensitiveModelRequired)
+            CaptureError::Llm(mnemosyne_llm::LlmError::SensitiveModelRequired)
         ));
 
         // With trusted capture chat + untrusted embedder, capture succeeds and skips embedding!
@@ -2100,7 +2114,7 @@ mod tests {
                 .with_chat_model(LlmTask::Capture, trusted_chat, true)
                 .with_embedder(untrusted_embed.clone(), false),
             store.clone(),
-            IngestSettings::default(),
+            CaptureSettings::default(),
             EntryTypeCatalog::new(seed_types()),
         );
         let cs = pipeline_trusted

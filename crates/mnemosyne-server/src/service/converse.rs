@@ -125,32 +125,72 @@ impl MnemosyneService {
     pub(crate) async fn builtin_prompts(&self, runtime: &Runtime) -> crate::admin::BuiltinPrompts {
         let context = self.assistant_context(runtime).await;
         let catalog = &runtime.catalog;
-        let extractable: Vec<mnemosyne_llm::prompts::ExtractableType<'_>> = catalog
-            .types()
+        let tracked_field_lists: Vec<Vec<&str>> = catalog
+            .extractable()
+            .map(|t| {
+                t.tracked_fields
+                    .iter()
+                    .map(|spec| spec.name.as_str())
+                    .collect()
+            })
+            .collect();
+        let prompt_types: Vec<mnemosyne_llm::capture::CaptureEntityType<'_>> = catalog
+            .extractable()
+            .zip(tracked_field_lists.iter())
+            .map(|(t, tracked)| mnemosyne_llm::capture::CaptureEntityType {
+                name: t.name.as_str(),
+                description: t.description.as_str(),
+                identifiable: t.identifiable,
+                tracked_fields: tracked.as_slice(),
+            })
+            .collect();
+        let table_records = self.memory.list_tables(false).await.unwrap_or_default();
+        let col_type_strings: Vec<Vec<String>> = table_records
             .iter()
-            .filter(|entry_type| entry_type.extractable)
-            .map(|entry_type| mnemosyne_llm::prompts::ExtractableType {
-                name: entry_type.name.as_str(),
-                description: entry_type.description.as_str(),
+            .map(|rec| {
+                rec.schema
+                    .columns
+                    .iter()
+                    .map(|col| format!("{:?}", col.column_type))
+                    .collect()
+            })
+            .collect();
+        let prompt_tables: Vec<mnemosyne_llm::capture::CaptureTable<'_>> = table_records
+            .iter()
+            .zip(col_type_strings.iter())
+            .map(|(rec, type_strs)| mnemosyne_llm::capture::CaptureTable {
+                slug: rec.schema.slug.as_str(),
+                title: rec.schema.title.as_str(),
+                description: rec.schema.description.as_str(),
+                columns: rec
+                    .schema
+                    .columns
+                    .iter()
+                    .zip(type_strs.iter())
+                    .map(|(col, ty)| mnemosyne_llm::capture::CaptureTableColumn {
+                        name: col.name.as_str(),
+                        column_type: ty.clone(),
+                        required: col.required,
+                        description: col.description.as_deref(),
+                    })
+                    .collect(),
             })
             .collect();
         crate::admin::BuiltinPrompts {
             assistant: mnemosyne_llm::agent::builtin_assistant_prompt(&context),
-            extraction: mnemosyne_llm::prompts::extraction_system_prompt(&extractable),
+            capture: mnemosyne_llm::capture::capture_system_prompt(&prompt_types, &prompt_tables),
         }
     }
 
     async fn assistant_context(&self, runtime: &Runtime) -> AssistantContext {
-        let timezone = match &self.notify_store {
-            Some(store) => store
-                .get_preference()
-                .await
-                .ok()
-                .flatten()
-                .map(|stored| stored.preference.timezone),
-            None => None,
-        }
-        .unwrap_or(chrono_tz::Tz::UTC);
+        let timezone = self
+            .memory
+            .get_owner_preference()
+            .await
+            .ok()
+            .flatten()
+            .map(|stored| stored.preference.timezone)
+            .unwrap_or(chrono_tz::Tz::UTC);
         AssistantContext {
             owner_names: runtime.settings.owner_names.clone(),
             instructions: runtime.settings.instructions.assistant.clone(),

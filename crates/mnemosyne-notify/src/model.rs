@@ -4,222 +4,84 @@ use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, NaiveTime, Utc};
 use chrono_tz::Tz;
 use mnemosyne_core::ChannelName;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::cron::CronSchedule;
+use crate::channel::ChannelConfig;
 use crate::error::NotifyError;
 
 pub type NotifyFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, NotifyError>> + Send + 'a>>;
 
-/// Longest reminder lead time a preference may ask for.
+/// Longest lead time a notification preference may ask for.
 pub const MAX_LEAD_DAYS: u32 = 365;
 const MAX_LEAD_TIMES: usize = 8;
 const MAX_CHANNELS: usize = 8;
 
-/// What a reminder is about: a deadline and how it stands on the owner's
-/// local date, or a reminder that fired at its time. (`Scheduled` came from
-/// entries' `remind` schedules in earlier builds; old records keep it.)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ReminderKind {
-    Upcoming {
-        days_until_due: i64,
-    },
-    DueToday,
-    Overdue {
-        days_overdue: i64,
-    },
-    /// An entry's `remind` schedule fired.
-    Scheduled,
-    /// A reminder someone set (`POST /v1/reminders`); `reminder_id` names it.
-    Manual {
-        reminder_id: String,
-    },
+fn default_tick_seconds() -> u64 {
+    300
 }
 
-impl ReminderKind {
-    pub fn for_dates(due: NaiveDate, today: NaiveDate) -> Self {
-        let days_until_due = (due - today).num_days();
-        match days_until_due {
-            0 => Self::DueToday,
-            days if days > 0 => Self::Upcoming {
-                days_until_due: days,
-            },
-            days => Self::Overdue {
-                days_overdue: -days,
-            },
-        }
-    }
+fn default_max_attempts() -> u32 {
+    5
 }
 
-/// A channel-agnostic reminder for the owner.
-///
-/// `event_id` is derived from what it is about and the slot,
-/// so planning the same reminder twice yields the same id and it is
-/// delivered once; moving a due date starts a fresh series.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReminderEvent {
-    pub event_id: String,
-    /// The entry it is about, when the reminder links one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry_path: Option<String>,
-    /// The deadline reminder a notice is about (a fired reminder names its
-    /// own in its kind; earlier builds' commitments had none).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline_id: Option<String>,
-    /// The entry's title, or a set reminder's message.
-    pub title: String,
-    /// A deadline's due date.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub due: Option<NaiveDate>,
-    #[serde(flatten)]
-    pub kind: ReminderKind,
-    /// Which planned reminder this is: `before-3`, `due`, `overdue-2`, or
-    /// the time a schedule or set reminder fired.
-    pub slot: String,
-    /// The local date the slot was planned for (it may be sent later, after downtime).
-    pub scheduled_for: NaiveDate,
-    /// When a schedule or set reminder was due to fire.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fires_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    /// When the owner marked it done.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub done_at: Option<DateTime<Utc>>,
+fn default_max_delivery_age_hours() -> u32 {
+    24
 }
 
-impl ReminderEvent {
-    /// One-line human summary, for channels that send plain text.
-    pub fn message(&self) -> String {
-        let place = self
-            .entry_path
-            .as_ref()
-            .map(|path| format!(" [{path}]"))
-            .unwrap_or_default();
-        let when = match (&self.kind, self.due) {
-            (ReminderKind::Manual { .. }, _) => return format!("Reminder: {}{place}", self.title),
-            (ReminderKind::Scheduled, _) => return format!("Scheduled: {}{place}", self.title),
-            (ReminderKind::Upcoming { days_until_due: 1 }, _) => "Due tomorrow".to_owned(),
-            (ReminderKind::Upcoming { days_until_due }, _) => {
-                format!("Due in {days_until_due} days")
-            }
-            (ReminderKind::DueToday, _) => "Due today".to_owned(),
-            (ReminderKind::Overdue { days_overdue: 1 }, _) => "Overdue by 1 day".to_owned(),
-            (ReminderKind::Overdue { days_overdue }, _) => {
-                format!("Overdue by {days_overdue} days")
-            }
-        };
-        let due = self.due.map(|due| format!(" ({due})")).unwrap_or_default();
-        format!("{when}{due}: {}{place}", self.title)
-    }
-
-    /// The reminder this event came from, if any.
-    pub fn reminder_id(&self) -> Option<&str> {
-        match &self.kind {
-            ReminderKind::Manual { reminder_id } => Some(reminder_id),
-            _ => self.deadline_id.as_deref(),
-        }
-    }
-
-    /// Whether this reminder is about a deadline (it has a due date).
-    pub fn is_deadline(&self) -> bool {
-        matches!(
-            self.kind,
-            ReminderKind::Upcoming { .. } | ReminderKind::DueToday | ReminderKind::Overdue { .. }
-        )
-    }
-}
-
-/// When a reminder fires: once, on a cron schedule in a time zone, or as a
-/// deadline: notices at the owner's lead days, on the day, and while
-/// overdue, until it is marked done.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "repeat", rename_all = "snake_case")]
-pub enum ReminderSchedule {
-    Once { at: DateTime<Utc> },
-    Cron { cron: CronSchedule, timezone: Tz },
-    Deadline { due: NaiveDate },
-}
-
-impl ReminderSchedule {
-    /// The next firing after `after`; `None` when there is none.
-    pub fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        match self {
-            Self::Once { at } => (*at > after).then_some(*at),
-            Self::Cron { cron, timezone } => cron.next_after(after, *timezone),
-            // A deadline's notices follow the owner's preference, planned
-            // on each pass; it has no firing of its own.
-            Self::Deadline { .. } => None,
-        }
-    }
-}
-
-/// Where a set reminder stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ManualReminderState {
-    /// Waiting for its next firing.
-    Active,
-    /// Fired for the last time, or (a deadline) marked done.
-    Finished,
-    Cancelled,
-}
-
-impl ManualReminderState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Finished => "finished",
-            Self::Cancelled => "cancelled",
-        }
-    }
-}
-
-/// A reminder the owner (or an agent for them) set. It is a nudge, not
-/// knowledge: it lives in the reminder store, not in the vault.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManualReminder {
-    pub reminder_id: String,
-    pub message: String,
-    /// An entry it is about.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry_path: Option<String>,
-    pub schedule: ReminderSchedule,
-    /// Channels to deliver on; empty means the owner's reminder channels.
+/// `[notify]`: the trigger scheduler, its channels, and the owner's preference
+/// seeded from config (the owner's own setting, made through the API, wins).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyConfig {
+    #[serde(default = "default_tick_seconds")]
+    pub tick_seconds: u64,
+    /// Attempts per channel before a delivery is abandoned.
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u32,
+    /// An attention event not delivered within this many hours is abandoned.
+    #[serde(default = "default_max_delivery_age_hours")]
+    pub max_delivery_age_hours: u32,
     #[serde(default)]
-    pub channels: BTreeSet<ChannelName>,
-    pub state: ManualReminderState,
-    /// The next firing while active.
-    pub next_fire_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    pub channels: Vec<ChannelConfig>,
+    #[serde(default)]
+    pub preference: Option<NotificationPreference>,
 }
 
-/// An open deadline the planner may remind about: an active reminder with
-/// a due date.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Deadline {
-    pub reminder_id: String,
-    pub entry_path: Option<String>,
-    pub title: String,
-    pub due: NaiveDate,
+impl NotifyConfig {
+    pub fn delivery_settings(&self) -> DeliverySettings {
+        DeliverySettings {
+            max_attempts: self.max_attempts.max(1),
+            max_delivery_age_hours: self.max_delivery_age_hours,
+        }
+    }
 }
 
-impl Deadline {
-    /// The deadline a reminder sets, if it is an active one.
-    pub fn of(reminder: &ManualReminder) -> Option<Self> {
-        match reminder.schedule {
-            ReminderSchedule::Deadline { due } if reminder.state == ManualReminderState::Active => {
-                Some(Self {
-                    reminder_id: reminder.reminder_id.clone(),
-                    entry_path: reminder.entry_path.clone(),
-                    title: reminder.message.clone(),
-                    due,
-                })
-            }
-            _ => None,
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            tick_seconds: default_tick_seconds(),
+            max_attempts: default_max_attempts(),
+            max_delivery_age_hours: default_max_delivery_age_hours(),
+            channels: Vec::new(),
+            preference: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliverySettings {
+    pub max_attempts: u32,
+    pub max_delivery_age_hours: u32,
+}
+
+impl Default for DeliverySettings {
+    fn default() -> Self {
+        Self {
+            max_attempts: default_max_attempts(),
+            max_delivery_age_hours: default_max_delivery_age_hours(),
         }
     }
 }
@@ -285,9 +147,8 @@ fn default_timezone() -> Tz {
     Tz::UTC
 }
 
-/// Days before a due date to send reminders: each from 1 to [`MAX_LEAD_DAYS`],
-/// at most eight, latest first, no repeats. The due date itself is
-/// `remind_on_due_date`, not a lead day of 0.
+/// Days before a due date to send deadline notifications: each from 1 to
+/// [`MAX_LEAD_DAYS`], at most eight, latest first, no repeats.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<u32>", into = "Vec<u32>")]
 pub struct LeadDays(Vec<u32>);
@@ -329,25 +190,25 @@ impl From<LeadDays> for Vec<u32> {
     }
 }
 
-/// When and where the owner wants commitment reminders.
+/// When and where the owner wants trigger and deadline notifications.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationPreference {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Delivery channel names from `[notify.channels]`. With none, reminders
-    /// are still recorded and listed by `GET /v1/reminders`.
+    /// Delivery channel names from `[notify.channels]`. With none, events
+    /// are still recorded in `memory.turso` (`GET /v1/attention/events`).
     #[serde(default)]
     pub channels: BTreeSet<ChannelName>,
-    /// Remind this many days before the due date.
+    /// Default lead days before deadline triggers.
     #[serde(default = "default_lead_days")]
     pub lead_days: LeadDays,
     #[serde(default = "default_enabled")]
     pub remind_on_due_date: bool,
-    /// Repeat overdue reminders this often; `0` sends a single one.
+    /// Repeat overdue notices this often; `0` sends a single one.
     #[serde(default = "default_overdue_repeat_days")]
     pub overdue_repeat_days: u32,
-    /// Stop overdue reminders this many days after the due date.
+    /// Stop overdue notices this many days after the due date.
     #[serde(default = "default_overdue_horizon_days")]
     pub overdue_horizon_days: u32,
     #[serde(default)]
@@ -421,69 +282,6 @@ pub struct StoredPreference {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryState {
-    Pending,
-    Delivered,
-    /// Failed so far; retried on later ticks until attempts run out.
-    Failed,
-    /// Given up: attempts ran out, or the reminder got too old to be useful.
-    Abandoned,
-}
-
-impl DeliveryState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Delivered => "delivered",
-            Self::Failed => "failed",
-            Self::Abandoned => "abandoned",
-        }
-    }
-}
-
-impl FromStr for DeliveryState {
-    type Err = NotifyError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "pending" => Ok(Self::Pending),
-            "delivered" => Ok(Self::Delivered),
-            "failed" => Ok(Self::Failed),
-            "abandoned" => Ok(Self::Abandoned),
-            other => Err(NotifyError::CorruptRecord(format!(
-                "unknown delivery state `{other}`"
-            ))),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeliveryStatus {
-    pub channel: String,
-    pub state: DeliveryState,
-    pub attempts: u32,
-    pub last_error: Option<String>,
-    pub updated_at: DateTime<Utc>,
-}
-
-/// A recorded reminder with how each of its channels fared.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReminderRecord {
-    #[serde(flatten)]
-    pub event: ReminderEvent,
-    pub deliveries: Vec<DeliveryStatus>,
-}
-
-/// A delivery still owed: the event and the channel to try.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingDelivery {
-    pub event: ReminderEvent,
-    pub channel: String,
-    pub attempts: u32,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,53 +331,5 @@ mod tests {
         assert!(toml::from_str::<NotificationPreference>("deliver_at = \"9am\"").is_err());
         assert!(toml::from_str::<NotificationPreference>("timezone = \"Mars/Base\"").is_err());
         assert!(toml::from_str::<NotificationPreference>("lead_day = [1]").is_err());
-    }
-
-    #[test]
-    fn reminder_kind_and_message_follow_the_local_date() {
-        let due = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
-        let kind_on =
-            |day| ReminderKind::for_dates(due, NaiveDate::from_ymd_opt(2027, 1, day).unwrap());
-        assert_eq!(kind_on(7), ReminderKind::Upcoming { days_until_due: 3 });
-        assert_eq!(kind_on(10), ReminderKind::DueToday);
-        assert_eq!(kind_on(12), ReminderKind::Overdue { days_overdue: 2 });
-
-        let event = ReminderEvent {
-            event_id: "id".to_owned(),
-            entry_path: Some("commitments/taxes.md".to_owned()),
-            deadline_id: None,
-            title: "File taxes".to_owned(),
-            due: Some(due),
-            kind: ReminderKind::Upcoming { days_until_due: 1 },
-            slot: "before-1".to_owned(),
-            scheduled_for: due.pred_opt().unwrap(),
-            fires_at: None,
-            created_at: Utc::now(),
-            done_at: None,
-        };
-        assert_eq!(
-            event.message(),
-            "Due tomorrow (2027-01-10): File taxes [commitments/taxes.md]"
-        );
-        let json = serde_json::to_value(&event).unwrap();
-        assert_eq!(json["kind"], "upcoming");
-        assert_eq!(json["days_until_due"], 1);
-        assert!(json.get("fires_at").is_none(), "empty fields stay out");
-        let round_trip: ReminderEvent = serde_json::from_value(json).unwrap();
-        assert_eq!(round_trip, event);
-
-        // A set reminder about no entry.
-        let mut set = event.clone();
-        set.entry_path = None;
-        set.due = None;
-        set.title = "Check the oven".to_owned();
-        set.kind = ReminderKind::Manual {
-            reminder_id: "r1".to_owned(),
-        };
-        assert_eq!(set.message(), "Reminder: Check the oven");
-        assert!(!set.is_deadline());
-        let json = serde_json::to_value(&set).unwrap();
-        assert_eq!(json["kind"], "manual");
-        assert_eq!(json["reminder_id"], "r1");
     }
 }

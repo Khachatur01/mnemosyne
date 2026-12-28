@@ -1,5 +1,5 @@
 //! Secrets in the bot's state (its Telegram token, the owner token it uses
-//! to reach the service, the reminder push secret) are sealed with AES-256-GCM
+//! to reach the service, the attention push secret) are sealed with AES-256-GCM
 //! under a key kept in its own file next to the state, readable by the bot's
 //! user only. A copy of the state alone does not give them away.
 

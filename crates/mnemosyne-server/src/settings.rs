@@ -8,12 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
-use mnemosyne_core::{EntryType, RESERVED_TYPE_NAMES, StoredEntryType, seed_types};
-use mnemosyne_ingest::IngestSettings;
+use mnemosyne_capture::CaptureSettings;
+use mnemosyne_core::{EntryType, RESERVED_TYPE_NAMES, seed_types};
 use mnemosyne_llm::{LlmConfig, LlmTask, check_provider, check_route};
 use mnemosyne_notify::{ChannelConfig, DeliverySettings};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::config::ServerConfig;
 use crate::error::ServerError;
@@ -37,14 +36,10 @@ pub struct StatePaths {
     pub memory_db: PathBuf,
     pub config_db: PathBuf,
     pub master_key: PathBuf,
-    /// Reminder state; reminders are off without it.
-    pub notify_db: Option<PathBuf>,
     /// Content-addressed binary attachments.
     pub attachments_dir: PathBuf,
     /// Immutable raw capture archive.
     pub raw_archive: Option<PathBuf>,
-    /// Ingest job queue.
-    pub jobs_db: PathBuf,
     /// The owner token, written on first start; every client uses it.
     pub admin_token: PathBuf,
 }
@@ -57,10 +52,8 @@ impl StatePaths {
             memory_db: root.join("memory.turso"),
             config_db: root.join("config.turso"),
             master_key: root.join("master.key"),
-            notify_db: Some(root.join("notify.turso")),
             attachments_dir: root.join("attachments"),
             raw_archive: Some(root.join("raw")),
-            jobs_db: root.join("jobs.turso"),
             admin_token: root.join("admin.token"),
         }
     }
@@ -73,10 +66,8 @@ impl StatePaths {
             memory_db: config.memory_db_path.clone(),
             config_db: state_dir.join("config.turso"),
             master_key: state_dir.join("master.key"),
-            notify_db: config.notify.db_path.clone(),
             attachments_dir: state_dir.join("attachments"),
             raw_archive: config.raw_archive_path.clone(),
-            jobs_db: state_dir.join("jobs.turso"),
             admin_token: state_dir.join("admin.token"),
         }
     }
@@ -94,10 +85,10 @@ fn default_max_delivery_age_hours() -> NonZeroU32 {
     NonZeroU32::new(24).expect("non-zero")
 }
 
-/// Reminder scheduling and delivery channels.
+/// Trigger scheduler timing and delivery channels.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ReminderSettings {
+pub struct TriggerSettings {
     #[serde(default = "default_tick_seconds")]
     pub tick_seconds: NonZeroU64,
     #[serde(default = "default_max_attempts")]
@@ -108,7 +99,7 @@ pub struct ReminderSettings {
     pub channels: Vec<ChannelConfig>,
 }
 
-impl Default for ReminderSettings {
+impl Default for TriggerSettings {
     fn default() -> Self {
         Self {
             tick_seconds: default_tick_seconds(),
@@ -119,7 +110,7 @@ impl Default for ReminderSettings {
     }
 }
 
-impl ReminderSettings {
+impl TriggerSettings {
     pub fn delivery_settings(&self) -> DeliverySettings {
         DeliverySettings {
             max_attempts: self.max_attempts.get(),
@@ -131,7 +122,7 @@ impl ReminderSettings {
 /// The stored configuration document. Secrets are not in it: providers and
 /// channels pick theirs up from the secret store by name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "StoredSettings")]
+#[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
     /// Names the owner goes by in sources, used to attribute statements.
     #[serde(default)]
@@ -140,14 +131,14 @@ pub struct ServiceSettings {
     #[serde(default)]
     pub instructions: ModelInstructions,
     /// Every entry type on offer, in order.
-    #[serde(rename = "types")]
+    #[serde(default = "seed_types", rename = "types")]
     pub entry_types: Vec<EntryType>,
     #[serde(default)]
     pub llm: LlmConfig,
     #[serde(default)]
-    pub ingest: IngestSettings,
+    pub capture: CaptureSettings,
     #[serde(default)]
-    pub reminders: ReminderSettings,
+    pub triggers: TriggerSettings,
 }
 
 /// The owner's own instructions, added after the built-in prompts' rules.
@@ -157,94 +148,9 @@ pub struct ModelInstructions {
     /// For the assistant's conversations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant: Option<String>,
-    /// For extraction from ingested sources.
+    /// For capture & extraction from sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extraction: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredSettings {
-    #[serde(default)]
-    owner_names: Vec<String>,
-    #[serde(default)]
-    instructions: ModelInstructions,
-    types: Option<Vec<StoredEntryType>>,
-    #[serde(default, rename = "entry_types")]
-    earlier_custom_types: Vec<StoredEntryType>,
-    #[serde(default)]
-    llm: Value,
-    #[serde(default)]
-    ingest: IngestSettings,
-    #[serde(default)]
-    reminders: ReminderSettings,
-}
-
-impl TryFrom<StoredSettings> for ServiceSettings {
-    type Error = String;
-
-    fn try_from(stored: StoredSettings) -> Result<Self, Self::Error> {
-        let entry_types = match stored.types {
-            Some(types) => types.into_iter().map(EntryType::from).collect(),
-            None => {
-                let mut types = seed_types();
-                for custom_type in stored.earlier_custom_types.into_iter().map(EntryType::from) {
-                    if !types.iter().any(|seed| seed.name == custom_type.name) {
-                        types.push(custom_type);
-                    }
-                }
-                types
-            }
-        };
-        let llm = match without_retired_providers(stored.llm) {
-            Value::Null => LlmConfig::default(),
-            llm => serde_json::from_value(llm).map_err(|error| format!("llm: {error}"))?,
-        };
-        Ok(Self {
-            owner_names: stored.owner_names,
-            instructions: stored.instructions,
-            entry_types,
-            llm,
-            ingest: stored.ingest,
-            reminders: stored.reminders,
-        })
-    }
-}
-
-/// Adapters earlier builds offered and this one does not.
-const RETIRED_ADAPTERS: [&str; 1] = ["hashing"];
-
-fn without_retired_providers(mut llm: Value) -> Value {
-    let mut retired = Vec::new();
-    if let Some(providers) = llm.get_mut("providers").and_then(Value::as_object_mut) {
-        providers.retain(|name, provider| {
-            let adapter = provider
-                .get("adapter")
-                .or_else(|| provider.get("kind"))
-                .and_then(Value::as_str);
-            let keep = !adapter.is_some_and(|adapter| RETIRED_ADAPTERS.contains(&adapter));
-            if !keep {
-                retired.push(name.clone());
-            }
-            keep
-        });
-    }
-    if let Some(tasks) = llm.get_mut("tasks").and_then(Value::as_object_mut) {
-        let is_retired = |route: &Value| {
-            route
-                .get("provider")
-                .and_then(Value::as_str)
-                .is_some_and(|provider| retired.iter().any(|name| name == provider))
-        };
-        tasks.retain(|_, route| match route {
-            Value::Array(items) => {
-                items.retain(|item| !is_retired(item));
-                !items.is_empty()
-            }
-            _ => !is_retired(route),
-        });
-    }
-    llm
+    pub capture: Option<String>,
 }
 
 impl Default for ServiceSettings {
@@ -254,8 +160,8 @@ impl Default for ServiceSettings {
             instructions: ModelInstructions::default(),
             entry_types: seed_types(),
             llm: LlmConfig::default(),
-            ingest: IngestSettings::default(),
-            reminders: ReminderSettings::default(),
+            capture: CaptureSettings::default(),
+            triggers: TriggerSettings::default(),
         }
     }
 }
@@ -270,8 +176,8 @@ impl ServiceSettings {
             instructions: ModelInstructions::default(),
             entry_types: seed_types(),
             llm: config.llm.clone(),
-            ingest: config.ingest.clone(),
-            reminders: ReminderSettings {
+            capture: config.capture.clone(),
+            triggers: TriggerSettings {
                 tick_seconds: NonZeroU64::new(config.notify.tick_seconds)
                     .ok_or_else(|| non_zero("notify.tick_seconds"))?,
                 max_attempts: NonZeroU32::new(config.notify.max_attempts)
@@ -289,7 +195,7 @@ impl ServiceSettings {
         for (name, provider) in &mut resolved.llm.providers {
             provider.api_key = secrets.get(&provider_secret_name(name)).cloned();
         }
-        for channel in &mut resolved.reminders.channels {
+        for channel in &mut resolved.triggers.channels {
             channel.bearer_token = secrets.get(&channel_secret_name(&channel.name)).cloned();
         }
         resolved
@@ -336,7 +242,7 @@ impl ServiceSettings {
         }
 
         let mut channel_names = BTreeSet::new();
-        for channel in &self.reminders.channels {
+        for channel in &self.triggers.channels {
             let name = channel.name.as_str();
             if name.trim().is_empty() || name.trim() != name {
                 return invalid("channel names cannot be empty or padded".to_owned());
@@ -365,17 +271,12 @@ mod tests {
 
     #[test]
     fn custom_and_seed_entry_types_round_trip() {
-        let earlier: ServiceSettings = serde_json::from_value(json!({
-            "entry_types": [{ "name": "howto", "folder": "howtos", "description": "Steps" }]
-        }))
-        .unwrap();
-        let names = type_names(&earlier);
-        assert_eq!(names.len(), 12);
+        let defaults: ServiceSettings = serde_json::from_value(json!({})).unwrap();
+        let names = type_names(&defaults);
+        assert_eq!(names.len(), 11);
         assert_eq!(names[0], "person");
-        assert_eq!(names[11], "howto");
 
-        let stored = serde_json::to_value(&earlier).unwrap();
-        assert!(stored.get("entry_types").is_none());
+        let stored = serde_json::to_value(&defaults).unwrap();
         let again: ServiceSettings = serde_json::from_value(stored).unwrap();
         assert_eq!(type_names(&again), names);
 
@@ -385,25 +286,6 @@ mod tests {
         .unwrap();
         assert_eq!(type_names(&trimmed), ["note"]);
         assert!(serde_json::from_value::<ServiceSettings>(json!({ "surprise": 1 })).is_err());
-    }
-
-    #[test]
-    fn providers_of_retired_adapters_are_left_out_with_their_routes() {
-        let earlier: ServiceSettings = serde_json::from_value(json!({
-            "llm": {
-                "providers": {
-                    "offline": { "kind": "hashing" },
-                    "local": { "adapter": "openai-compatible", "base_url": "http://127.0.0.1:11434/v1" }
-                },
-                "tasks": {
-                    "embed": { "provider": "offline", "model": "hashing" },
-                    "capture": { "provider": "local", "model": "qwen3" }
-                }
-            }
-        }))
-        .unwrap();
-        assert_eq!(earlier.llm.providers.keys().collect::<Vec<_>>(), ["local"]);
-        assert!(earlier.llm.tasks.embed.is_empty());
-        assert_eq!(earlier.llm.tasks.capture[0].model, "qwen3");
+        assert!(serde_json::from_value::<ServiceSettings>(json!({ "entry_types": [] })).is_err());
     }
 }

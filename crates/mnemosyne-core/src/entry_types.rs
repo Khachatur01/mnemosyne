@@ -96,39 +96,6 @@ impl TryFrom<EntryTypeFields> for EntryType {
     }
 }
 
-/// An entry type as stored settings hold it, including the options of
-/// earlier builds (`due_dates`, `schedules`), which are read and dropped.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StoredEntryType {
-    name: EntryTypeName,
-    folder: FolderName,
-    description: Line,
-    #[serde(default = "extractable_by_default")]
-    extractable: bool,
-    #[serde(default)]
-    identifiable: bool,
-    #[serde(default)]
-    tracked_fields: Vec<TrackedFieldSpec>,
-    #[serde(default, rename = "due_dates")]
-    _due_dates: bool,
-    #[serde(default, rename = "schedules")]
-    _schedules: bool,
-}
-
-impl From<StoredEntryType> for EntryType {
-    fn from(stored: StoredEntryType) -> Self {
-        Self {
-            name: stored.name,
-            folder: stored.folder,
-            description: stored.description,
-            extractable: stored.extractable,
-            identifiable: stored.identifiable,
-            tracked_fields: stored.tracked_fields,
-        }
-    }
-}
-
 fn extractable_by_default() -> bool {
     true
 }
@@ -385,13 +352,6 @@ mod tests {
             "duplicate tracked field names must be rejected"
         );
 
-        // Options of earlier builds are read and dropped.
-        let earlier: StoredEntryType = serde_json::from_value(serde_json::json!({
-            "name": "chore", "folder": "chores", "description": "Housework",
-            "due_dates": true, "schedules": false
-        }))
-        .unwrap();
-        let earlier = EntryType::from(earlier);
         assert!(
             serde_json::from_value::<EntryType>(serde_json::json!({
                 "name": "chore", "folder": "chores", "description": "Housework", "due_dates": true
@@ -407,11 +367,11 @@ mod tests {
             "the root index's type is the service's own"
         );
         assert_eq!(
-            serde_json::to_value(&earlier).unwrap(),
+            serde_json::to_value(&entry_type).unwrap(),
             serde_json::json!({
-                "name": "chore",
-                "folder": "chores",
-                "description": "Housework",
+                "name": "howto",
+                "folder": "howtos",
+                "description": "Steps",
                 "extractable": true,
                 "identifiable": false,
                 "tracked_fields": []

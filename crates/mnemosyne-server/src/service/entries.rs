@@ -194,9 +194,6 @@ impl MnemosyneService {
         self.authenticate(raw_token)?;
         if query.hard {
             let report = self.memory.hard_forget_entry(entry_id).await?;
-            if let Some(store) = &self.notify_store {
-                let _ = store.forget_entry(entry_id.as_str()).await;
-            }
             Ok(DeleteEntryResponse {
                 entry_id: report.entry_id,
                 mode: DeleteEntryMode::HardForgotten,

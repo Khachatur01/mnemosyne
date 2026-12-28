@@ -11,7 +11,7 @@ Entry point for agents working in this repository.
   3. **Atomic `ChangeSet` Capture (`changesets`):** `POST /v1/capture` routes text/transcripts/attachments through nonce-fenced extraction and deterministic entity/schema resolution into `needs_clarification`, `pending_review`, or `applied` (with inverse `undo_log_json` for 1-call `revert`), replacing the legacy `inbox/` workflow.
   4. **Unified Triggers & Attention (`triggers`, `attention_events`, `delivery_attempts`):** prospective memory (`Once`, `Cron`, `Deadline`, `DataDateRelative`, `DataThreshold`, `Drift`, `Context`) with reactive re-evaluation on table row edits, `Push`/`Digest`/`PullOnly` delivery modes, and `GET /v1/briefing`.
 - **OKF / Obsidian** (`mnemosyne-okf`) is an interchange format used for parsing `[[wikilinks]]` and on-demand export (`POST /v1/export/obsidian`, `POST /v1/export/json`).
-- The server takes only `--state-dir` and `--listen` (plus subcommand `reset-admin-token`). State in `<state-dir>`: `memory.turso`, `config.turso` + `master.key`, `notify.turso`, `jobs.turso`, `attachments/`, `raw/`, and `admin.token`.
+- The server takes only `--state-dir` and `--listen` (plus subcommand `reset-admin-token`). State in `<state-dir>`: `memory.turso`, `config.turso`, `master.key`, `attachments/`, `raw/`, and `admin.token`.
 - Design & planning documents: [`docs/architecture.md`](docs/architecture.md), [`docs/implementation-plan.md`](docs/implementation-plan.md), [`docs/world-model-plan.md`](docs/world-model-plan.md), and [`docs/connectors.md`](docs/connectors.md). Usage: [`docs/user-guide.md`](docs/user-guide.md) (keep it in step with user-visible changes).
 
 ## Constraints

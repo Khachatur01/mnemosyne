@@ -3,7 +3,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use mnemosyne_ingest::IngestSettings;
+use mnemosyne_capture::CaptureSettings;
 use mnemosyne_llm::LlmConfig;
 use mnemosyne_notify::NotifyConfig;
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub llm: LlmConfig,
     #[serde(default)]
-    pub ingest: IngestSettings,
+    pub capture: CaptureSettings,
     #[serde(default)]
     pub notify: NotifyConfig,
 }
@@ -71,7 +71,7 @@ impl ServerConfig {
             owner_token: None,
             owner_names: Vec::new(),
             llm: LlmConfig::default(),
-            ingest: IngestSettings::default(),
+            capture: CaptureSettings::default(),
             notify: NotifyConfig::default(),
         }
     }
@@ -84,13 +84,6 @@ impl ServerConfig {
     }
 
     pub fn validate(&self) -> Result<(), ServerError> {
-        if let Some(notify_db_path) = &self.notify.db_path
-            && notify_db_path == &self.memory_db_path
-        {
-            return Err(ServerError::Config(
-                "`notify.db_path` must be its own file, apart from `memory.turso`".to_owned(),
-            ));
-        }
         if self.notify.tick_seconds == 0 {
             return Err(ServerError::Config(
                 "`notify.tick_seconds` must be at least 1".to_owned(),
@@ -120,35 +113,35 @@ impl ServerConfig {
 mod tests {
     use super::*;
 
-    const INGESTION_TOML: &str = r#"
+    const CAPTURE_TOML: &str = r#"
 memory_db_path = "/var/lib/mnemosyne/memory.turso"
 raw_archive_path = "/var/lib/mnemosyne/raw"
 owner_names = ["Khachatur", "Khach"]
 
 [llm.providers.anthropic]
-kind = "anthropic"
+adapter = "anthropic"
 api_key_file = "/run/secrets/anthropic"
 
 [llm.providers.ollama]
-kind = "openai-compatible"
+adapter = "openai-compatible"
 base_url = "http://127.0.0.1:11434/v1"
 
 [llm.tasks.capture]
 provider = "anthropic"
 model = "claude-opus-5-5"
-effort = "medium"
+reasoning_effort = "medium"
 
 [llm.tasks.embed]
 provider = "ollama"
 model = "nomic-embed-text"
 
-[ingest]
+[capture]
 duplicate_similarity = 0.93
 "#;
 
     #[test]
-    fn parses_ingestion_settings() {
-        let parsed = ServerConfig::parse_toml(INGESTION_TOML).unwrap();
+    fn parses_capture_settings() {
+        let parsed = ServerConfig::parse_toml(CAPTURE_TOML).unwrap();
         assert_eq!(parsed.owner_names, ["Khachatur", "Khach"]);
         let capture = &parsed.llm.tasks.capture[0];
         assert_eq!(capture.model, "claude-opus-5-5");
@@ -158,17 +151,16 @@ duplicate_similarity = 0.93
         );
         assert_eq!(parsed.llm.providers.len(), 2);
         assert!(parsed.llm.providers["anthropic"].option("server_fallbacks"));
-        assert_eq!(parsed.ingest.duplicate_similarity.get(), 0.93);
-        assert_eq!(parsed.ingest.max_part_chars.get(), 12_000);
+        assert_eq!(parsed.capture.duplicate_similarity.get(), 0.93);
+        assert_eq!(parsed.capture.max_part_chars.get(), 12_000);
 
-        assert!(ServerConfig::parse_toml(&format!("{INGESTION_TOML}\n[[spaces]]\n")).is_err());
+        assert!(ServerConfig::parse_toml(&format!("{CAPTURE_TOML}\n[[spaces]]\n")).is_err());
     }
 
     const NOTIFY_TOML: &str = r#"
 memory_db_path = "/var/lib/mnemosyne/memory.turso"
 
 [notify]
-db_path = "/var/lib/mnemosyne/notify.turso"
 tick_seconds = 120
 
 [[notify.channels]]
@@ -183,7 +175,7 @@ timezone = "Asia/Yerevan"
 "#;
 
     #[test]
-    fn parses_notify_settings_and_checks_channels_and_paths() {
+    fn parses_notify_settings_and_checks_channels() {
         let parsed = ServerConfig::parse_toml(NOTIFY_TOML).unwrap();
         assert_eq!(parsed.notify.tick_seconds, 120);
         assert_eq!(
@@ -194,8 +186,6 @@ timezone = "Asia/Yerevan"
         let unknown_channel =
             NOTIFY_TOML.replace("channels = [\"journal\"]", "channels = [\"pager\"]");
         assert!(ServerConfig::parse_toml(&unknown_channel).is_err());
-        let shared_file = NOTIFY_TOML.replace("notify.turso", "memory.turso");
-        assert!(ServerConfig::parse_toml(&shared_file).is_err());
         assert!(
             ServerConfig::parse_toml(
                 &NOTIFY_TOML.replace("tick_seconds = 120", "tick_seconds = 0")

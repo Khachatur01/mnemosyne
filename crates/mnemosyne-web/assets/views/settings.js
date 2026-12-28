@@ -1,9 +1,9 @@
 // View 5: Settings — 5 clean sub-tabs:
 //   1. Models & Routes (providers with allow_sensitive + 8 explicit ordered routes + live model fetch)
-//   2. Notifications (owner prefs + delivery channels + scheduler tick)
+//   2. Triggers & Notifications (owner prefs + delivery channels + scheduler tick + attention events)
 //   3. Entry Types (identifiable + tracked_fields)
-//   4. Export & Jobs (Obsidian bundle/tar + JSON snapshot + ingest jobs + file/text ingest)
-//   5. General & History (owner names + instructions + ingest settings + config revisions)
+//   4. Export & Capture Jobs (Obsidian bundle/tar + JSON snapshot + capture jobs + bulk file capture)
+//   5. General & History (owner names + instructions + capture settings + config revisions)
 
 import {
   MAX_FILE_BYTES,
@@ -42,9 +42,9 @@ import {
 
 const SETTINGS_TABS = [
   ["models", "Models & Routes"],
-  ["notifications", "Notifications"],
+  ["notifications", "Triggers & Notifications"],
   ["types", "Entry Types"],
-  ["export", "Export & Jobs"],
+  ["export", "Export & Capture Jobs"],
   ["general", "General & History"],
 ];
 
@@ -542,7 +542,7 @@ function openChannelModal(overview, channel) {
 async function notificationsTab(overview) {
   const parts = [];
 
-  if (state.session && state.session.reminders_available) {
+  if (state.session && state.session.triggers_available) {
     const view = await api("GET", "/v1/notifications/preferences");
     const pref = view.preference;
     const enabledBox = checkbox("Enable scheduled notifications", view.source === "default" ? true : pref.enabled);
@@ -601,13 +601,13 @@ async function notificationsTab(overview) {
   }
 
   // Delivery Channels
-  const reminders = overview.settings.reminders;
+  const triggers = overview.settings.triggers;
   const addChBtn = el("button", { type: "button", class: "small primary", onclick: () => openChannelModal(overview, null) }, svgIcon("plus", 13), "Add Channel");
   parts.push(el("div", { class: "section-head" }, el("h3", null, "Delivery Channels"), addChBtn));
-  if (!reminders.channels.length) {
+  if (!triggers.channels.length) {
     parts.push(emptyState("No delivery channels", "Add a log channel (server journal) or webhook channel."));
   } else {
-    for (const ch of reminders.channels) {
+    for (const ch of triggers.channels) {
       const msg = el("div");
       parts.push(
         el(
@@ -646,9 +646,9 @@ async function notificationsTab(overview) {
   }
 
   // Scheduler tick
-  const tickInput = el("input", { type: "number", min: 1, max: 86400, value: String(reminders.tick_seconds), required: true });
-  const attemptsInput = el("input", { type: "number", min: 1, max: 100, value: String(reminders.max_attempts), required: true });
-  const ageInput = el("input", { type: "number", min: 1, max: 8760, value: String(reminders.max_delivery_age_hours), required: true });
+  const tickInput = el("input", { type: "number", min: 1, max: 86400, value: String(triggers.tick_seconds), required: true });
+  const attemptsInput = el("input", { type: "number", min: 1, max: 100, value: String(triggers.max_attempts), required: true });
+  const ageInput = el("input", { type: "number", min: 1, max: 8760, value: String(triggers.max_delivery_age_hours), required: true });
   const schedMsg = el("div");
   const schedSave = el("button", { type: "submit", class: "small primary" }, "Save Schedule");
   parts.push(
@@ -660,7 +660,7 @@ async function notificationsTab(overview) {
           e.preventDefault();
           busy(schedSave, schedMsg, () =>
             administer({
-              action: "set_reminder_schedule",
+              action: "update_triggers",
               tick_seconds: Number(tickInput.value),
               max_attempts: Number(attemptsInput.value),
               max_delivery_age_hours: Number(ageInput.value),
@@ -675,6 +675,40 @@ async function notificationsTab(overview) {
     ),
   );
 
+  // Recent attention events
+  try {
+    const attention = await api("GET", "/v1/attention/events?limit=20&offset=0");
+    const events = attention.events || [];
+    parts.push(el("div", { class: "section-head" }, el("h3", null, "Recent Attention Events")));
+    if (!events.length) {
+      parts.push(emptyState("No attention events yet", "Fired trigger deliveries and notifications will appear here."));
+    } else {
+      for (const evt of events) {
+        parts.push(
+          el(
+            "article",
+            { class: "card stack-sm" },
+            el(
+              "div",
+              { class: "row-inline between" },
+              el("strong", null, evt.title),
+              el("div", { class: "row-inline" }, badge(evt.condition_kind, "accent"), badge(evt.delivery_mode)),
+            ),
+            evt.body ? el("p", { class: "hint m-0" }, evt.body) : null,
+            el(
+              "div",
+              { class: "meta" },
+              el("span", null, formatTimestamp(evt.fired_at)),
+              ...(evt.attempts || []).map((a) => badge(`${a.channel_name}: ${a.status}`, a.status === "sent" ? "success" : "warning")),
+            ),
+          ),
+        );
+      }
+    }
+  } catch (err) {
+    parts.push(errorNotice(err));
+  }
+
   return parts;
 }
 
@@ -686,7 +720,7 @@ function openEntryTypeModal(def) {
   const nameInput = el("input", { type: "text", class: "path", value: def ? def.name : "", required: true, pattern: IDENTIFIER_PATTERN, maxlength: 64, readonly: !isNew, placeholder: "vendor" });
   const folderInput = el("input", { type: "text", class: "path", value: def ? def.folder : "", required: true, pattern: IDENTIFIER_PATTERN, maxlength: 64, placeholder: "vendors" });
   const descInput = el("input", { type: "text", value: def ? def.description : "", required: true, maxlength: 300, placeholder: "Suppliers and contractors" });
-  const extractableBox = checkbox("Extractable (Capture / Ingest may propose this type)", def ? def.extractable : true);
+  const extractableBox = checkbox("Extractable (Capture may propose this type)", def ? def.extractable : true);
   const identifiableBox = checkbox("Identifiable Entity (enables alias resolution, merges & temporal field history)", def ? Boolean(def.identifiable) : false);
 
   const trackedHost = el("div", { class: "stack-sm" });
@@ -802,7 +836,7 @@ function typesTab(overview) {
 }
 
 // ---------------------------------------------------------------------------
-// Sub-tab 4: Export & Ingest Jobs
+// Sub-tab 4: Export & Capture Jobs
 
 async function exportTab() {
   const includeArchived = checkbox("Include archived entries & tables", false);
@@ -844,16 +878,16 @@ async function exportTab() {
     expMsg,
   );
 
-  // Bulk Ingest drawer + Jobs list
+  // Bulk File Capture drawer + Jobs list
   const jobsHost = el("div", { class: "stack-sm" });
   let refreshTimer = null;
   const loadJobs = async () => {
     clearTimeout(refreshTimer);
     try {
-      const res = await api("GET", "/v1/ingest/jobs?limit=20&offset=0");
+      const res = await api("GET", "/v1/capture/jobs?limit=20&offset=0");
       const jobs = res.jobs || [];
       if (!jobs.length) {
-        setChildren(jobsHost, emptyState("No background ingest jobs", "Upload PDFs, DOCX files, or chat exports via Today or below."));
+        setChildren(jobsHost, emptyState("No background capture jobs", "Upload PDFs, DOCX files, or chat exports via Today or below."));
         return;
       }
       setChildren(
@@ -868,12 +902,32 @@ async function exportTab() {
                     type: "button",
                     class: "small danger",
                     onclick: async () => {
-                      await api("DELETE", `/v1/ingest/jobs/${encodeURIComponent(job.job_id)}`);
+                      await api("DELETE", `/v1/capture/jobs/${encodeURIComponent(job.job_id)}`);
                       loadJobs();
                     },
                   },
                   "Cancel",
                 )
+              : null;
+          const retryBtn = job.retryable
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  class: "small primary",
+                  onclick: (event) =>
+                    busy(event.currentTarget, null, async () => {
+                      await api("POST", `/v1/capture/jobs/${encodeURIComponent(job.job_id)}/retry`);
+                      toast("success", "Capture job queued for retry.");
+                      loadJobs();
+                    }),
+                },
+                "Retry",
+              )
+            : null;
+          const retryHint =
+            (job.state === "failed" || job.state === "cancelled") && !job.retryable
+              ? el("span", { class: "hint" }, "Re-upload to retry")
               : null;
           const csCount = job.report?.changeset_ids?.length || 0;
           const changesetLink = csCount
@@ -890,7 +944,7 @@ async function exportTab() {
               "div",
               { class: "row-inline between" },
               el("strong", null, job.source_reference),
-              el("div", { class: "row-inline" }, badge(job.state, tone), cancelBtn),
+              el("div", { class: "row-inline" }, badge(job.state, tone), cancelBtn, retryBtn, retryHint),
             ),
             el("div", { class: "meta" }, el("span", null, `${job.source_kind}`), el("span", null, `${job.parts_done}/${job.parts_total} parts`), el("span", null, formatTimestamp(job.created_at))),
             changesetLink ? el("div", { class: "row-inline" }, changesetLink) : null,
@@ -906,21 +960,21 @@ async function exportTab() {
     }
   };
 
-  // Optional file ingest upload
+  // Optional file capture upload
   const fileInput = el("input", { type: "file", multiple: true });
-  const ingestMsg = el("div");
-  const uploadBtn = el("button", { type: "button", class: "small primary" }, "Queue File Ingest");
+  const captureMsg = el("div");
+  const uploadBtn = el("button", { type: "button", class: "small primary" }, "Queue File Capture");
   uploadBtn.addEventListener("click", () =>
-    busy(uploadBtn, ingestMsg, async () => {
+    busy(uploadBtn, captureMsg, async () => {
       const files = [...fileInput.files];
       if (!files.length) throw new Error("Choose one or more files first.");
       for (const f of files) {
         if (f.size > MAX_FILE_BYTES) throw new Error(`${f.name} (${formatFileSize(f.size)}) exceeds 25 MiB limit.`);
         const q = new URLSearchParams({ file_name: f.name, source_kind: "web", source_reference: f.name });
-        await apiUpload(`/v1/ingest/file?${q}`, f);
+        await apiUpload(`/v1/capture/file?${q}`, f);
       }
       fileInput.value = "";
-      toast("success", `Queued ${files.length} file(s) for background extraction.`);
+      toast("success", `Queued ${files.length} file(s) for background capture.`);
       loadJobs();
     }),
   );
@@ -930,12 +984,12 @@ async function exportTab() {
   return [
     exportCard,
     details(
-      "Bulk File Ingest (.txt, .md, .json, .pdf, .docx, audio)",
+      "Bulk File Capture (.txt, .md, .json, .pdf, .docx, audio)",
       false,
       el("div", { class: "row-inline" }, fileInput, uploadBtn),
-      ingestMsg,
+      captureMsg,
     ),
-    el("div", { class: "section-head" }, el("h3", null, "Background Ingest Jobs")),
+    el("div", { class: "section-head" }, el("h3", null, "Capture Jobs")),
     jobsHost,
   ];
 }
@@ -950,12 +1004,18 @@ async function generalTab(overview, route) {
   const saveNamesBtn = el("button", { type: "submit", class: "small primary" }, "Save Names");
 
   const assistantText = el("textarea", { value: (settings.instructions && settings.instructions.assistant) || "", placeholder: "Optional instructions appended to the built-in Assistant prompt." });
-  const extractionText = el("textarea", { value: (settings.instructions && settings.instructions.extraction) || "", placeholder: "Optional instructions appended to the built-in Capture / Extraction prompt." });
+  const captureText = el("textarea", { value: (settings.instructions && settings.instructions.capture) || "", placeholder: "Optional instructions appended to the built-in Capture prompt." });
   const instMsg = el("div");
   const saveInst = (task, input) => {
     const t = input.value.trim();
     return administer(t ? { action: "set_instructions", task, text: t } : { action: "set_instructions", task });
   };
+
+  const captureSettings = settings.capture || {};
+  const maxPartInput = el("input", { type: "number", min: 100, value: String(captureSettings.max_part_chars || 12000), required: true });
+  const maxPartsInput = el("input", { type: "number", min: 1, value: String(captureSettings.max_parts || 40), required: true });
+  const capMsg = el("div");
+  const capSave = el("button", { type: "submit", class: "small primary" }, "Save Capture Settings");
 
   const history = await api("GET", `/v1/admin/history?limit=15&offset=${offsetFrom(route, "history_offset")}`);
 
@@ -986,14 +1046,37 @@ async function generalTab(overview, route) {
         el("button", { type: "button", class: "small primary", onclick: (e) => busy(e.target, instMsg, () => saveInst("assistant", assistantText)) }, "Save Assistant"),
         el("button", { type: "button", class: "small", onclick: (e) => busy(e.target, instMsg, () => administer({ action: "set_instructions", task: "assistant" })) }, "Clear"),
       ),
-      labelled("Capture / Extraction instructions", extractionText),
+      labelled("Capture instructions", captureText),
       el(
         "div",
         { class: "actions" },
-        el("button", { type: "button", class: "small primary", onclick: (e) => busy(e.target, instMsg, () => saveInst("extraction", extractionText)) }, "Save Extraction"),
-        el("button", { type: "button", class: "small", onclick: (e) => busy(e.target, instMsg, () => administer({ action: "set_instructions", task: "extraction" })) }, "Clear"),
+        el("button", { type: "button", class: "small primary", onclick: (e) => busy(e.target, instMsg, () => saveInst("capture", captureText)) }, "Save Capture"),
+        el("button", { type: "button", class: "small", onclick: (e) => busy(e.target, instMsg, () => administer({ action: "set_instructions", task: "capture" })) }, "Clear"),
       ),
       instMsg,
+    ),
+    el(
+      "form",
+      {
+        class: "card stack",
+        onsubmit: (e) => {
+          e.preventDefault();
+          busy(capSave, capMsg, () =>
+            administer({
+              action: "update_capture",
+              settings: {
+                ...captureSettings,
+                max_part_chars: Number(maxPartInput.value),
+                max_parts: Number(maxPartsInput.value),
+              },
+            }),
+          );
+        },
+      },
+      el("h3", null, "Capture Settings"),
+      el("div", { class: "row" }, labelled("Max part characters", maxPartInput), labelled("Max parts per source", maxPartsInput)),
+      capMsg,
+      el("div", { class: "actions" }, capSave),
     ),
     el(
       "section",

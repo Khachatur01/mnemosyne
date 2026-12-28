@@ -1,5 +1,5 @@
 //! The production path: a server opened on an empty state directory writes
-//! the owner token, and everything else (models, reminder channels, entry
+//! the owner token, and everything else (models, trigger channels, entry
 //! types, owner names) is configured through the admin API, takes effect at
 //! once, and survives a restart.
 
@@ -171,11 +171,14 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         0o600
     );
     assert!(state.join("memory.turso").is_file());
+    assert!(state.join("config.turso").is_file());
+    assert!(!state.join("jobs.turso").exists());
+    assert!(!state.join("notify.turso").exists());
     let owner = read_token(&token_path);
 
     let (status, session) = server.get(&owner, "/v1/session").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(session["reminders_available"], true);
+    assert_eq!(session["triggers_available"], true);
     let (status, _) = server.get("mnem_not_the_owner", "/v1/session").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
@@ -335,12 +338,12 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     server
         .act_ok(
             &owner,
-            json!({ "action": "set_reminder_schedule", "tick_seconds": 1 }),
+            json!({ "action": "update_triggers", "tick_seconds": 1 }),
         )
         .await;
     assert_eq!(
-        server.service.reminder_tick_period(),
-        Some(std::time::Duration::from_secs(1))
+        server.service.trigger_tick_period(),
+        std::time::Duration::from_secs(1)
     );
     let (_, preferences) = server.get(&owner, "/v1/notifications/preferences").await;
     assert_eq!(preferences["available_channels"], json!(["journal"]));
@@ -354,7 +357,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         .map(|revision| revision["summary"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(summaries.len(), 3);
-    assert_eq!(summaries[0], "Change the reminder schedule");
+    assert_eq!(summaries[0], "Change trigger scheduler settings");
     assert_eq!(history["revisions"][0]["created_by"], "owner");
 
     // MCP: the same actions.
@@ -383,7 +386,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         overview["problems"].as_array().unwrap().is_empty(),
         "{overview}"
     );
-    assert_eq!(overview["settings"]["reminders"]["tick_seconds"], 1);
+    assert_eq!(overview["settings"]["triggers"]["tick_seconds"], 1);
     assert_eq!(overview["settings"]["owner_names"], json!(["Alice"]));
     let (_, search) = server
         .post(&owner, "/v1/search", json!({ "query": "train" }))
@@ -407,12 +410,12 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
 }
 
 #[tokio::test]
-async fn a_new_reminder_schedule_wakes_the_running_scheduler() {
+async fn a_new_trigger_schedule_wakes_the_running_scheduler() {
     let directory = tempfile::tempdir().unwrap();
     let state = directory.path().join("state");
     let (server, token_path) = start(&state).await;
     let owner = read_token(&token_path.unwrap());
-    tokio::spawn(mnemosyne_server::run_reminder_scheduler(
+    tokio::spawn(mnemosyne_server::run_trigger_scheduler(
         server.service.clone(),
     ));
 
@@ -429,14 +432,6 @@ async fn a_new_reminder_schedule_wakes_the_running_scheduler() {
             json!({ "entry_type": "project", "title": "Pay rent", "body": "Monthly." }),
         )
         .await;
-    server
-        .post(
-            &owner,
-            "/v1/reminders",
-            json!({ "message": "Pay rent", "due": today, "link": rent["entry_id"] }),
-        )
-        .await;
-
     let response = server
         .http
         .put(format!("{}/v1/notifications/preferences", server.base_url))
@@ -447,16 +442,37 @@ async fn a_new_reminder_schedule_wakes_the_running_scheduler() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
+    let (trigger_status, trigger_reply) = server
+        .post(
+            &owner,
+            "/v1/triggers",
+            json!({
+                "title": "Pay rent",
+                "condition": { "kind": "deadline", "due": today },
+                "delivery_mode": "push",
+                "linked_entities": [rent["entry_id"]],
+                "channels": ["journal"]
+            }),
+        )
+        .await;
+    assert_eq!(trigger_status, StatusCode::CREATED, "{trigger_reply}");
+
     server
         .act_ok(
             &owner,
-            json!({ "action": "set_reminder_schedule", "tick_seconds": 1 }),
+            json!({ "action": "update_triggers", "tick_seconds": 1 }),
         )
         .await;
     let mut delivered = false;
     for _ in 0..50 {
-        let (_, reminders) = server.get(&owner, "/v1/reminders").await;
-        if reminders["reminders"][0]["deliveries"][0]["state"] == "delivered" {
+        let (_, attention) = server.get(&owner, "/v1/attention/events").await;
+        if attention["events"]
+            .as_array()
+            .and_then(|events| events.first())
+            .and_then(|event| event["attempts"].as_array())
+            .and_then(|attempts| attempts.first())
+            .is_some_and(|attempt| attempt["status"] == "sent")
+        {
             delivered = true;
             break;
         }
@@ -464,7 +480,7 @@ async fn a_new_reminder_schedule_wakes_the_running_scheduler() {
     }
     assert!(
         delivered,
-        "a reminder within seconds of the schedule change"
+        "a trigger attention event delivered within seconds of the schedule change"
     );
 }
 
@@ -653,8 +669,8 @@ async fn every_list_comes_in_pages() {
         "/v1/admin/history?limit=0",
         "/v1/admin/history?limit=501",
         "/v1/admin/history?offset=10001",
-        "/v1/reminders/upcoming?limit=-1",
-        "/v1/reminders/upcoming?spaces=home",
+        "/v1/triggers?limit=-1",
+        "/v1/attention/events?limit=-1",
     ] {
         assert_eq!(
             server.get(&owner, refused).await.0,
@@ -730,7 +746,7 @@ async fn the_knowledge_graph_links_entries() {
 }
 
 #[tokio::test]
-async fn ingest_jobs_queue_and_can_be_cancelled() {
+async fn capture_jobs_queue_and_can_be_cancelled() {
     let directory = tempfile::tempdir().unwrap();
     let (server, token_path) = start(directory.path()).await;
     let owner = read_token(&token_path.unwrap());
@@ -749,7 +765,7 @@ async fn ingest_jobs_queue_and_can_be_cancelled() {
             let (status, job) = server
                 .post(
                     &owner,
-                    "/v1/ingest",
+                    "/v1/capture/batch",
                     json!({ "source_kind": "note", "source_reference": reference, "content": "We decided to take the train." }),
                 )
                 .await;
@@ -761,20 +777,20 @@ async fn ingest_jobs_queue_and_can_be_cancelled() {
     let cancelled = submit("first").await;
     let response = server
         .http
-        .delete(format!("{}/v1/ingest/jobs/{cancelled}", server.base_url))
+        .delete(format!("{}/v1/capture/jobs/{cancelled}", server.base_url))
         .bearer_auth(&owner)
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let (_, job) = server
-        .get(&owner, &format!("/v1/ingest/jobs/{cancelled}"))
+        .get(&owner, &format!("/v1/capture/jobs/{cancelled}"))
         .await;
     assert_eq!(job["state"], "cancelled");
 
     let response = server
         .http
-        .delete(format!("{}/v1/ingest/jobs/{cancelled}", server.base_url))
+        .delete(format!("{}/v1/capture/jobs/{cancelled}", server.base_url))
         .bearer_auth(&owner)
         .send()
         .await
@@ -782,193 +798,8 @@ async fn ingest_jobs_queue_and_can_be_cancelled() {
     assert_eq!(response.status(), StatusCode::CONFLICT, "already finished");
 
     let _second = submit("second").await;
-    let (_, jobs) = server.get(&owner, "/v1/ingest/jobs").await;
+    let (_, jobs) = server.get(&owner, "/v1/capture/jobs").await;
     assert_eq!(jobs["jobs"].as_array().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn reminders_set_fire_snooze_and_follow_schedules() {
-    use chrono::{DateTime, Duration, Utc};
-    let directory = tempfile::tempdir().unwrap();
-    let (server, token_path) = start(directory.path()).await;
-    let owner = read_token(&token_path.unwrap());
-    server
-        .act_ok(
-            &owner,
-            json!({ "action": "put_channel", "name": "journal", "kind": "log" }),
-        )
-        .await;
-    let response = server
-        .http
-        .put(format!("{}/v1/notifications/preferences", server.base_url))
-        .bearer_auth(&owner)
-        .json(&json!({ "channels": ["journal"], "deliver_at": "00:00", "timezone": "UTC" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let time = |value: &Value| {
-        DateTime::parse_from_rfc3339(value.as_str().unwrap())
-            .unwrap()
-            .with_timezone(&Utc)
-    };
-
-    // A reminder in ten minutes waits, then fires once.
-    let (status, oven) = server
-        .post(
-            &owner,
-            "/v1/reminders",
-            json!({ "message": "Check the oven", "in": "10m" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{oven}");
-    assert_eq!(oven["repeat"], "once");
-    let (_, upcoming) = server.get(&owner, "/v1/reminders/upcoming").await;
-    assert_eq!(upcoming["reminders"][0]["title"], "Check the oven");
-    let fires_at = time(&oven["next_fire_at"]);
-    let report = server
-        .service
-        .run_reminder_tick(fires_at - Duration::seconds(5))
-        .await
-        .unwrap();
-    assert_eq!(report.new_reminders, 0, "not yet");
-    assert_eq!(report.next_wake, Some(fires_at));
-    let report = server
-        .service
-        .run_reminder_tick(fires_at + Duration::seconds(1))
-        .await
-        .unwrap();
-    assert_eq!(report.new_reminders, 1);
-    let (_, feed) = server.get(&owner, "/v1/reminders").await;
-    let sent = &feed["reminders"][0];
-    assert_eq!(sent["kind"], "manual");
-    assert_eq!(sent["title"], "Check the oven");
-    assert_eq!(sent["deliveries"][0]["channel"], "journal");
-
-    // Snooze brings it back later; done stops it.
-    let event_id = sent["event_id"].as_str().unwrap().to_owned();
-    let (status, snoozed) = server
-        .post(
-            &owner,
-            &format!("/v1/reminders/{event_id}/snooze"),
-            json!({ "in": "5m" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{snoozed}");
-    let (status, done) = server
-        .post(&owner, &format!("/v1/reminders/{event_id}/done"), json!({}))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{done}");
-
-    // A repeating reminder, then cancelled.
-    let (_, standup) = server
-        .post(
-            &owner,
-            "/v1/reminders",
-            json!({ "message": "Stand-up", "cron": "45 9 * * MON-FRI", "timezone": "Asia/Yerevan" }),
-        )
-        .await;
-    assert_eq!(standup["repeat"], "45 9 * * MON-FRI");
-    let reminder_id = standup["reminder_id"].as_str().unwrap();
-    let response = server
-        .http
-        .delete(format!(
-            "{}/v1/reminders/upcoming/{reminder_id}",
-            server.base_url
-        ))
-        .bearer_auth(&owner)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-
-    // Requests that cannot work are refused.
-    for refused in [
-        json!({ "message": "x" }),
-        json!({ "message": "x", "in": "10m", "at": "2030-01-01T09:00" }),
-        json!({ "message": "x", "in": "10s" }),
-        json!({ "message": "x", "in": "10m", "timezone": "UTC" }),
-        json!({ "message": "x", "cron": "61 * * * *" }),
-        json!({ "message": "x", "at": "2001-01-01T09:00" }),
-        json!({ "message": "x", "in": "10m", "link": "missing-slug" }),
-    ] {
-        let (status, reply) = server.post(&owner, "/v1/reminders", refused.clone()).await;
-        assert!(status.is_client_error(), "{refused} -> {status} {reply}");
-    }
-
-    // Linking by EntryId or slug.
-    let plants = server
-        .create_entry(
-            &owner,
-            json!({
-                "entry_type": "project",
-                "title": "Water the plants",
-                "slug": "water-the-plants",
-                "body": "The big ones too."
-            }),
-        )
-        .await;
-    let plants_id = plants["entry_id"].as_str().unwrap().to_owned();
-    let (status, schedule) = server
-        .post(
-            &owner,
-            "/v1/reminders",
-            json!({ "message": "Water the plants", "cron": "0 9 * * *", "link": plants_id }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{schedule}");
-    let (_, upcoming) = server
-        .get(&owner, &format!("/v1/reminders/upcoming?link={plants_id}"))
-        .await;
-    assert_eq!(upcoming["reminders"][0]["link"], plants_id);
-
-    let (status, linked) = server
-        .post(
-            &owner,
-            "/v1/reminders",
-            json!({ "message": "Call about the plants", "in": "1h", "link": "water-the-plants" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{linked}");
-    assert_eq!(linked["link"], plants_id);
-}
-
-#[tokio::test]
-async fn the_scheduler_wakes_at_the_delivery_time_for_deadlines() {
-    use chrono::{Duration, TimeZone, Utc};
-    let directory = tempfile::tempdir().unwrap();
-    let (server, token_path) = start(directory.path()).await;
-    let owner = read_token(&token_path.unwrap());
-    let response = server
-        .http
-        .put(format!("{}/v1/notifications/preferences", server.base_url))
-        .bearer_auth(&owner)
-        .json(&json!({ "deliver_at": "09:00", "timezone": "Asia/Yerevan" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let noon = Utc.with_ymd_and_hms(2030, 5, 6, 12, 0, 0).unwrap();
-    let report = server.service.run_reminder_tick(noon).await.unwrap();
-    assert_eq!(report.next_wake, None);
-
-    let rent = server
-        .create_entry(
-            &owner,
-            json!({ "entry_type": "project", "title": "Pay rent", "body": "Monthly." }),
-        )
-        .await;
-    let due = (Utc::now() + Duration::days(3)).date_naive().to_string();
-    let (status, created) = server
-        .post(
-            &owner,
-            "/v1/reminders",
-            json!({ "message": "Pay rent", "due": due, "link": rent["entry_id"] }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let report = server.service.run_reminder_tick(Utc::now()).await.unwrap();
-    assert!(report.next_wake.is_some());
 }
 
 #[tokio::test]

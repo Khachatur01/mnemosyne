@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cron::CronSchedule;
 use crate::error::NotifyError;
-use crate::model::{MAX_LEAD_DAYS, NotificationPreference, ReminderEvent, ReminderKind};
+use crate::model::{MAX_LEAD_DAYS, NotificationPreference};
 
 pub const MAX_TRIGGER_LEAD_DAYS_COUNT: usize = 16;
 
@@ -267,24 +267,6 @@ impl AttentionEvent {
             self.title.clone()
         }
     }
-
-    pub fn to_compat_reminder_event(&self) -> ReminderEvent {
-        ReminderEvent {
-            event_id: self.event_id.clone(),
-            entry_path: self.context_entity_id.as_ref().map(ToString::to_string),
-            deadline_id: None,
-            title: self.message(),
-            due: None,
-            kind: ReminderKind::Manual {
-                reminder_id: self.trigger_id.as_str().to_owned(),
-            },
-            slot: self.slot.clone(),
-            scheduled_for: self.fired_at.date_naive(),
-            fires_at: Some(self.fired_at),
-            created_at: self.created_at,
-            done_at: None,
-        }
-    }
 }
 
 /// Outcome status recorded in `delivery_attempts`.
@@ -515,11 +497,11 @@ pub fn compute_initial_next_eval_at(
             let slots = compute_deadline_slots(*due, lead_days, pref);
             // If an upcoming/due/overdue slot is already <= now, evaluate immediately on next tick;
             // otherwise wait for the earliest future slot.
-            let next = slots
-                .iter()
-                .find(|(_, ts)| *ts >= now)
-                .map(|(_, ts)| *ts)
-                .or_else(|| slots.last().map(|(_, ts)| *ts));
+            let next = if slots.iter().any(|(_, ts)| *ts <= now) {
+                Some(now)
+            } else {
+                slots.first().map(|(_, ts)| *ts)
+            };
             Ok(next)
         }
         TriggerCondition::DataDateRelative {
@@ -629,5 +611,39 @@ mod tests {
             cooldown_hours: 24,
         };
         assert!(nan.validate(DeliveryMode::Push).is_err());
+    }
+
+    #[test]
+    fn deadline_initial_eval_evaluates_immediately_when_slot_is_already_due() {
+        let pref = NotificationPreference::default();
+        let today = NaiveDate::from_ymd_opt(2027, 3, 10).unwrap();
+        let after_deliver_time = Utc.with_ymd_and_hms(2027, 3, 10, 12, 0, 0).unwrap();
+        let next = compute_initial_next_eval_at(
+            &TriggerCondition::Deadline {
+                due: today,
+                lead_days: vec![1, 0],
+            },
+            after_deliver_time,
+            &pref,
+            None,
+        )
+        .unwrap();
+        assert_eq!(next, Some(after_deliver_time));
+
+        let future_due = NaiveDate::from_ymd_opt(2027, 3, 20).unwrap();
+        let future_next = compute_initial_next_eval_at(
+            &TriggerCondition::Deadline {
+                due: future_due,
+                lead_days: vec![2, 0],
+            },
+            after_deliver_time,
+            &pref,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            future_next,
+            Some(Utc.with_ymd_and_hms(2027, 3, 18, 9, 0, 0).unwrap())
+        );
     }
 }

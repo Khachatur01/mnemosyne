@@ -19,19 +19,18 @@ use crate::admin::{
 };
 use crate::api_types::{
     AlterTableRequest, AnalyzeRequest, ArchiveRowQuery, ArchiveRowResponse, AskRequest,
-    AttachmentParams, AttachmentUploadResponse, BriefingQuery, CaptureRequest,
+    AttachmentParams, AttachmentUploadResponse, AttentionEventsQuery, BriefingQuery,
+    CaptureBatchRequest, CaptureJobView, CaptureJobsQuery, CaptureJobsResponse, CaptureRequest,
     CommitChangeSetRequest, ConverseRequest, ConverseResponse, CreateEntryRequest,
     CreateTableRequest, CreateTriggerRequest, DeleteEntryQuery, DeleteEntryResponse,
     EntityDossierResponse, EntityHistoryQuery, EntityHistoryResponse, EntryView, ExportOptions,
-    IngestJobView, IngestJobsQuery, IngestJobsResponse, IngestRequest, InsertRowRequest,
-    JsonExportSnapshot, ListChangeSetsQuery, ListChangeSetsResponse, ListRemindersResponse,
-    ListTablesQuery, ListTablesResponse, ListTriggersQuery, ListTriggersResponse,
-    MergeEntitiesRequest, MergeEntitiesResponse, NotificationPreferenceUpdate,
-    NotificationPreferenceView, ObsidianExportBundle, RejectChangeSetRequest, RemindersQueryParams,
-    ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest, SearchResponse, SessionView,
-    SetReminderRequest, SetReminderView, SnoozeRequest, SnoozeTriggerRequest, TableQueryResponse,
-    TableRowView, TableView, TriggerDetailView, UpcomingQuery, UpcomingRemindersResponse,
-    UpdateEntryRequest, UpdateRowRequest, WorldAnalysisResponse,
+    InsertRowRequest, JsonExportSnapshot, ListAttentionEventsResponse, ListChangeSetsQuery,
+    ListChangeSetsResponse, ListTablesQuery, ListTablesResponse, ListTriggersQuery,
+    ListTriggersResponse, MergeEntitiesRequest, MergeEntitiesResponse,
+    NotificationPreferenceUpdate, NotificationPreferenceView, ObsidianExportBundle,
+    RejectChangeSetRequest, ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest,
+    SearchResponse, SessionView, SnoozeTriggerRequest, TableQueryResponse, TableRowView, TableView,
+    TriggerDetailView, UpdateEntryRequest, UpdateRowRequest, WorldAnalysisResponse,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphOptions, GraphView};
@@ -132,10 +131,11 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
             )),
         )
         .route("/v1/attachments/{sha256}", get(handle_get_attachment))
-        .route("/v1/ingest", post(handle_ingest))
+        .route("/v1/capture", post(handle_capture))
+        .route("/v1/capture/batch", post(handle_capture_batch))
         .route(
-            "/v1/ingest/file",
-            post(handle_ingest_file).layer(axum::extract::DefaultBodyLimit::max(
+            "/v1/capture/file",
+            post(handle_capture_file).layer(axum::extract::DefaultBodyLimit::max(
                 crate::service::MAX_FILE_BYTES + 1,
             )),
         )
@@ -145,12 +145,15 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
                 crate::service::MAX_FILE_BYTES + 1,
             )),
         )
-        .route("/v1/ingest/jobs", get(handle_ingest_jobs))
+        .route("/v1/capture/jobs", get(handle_capture_jobs))
         .route(
-            "/v1/ingest/jobs/{job_id}",
-            get(handle_ingest_job).delete(handle_cancel_ingest_job),
+            "/v1/capture/jobs/{job_id}",
+            get(handle_capture_job).delete(handle_cancel_capture_job),
         )
-        .route("/v1/capture", post(handle_capture))
+        .route(
+            "/v1/capture/jobs/{job_id}/retry",
+            post(handle_retry_capture_job),
+        )
         .route("/v1/changesets", get(handle_list_changesets))
         .route("/v1/changesets/{changeset_id}", get(handle_get_changeset))
         .route(
@@ -174,24 +177,7 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
             "/v1/notifications/preferences",
             get(handle_get_preferences).put(handle_update_preferences),
         )
-        .route(
-            "/v1/reminders",
-            get(handle_list_reminders).post(handle_set_reminder),
-        )
-        .route("/v1/reminders/upcoming", get(handle_upcoming_reminders))
-        .route(
-            "/v1/reminders/upcoming/{reminder_id}",
-            axum::routing::delete(handle_cancel_reminder),
-        )
-        .route(
-            "/v1/reminders/upcoming/{reminder_id}/done",
-            post(handle_finish_reminder),
-        )
-        .route(
-            "/v1/reminders/{event_id}/snooze",
-            post(handle_snooze_reminder),
-        )
-        .route("/v1/reminders/{event_id}/done", post(handle_reminder_done))
+        .route("/v1/attention/events", get(handle_list_attention_events))
         .route(
             "/v1/triggers",
             get(handle_list_triggers).post(handle_create_trigger),
@@ -322,13 +308,13 @@ async fn handle_entity_history(
     Ok(Json(service.entity_history(token, &entry_id, query).await?))
 }
 
-async fn handle_ingest(
+async fn handle_capture_batch(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
-    ApiJson(request): ApiJson<IngestRequest>,
-) -> Result<(StatusCode, Json<IngestJobView>), ServerError> {
+    ApiJson(request): ApiJson<CaptureBatchRequest>,
+) -> Result<(StatusCode, Json<CaptureJobView>), ServerError> {
     let token = extract_bearer_token(&headers);
-    let job = service.ingest(token, request).await?;
+    let job = service.capture_batch(token, request).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
@@ -340,19 +326,19 @@ fn media_type_of(headers: &HeaderMap) -> Option<String> {
         .filter(|media_type| media_type != "application/octet-stream")
 }
 
-async fn handle_ingest_file(
+async fn handle_capture_file(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
-    ApiQuery(params): ApiQuery<crate::service::IngestFileParams>,
+    ApiQuery(params): ApiQuery<crate::service::CaptureFileParams>,
     body: Bytes,
-) -> Result<(StatusCode, Json<crate::service::IngestFileResponse>), ServerError> {
+) -> Result<(StatusCode, Json<crate::service::CaptureFileResponse>), ServerError> {
     let token = extract_bearer_token(&headers);
     let upload = crate::service::FileUpload {
         file_name: params.file_name.clone(),
         media_type: media_type_of(&headers),
         bytes: body.to_vec(),
     };
-    let response = service.ingest_file(token, params, upload).await?;
+    let response = service.capture_file(token, params, upload).await?;
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
@@ -375,31 +361,40 @@ async fn handle_transcribe(
     ))
 }
 
-async fn handle_ingest_jobs(
+async fn handle_capture_jobs(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
-    ApiQuery(query): ApiQuery<IngestJobsQuery>,
-) -> Result<Json<IngestJobsResponse>, ServerError> {
+    ApiQuery(query): ApiQuery<CaptureJobsQuery>,
+) -> Result<Json<CaptureJobsResponse>, ServerError> {
     let token = extract_bearer_token(&headers);
-    Ok(Json(service.ingest_jobs(token, query).await?))
+    Ok(Json(service.capture_jobs(token, query).await?))
 }
 
-async fn handle_ingest_job(
+async fn handle_capture_job(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
     Path(job_id): Path<String>,
-) -> Result<Json<IngestJobView>, ServerError> {
+) -> Result<Json<CaptureJobView>, ServerError> {
     let token = extract_bearer_token(&headers);
-    Ok(Json(service.ingest_job(token, &job_id).await?))
+    Ok(Json(service.capture_job(token, &job_id).await?))
 }
 
-async fn handle_cancel_ingest_job(
+async fn handle_cancel_capture_job(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
     Path(job_id): Path<String>,
-) -> Result<Json<IngestJobView>, ServerError> {
+) -> Result<Json<CaptureJobView>, ServerError> {
     let token = extract_bearer_token(&headers);
-    Ok(Json(service.cancel_ingest_job(token, &job_id).await?))
+    Ok(Json(service.cancel_capture_job(token, &job_id).await?))
+}
+
+async fn handle_retry_capture_job(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Json<CaptureJobView>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.retry_capture_job(token, &job_id).await?))
 }
 
 async fn handle_graph(
@@ -432,78 +427,13 @@ async fn handle_update_preferences(
     ))
 }
 
-async fn handle_set_reminder(
+async fn handle_list_attention_events(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
-    ApiJson(request): ApiJson<SetReminderRequest>,
-) -> Result<(StatusCode, Json<SetReminderView>), ServerError> {
+    ApiQuery(query): ApiQuery<AttentionEventsQuery>,
+) -> Result<Json<ListAttentionEventsResponse>, ServerError> {
     let token = extract_bearer_token(&headers);
-    let view = service.set_reminder(token, request).await?;
-    Ok((StatusCode::CREATED, Json(view)))
-}
-
-async fn handle_upcoming_reminders(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-    ApiQuery(query): ApiQuery<UpcomingQuery>,
-) -> Result<Json<UpcomingRemindersResponse>, ServerError> {
-    let token = extract_bearer_token(&headers);
-    Ok(Json(service.upcoming_reminders(token, query).await?))
-}
-
-async fn handle_finish_reminder(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-    Path(reminder_id): Path<String>,
-) -> Result<Json<SetReminderView>, ServerError> {
-    let token = extract_bearer_token(&headers);
-    Ok(Json(service.finish_reminder(token, &reminder_id).await?))
-}
-
-async fn handle_cancel_reminder(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-    Path(reminder_id): Path<String>,
-) -> Result<Json<SetReminderView>, ServerError> {
-    let token = extract_bearer_token(&headers);
-    Ok(Json(service.cancel_reminder(token, &reminder_id).await?))
-}
-
-async fn handle_snooze_reminder(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-    Path(event_id): Path<String>,
-    body: Bytes,
-) -> Result<Json<SetReminderView>, ServerError> {
-    let token = extract_bearer_token(&headers);
-    let request: SnoozeRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        SnoozeRequest::default()
-    } else {
-        serde_json::from_slice(&body)
-            .map_err(|error| ServerError::BadRequest(format!("invalid request body: {error}")))?
-    };
-    Ok(Json(
-        service.snooze_reminder(token, &event_id, request).await?,
-    ))
-}
-
-async fn handle_reminder_done(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-    Path(event_id): Path<String>,
-) -> Result<Json<serde_json::Value>, ServerError> {
-    let token = extract_bearer_token(&headers);
-    let done_at = service.reminder_done(token, &event_id).await?;
-    Ok(Json(json!({ "event_id": event_id, "done_at": done_at })))
-}
-
-async fn handle_list_reminders(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-    ApiQuery(params): ApiQuery<RemindersQueryParams>,
-) -> Result<Json<ListRemindersResponse>, ServerError> {
-    let token = extract_bearer_token(&headers);
-    Ok(Json(service.list_reminders(token, params).await?))
+    Ok(Json(service.list_attention_events(token, query).await?))
 }
 
 async fn handle_admin_overview(

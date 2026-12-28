@@ -11,13 +11,13 @@ Builds on [`docs/architecture.md`](architecture.md) and [`docs/world-model-plan.
 | `mnemosyne-okf` | OKF Markdown + YAML frontmatter serializer/parser and `[[wikilink]]` parser/rewriter for interchange & Obsidian export |
 | `mnemosyne-store` | Turso-canonical `MemoryStore` (`memory.turso`, `migrations/0001_memory_v2.sql`), `AttachmentStore` (`attachments/`), `RawArchive` (`raw/`), BM25 tokenizer/ranking & vector search, dynamic `tbl_<slug>` tables + `table_refs`, `ChangeSet` undo log, atomic `merge_entities`, unified triggers & briefing |
 | `mnemosyne-llm` | Explicit 8-route ordered model router (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`), `allow_sensitive` filtering, adapters (`openai-compatible`, `anthropic`), capture/query/synthesis prompts, shared `agent` tool loop, and test doubles (`HashingEmbedder`, `ScriptedChatModel`) |
-| `mnemosyne-ingest` | `CapturePipeline` (`ChangeSet` extraction, quote verification, entity disambiguation, schema validation), file/PDF/DOCX/audio handling, secret scan, background ingest queue (`jobs.turso`) |
+| `mnemosyne-capture` | `CapturePipeline` (`ChangeSet` extraction, quote verification, entity disambiguation, schema validation), file/PDF/DOCX/audio handling, secret scan, background `capture_jobs` queue (`memory.turso`) |
 | `mnemosyne-config` | Append-only configuration revisions and AES-256-GCM sealed secrets (`config.turso` + `master.key`) |
-| `mnemosyne-notify` | Unified `Trigger` condition validation and schedule/briefing math (`Once`, `Cron`, `Deadline`, `DataDateRelative`, `DataThreshold`, `Drift`, `Context`), `DeliveryChannel` (`log`, `webhook`), legacy reminder planner & `notify.turso` |
-| `mnemosyne-server` | Binary (`mnemosyne-server`): REST (`/v1/*`), MCP Streamable HTTP (`/mcp`) with `parity.rs` enforcement, owner token, admin API, live reconfiguration, background scheduler & ingest worker, `ask`/`analyze`, Obsidian/CSV & JSON export |
-| `mnemosyne-cli` | Binary (`mnemosyne-cli`): full REST client & CLI covering entries, entities, tables, attachments, capture, changesets, triggers, briefing, ask, analyze, export, chat, ingest, reminders, admin |
+| `mnemosyne-notify` | Pure unified `Trigger` condition validation, `NotificationPreference` model, schedule/briefing math (`Once`, `Cron`, `Deadline`, `DataDateRelative`, `DataThreshold`, `Drift`, `Context`), `DeliveryChannel` (`log`, `webhook`) |
+| `mnemosyne-server` | Binary (`mnemosyne-server`): REST (`/v1/*`), MCP Streamable HTTP (`/mcp`) with `parity.rs` enforcement, owner token, admin API, live reconfiguration, background trigger scheduler & capture worker, `ask`/`analyze`, Obsidian/CSV & JSON export |
+| `mnemosyne-cli` | Binary (`mnemosyne-cli`): full REST client & CLI covering entries, entities, tables, attachments, capture, capture jobs, changesets, triggers, briefing, notify/attention, ask, analyze, export, chat, admin |
 | `mnemosyne-web` | Binary (`mnemosyne-web`): static SPA (`assets/`, no build step, strict CSP) and `/api/*` pass-through |
-| `mnemosyne-telegram` | Binary (`mnemosyne-telegram`): thin Telegram bot client with its own setup page/API, sealed state, `POST /reminders` push receiver, capture/changeset cards, and assistant loop |
+| `mnemosyne-telegram` | Binary (`mnemosyne-telegram`): thin Telegram bot client with its own setup page/API, sealed state, `POST /attention` push receiver, capture/changeset/trigger cards, and assistant loop |
 
 ## 2. Milestones (Mnemosyne v2 — Personal World Model)
 
@@ -63,4 +63,4 @@ Mnemosyne was rebuilt from the v1 git-vault design (archived in earlier mileston
   - Removed adapter-level `self_hosted_capable` restrictions; added owner-controlled `allow_sensitive: bool` (default `false`) to `ProviderConfig` and `put_model_provider`.
   - Replaced `LlmTask::Chat` / `SensitiveChat` with 8 explicit ordered `Vec<ModelTarget>` routes (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`) with zero implicit cross-route fallback and `FallbackChatModel`/`FallbackEmbeddingModel`/`FallbackTranscriptionModel`.
   - Wired explicit sensitivity enforcement across `/v1/capture`, `/v1/ask`, `/v1/analyze`, `/v1/converse` (re-routing/refusal before leaking sensitive tool outputs), `/v1/transcribe`, and embeddings (skipping non-`allow_sensitive` embedders), plus `mnemosyne-cli` (`--sensitive`, `admin show`), `mnemosyne-web` Admin UI, docs, and `deploy/vm-test.nix`.
-  - *Verified:* `crates/mnemosyne-llm/tests/providers.rs`, `crates/mnemosyne-ingest/src/capture.rs`, `crates/mnemosyne-server/tests/{administration,ask_and_analyze,capture_and_changesets,conversation}.rs`.
+  - *Verified:* `crates/mnemosyne-llm/tests/providers.rs`, `crates/mnemosyne-capture/src/capture.rs`, `crates/mnemosyne-server/tests/{administration,ask_and_analyze,capture_and_changesets,conversation}.rs`.

@@ -358,12 +358,12 @@ function quickCaptureCard(onCaptured) {
             source_reference: file.name,
           });
           if (sensitive) query.set("sensitive", "true");
-          const res = await apiUpload(`/v1/ingest/file?${query}`, file);
+          const res = await apiUpload(`/v1/capture/file?${query}`, file);
           setChildren(
             statusArea,
             notice(
               "success",
-              `Queued ${file.name} (${res.read_as}) for background extraction. `,
+              `Queued ${file.name} (${res.read_as}) for background capture. `,
               el("a", { href: "#/settings/export" }, "View jobs"),
             ),
           );

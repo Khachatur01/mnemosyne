@@ -19,13 +19,13 @@ use serde_json::{Value, json};
 use crate::admin::{AdminAction, HistoryQueryParams};
 use crate::api_types::{
     AlterTableRequest, AnalyzeRequest, ArchiveRowQuery, AskRequest, AttachmentParams,
-    AttachmentUploadResponse, BriefingQuery, CaptureRequest, CommitChangeSetRequest,
-    ConverseRequest, CreateEntryRequest, CreateTableRequest, CreateTriggerRequest,
-    DeleteEntryQuery, EntityHistoryQuery, ExportOptions, IngestRequest, InsertRowRequest,
-    ListChangeSetsQuery, ListTablesQuery, ListTriggersQuery, MergeEntitiesRequest,
-    NotificationPreferenceUpdate, Patch, RejectChangeSetRequest, RemindersQueryParams,
-    ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest, SetReminderRequest, SnoozeRequest,
-    SnoozeTriggerFields, SnoozeTriggerRequest, UpcomingQuery, UpdateEntryRequest, UpdateRowRequest,
+    AttachmentUploadResponse, AttentionEventsQuery, BriefingQuery, CaptureBatchRequest,
+    CaptureJobsQuery, CaptureRequest, CommitChangeSetRequest, ConverseRequest, CreateEntryRequest,
+    CreateTableRequest, CreateTriggerRequest, DeleteEntryQuery, EntityHistoryQuery, ExportOptions,
+    InsertRowRequest, ListChangeSetsQuery, ListTablesQuery, ListTriggersQuery,
+    MergeEntitiesRequest, NotificationPreferenceUpdate, Patch, RejectChangeSetRequest,
+    ResolveChangeSetRequest, ResolveEntityQuery, SearchRequest, SnoozeTriggerFields,
+    SnoozeTriggerRequest, UpdateEntryRequest, UpdateRowRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
@@ -617,18 +617,18 @@ async fn handle_tool_call(
                 "content_base64": encoded,
             }))
         }
-        "ingest" => {
+        "capture_batch" => {
             let mut arguments = parsed.arguments;
             if let Some(fields) = arguments.as_object_mut() {
                 fields
                     .entry("source_kind")
                     .or_insert_with(|| Value::String("mcp".to_owned()));
             }
-            let request: IngestRequest = body("ingest", arguments)?;
-            let job = service.ingest(raw_token, request).await?;
-            Ok(serde_json::to_value(job).expect("serializable IngestJobView"))
+            let request: CaptureBatchRequest = body("capture_batch", arguments)?;
+            let job = service.capture_batch(raw_token, request).await?;
+            Ok(serde_json::to_value(job).expect("serializable CaptureJobView"))
         }
-        "ingest_file" | "transcribe" => {
+        "capture_file" | "transcribe" => {
             let name = parsed.name.as_str();
             let mut arguments = parsed.arguments;
             let fields = arguments.as_object_mut().ok_or_else(|| {
@@ -673,19 +673,19 @@ async fn handle_tool_call(
             fields
                 .entry("source_kind")
                 .or_insert_with(|| Value::String("mcp".to_owned()));
-            let params: crate::service::IngestFileParams = body(name, arguments)?;
+            let params: crate::service::CaptureFileParams = body(name, arguments)?;
             let upload = crate::service::FileUpload {
                 file_name: params.file_name.clone(),
                 media_type,
                 bytes: content,
             };
-            let response = service.ingest_file(raw_token, params, upload).await?;
+            let response = service.capture_file(raw_token, params, upload).await?;
             Ok(serde_json::to_value(response).expect("serializable file response"))
         }
-        "ingest_jobs" => {
-            let query: crate::api_types::IngestJobsQuery = body("ingest_jobs", parsed.arguments)?;
-            let jobs = service.ingest_jobs(raw_token, query).await?;
-            Ok(serde_json::to_value(jobs).expect("serializable IngestJobsResponse"))
+        "capture_jobs" => {
+            let query: CaptureJobsQuery = body("capture_jobs", parsed.arguments)?;
+            let jobs = service.capture_jobs(raw_token, query).await?;
+            Ok(serde_json::to_value(jobs).expect("serializable CaptureJobsResponse"))
         }
         "capture" => {
             let mut arguments = parsed.arguments;
@@ -783,19 +783,19 @@ async fn handle_tool_call(
                 .await?;
             Ok(serde_json::to_value(changeset).expect("serializable ChangeSet"))
         }
-        "ingest_job" | "cancel_ingest_job" => {
+        "capture_job" | "cancel_capture_job" | "retry_capture_job" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct JobArguments {
                 job_id: String,
             }
             let args: JobArguments = body(&parsed.name, parsed.arguments)?;
-            let job = if parsed.name == "ingest_job" {
-                service.ingest_job(raw_token, &args.job_id).await?
-            } else {
-                service.cancel_ingest_job(raw_token, &args.job_id).await?
+            let job = match parsed.name.as_str() {
+                "capture_job" => service.capture_job(raw_token, &args.job_id).await?,
+                "cancel_capture_job" => service.cancel_capture_job(raw_token, &args.job_id).await?,
+                _ => service.retry_capture_job(raw_token, &args.job_id).await?,
             };
-            Ok(serde_json::to_value(job).expect("serializable IngestJobView"))
+            Ok(serde_json::to_value(job).expect("serializable CaptureJobView"))
         }
         "graph" => {
             let options: GraphOptions = body("graph", parsed.arguments)?;
@@ -811,14 +811,14 @@ async fn handle_tool_call(
             let session = service.session(raw_token).await?;
             Ok(serde_json::to_value(session).expect("serializable SessionView"))
         }
-        "reminder_settings" => {
+        "notification_preferences" => {
             let changes_requested = parsed
                 .arguments
                 .as_object()
                 .is_some_and(|fields| !fields.is_empty());
             let view = if changes_requested {
                 let update: NotificationPreferenceUpdate =
-                    body("reminder_settings", parsed.arguments)?;
+                    body("notification_preferences", parsed.arguments)?;
                 service
                     .update_notification_preferences(raw_token, update)
                     .await?
@@ -827,62 +827,10 @@ async fn handle_tool_call(
             };
             Ok(serde_json::to_value(view).expect("serializable NotificationPreferenceView"))
         }
-        "list_reminders" => {
-            let args: RemindersQueryParams = body("list_reminders", parsed.arguments)?;
-            let response = service.list_reminders(raw_token, args).await?;
-            Ok(serde_json::to_value(response).expect("serializable ListRemindersResponse"))
-        }
-        "set_reminder" => {
-            let request: SetReminderRequest = body("set_reminder", parsed.arguments)?;
-            let view = service.set_reminder(raw_token, request).await?;
-            Ok(serde_json::to_value(view).expect("serializable SetReminderView"))
-        }
-        "upcoming_reminders" => {
-            let query: UpcomingQuery = body("upcoming_reminders", parsed.arguments)?;
-            let response = service.upcoming_reminders(raw_token, query).await?;
-            Ok(serde_json::to_value(response).expect("serializable UpcomingRemindersResponse"))
-        }
-        "cancel_reminder" | "finish_reminder" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct ReminderArguments {
-                reminder_id: String,
-            }
-            let args: ReminderArguments = body(&parsed.name, parsed.arguments)?;
-            let view = if parsed.name == "cancel_reminder" {
-                service
-                    .cancel_reminder(raw_token, &args.reminder_id)
-                    .await?
-            } else {
-                service
-                    .finish_reminder(raw_token, &args.reminder_id)
-                    .await?
-            };
-            Ok(serde_json::to_value(view).expect("serializable SetReminderView"))
-        }
-        "snooze_reminder" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct SnoozeArguments {
-                event_id: String,
-                #[serde(default, rename = "in")]
-                in_: Option<crate::api_types::WaitFor>,
-            }
-            let args: SnoozeArguments = body("snooze_reminder", parsed.arguments)?;
-            let view = service
-                .snooze_reminder(raw_token, &args.event_id, SnoozeRequest { in_: args.in_ })
-                .await?;
-            Ok(serde_json::to_value(view).expect("serializable SetReminderView"))
-        }
-        "reminder_done" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct DoneArguments {
-                event_id: String,
-            }
-            let args: DoneArguments = body("reminder_done", parsed.arguments)?;
-            let done_at = service.reminder_done(raw_token, &args.event_id).await?;
-            Ok(json!({ "event_id": args.event_id, "done_at": done_at }))
+        "list_attention_events" => {
+            let query: AttentionEventsQuery = body("list_attention_events", parsed.arguments)?;
+            let response = service.list_attention_events(raw_token, query).await?;
+            Ok(serde_json::to_value(response).expect("serializable ListAttentionEventsResponse"))
         }
         "create_trigger" => {
             let request: CreateTriggerRequest = body("create_trigger", parsed.arguments)?;
@@ -1365,8 +1313,8 @@ pub(crate) fn tool_definitions() -> Value {
             }
         }),
         json!({
-            "name": "ingest_jobs",
-            "description": "List ingest jobs, newest first.",
+            "name": "capture_jobs",
+            "description": "List capture jobs, newest first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1376,8 +1324,8 @@ pub(crate) fn tool_definitions() -> Value {
             }
         }),
         json!({
-            "name": "ingest_job",
-            "description": "Read one ingest job by `job_id`.",
+            "name": "capture_job",
+            "description": "Read one capture job by `job_id`.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "job_id": { "type": "string" } },
@@ -1385,8 +1333,8 @@ pub(crate) fn tool_definitions() -> Value {
             }
         }),
         json!({
-            "name": "cancel_ingest_job",
-            "description": "Cancel a queued ingest job.",
+            "name": "cancel_capture_job",
+            "description": "Cancel a queued capture job.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "job_id": { "type": "string" } },
@@ -1394,8 +1342,17 @@ pub(crate) fn tool_definitions() -> Value {
             }
         }),
         json!({
-            "name": "ingest",
-            "description": "Queue raw material for extraction.",
+            "name": "retry_capture_job",
+            "description": "Retry a failed or cancelled capture job, resuming from its completed parts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "job_id": { "type": "string" } },
+                "required": ["job_id"]
+            }
+        }),
+        json!({
+            "name": "capture_batch",
+            "description": "Queue raw material for multi-part background capture into ChangeSets.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1411,8 +1368,8 @@ pub(crate) fn tool_definitions() -> Value {
             }
         }),
         json!({
-            "name": "ingest_file",
-            "description": "Queue a file for extraction.",
+            "name": "capture_file",
+            "description": "Queue a file (.txt, .md, .json, .pdf, .docx, or audio) for background capture.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1475,12 +1432,12 @@ pub(crate) fn tool_definitions() -> Value {
         }),
         json!({
             "name": "whoami",
-            "description": "Check the token and what entry types and reminder channels the server offers.",
+            "description": "Check the token and what entry types and trigger availability the server offers.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
-            "name": "reminder_settings",
-            "description": "Read or update reminder delivery settings.",
+            "name": "notification_preferences",
+            "description": "Read or update notification delivery preferences.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1497,83 +1454,14 @@ pub(crate) fn tool_definitions() -> Value {
             }
         }),
         json!({
-            "name": "list_reminders",
-            "description": "List sent reminders, newest first.",
+            "name": "list_attention_events",
+            "description": "List recent fired attention events and their delivery attempts, newest first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
                     "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
                 }
-            }
-        }),
-        json!({
-            "name": "set_reminder",
-            "description": "Set a reminder (`in`, `at`, `cron`, or `due`).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "message": { "type": "string" },
-                    "in": { "type": "string" },
-                    "at": { "type": "string" },
-                    "cron": { "type": "string" },
-                    "due": { "type": "string", "format": "date" },
-                    "timezone": { "type": "string" },
-                    "link": { "type": "string" },
-                    "channels": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["message"]
-            }
-        }),
-        json!({
-            "name": "upcoming_reminders",
-            "description": "Upcoming reminders and open deadlines.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "link": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
-                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
-                }
-            }
-        }),
-        json!({
-            "name": "cancel_reminder",
-            "description": "Cancel a reminder by `reminder_id`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "reminder_id": { "type": "string" } },
-                "required": ["reminder_id"]
-            }
-        }),
-        json!({
-            "name": "finish_reminder",
-            "description": "Mark a reminder done for good by `reminder_id`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "reminder_id": { "type": "string" } },
-                "required": ["reminder_id"]
-            }
-        }),
-        json!({
-            "name": "snooze_reminder",
-            "description": "Snooze a sent reminder by `event_id`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "event_id": { "type": "string" },
-                    "in": { "type": "string" }
-                },
-                "required": ["event_id"]
-            }
-        }),
-        json!({
-            "name": "reminder_done",
-            "description": "Mark a sent reminder done by `event_id`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "event_id": { "type": "string" } },
-                "required": ["event_id"]
             }
         }),
         json!({
@@ -1724,7 +1612,7 @@ pub(crate) fn tool_definitions() -> Value {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["put_model_provider", "remove_model_provider", "route_task", "put_channel", "remove_channel", "set_reminder_schedule", "set_ingest_settings", "set_owner_names", "set_instructions", "put_entry_type", "remove_entry_type"]
+                        "enum": ["put_model_provider", "remove_model_provider", "route_task", "put_channel", "remove_channel", "update_triggers", "update_capture", "set_owner_names", "set_instructions", "put_entry_type", "remove_entry_type"]
                     }
                 },
                 "required": ["action"],

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use mnemosyne_server::{
-    MnemosyneService, ServiceOptions, build_router, run_ingest_worker, run_reminder_scheduler,
+    MnemosyneService, ServiceOptions, build_router, run_capture_worker, run_trigger_scheduler,
 };
 use tokio::net::TcpListener;
 
@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
         writes the owner token to `<state-dir>/admin.token`; every client uses it."
 )]
 struct ServerArgs {
-    /// Directory for all state: databases, the vault, master key.
+    /// Directory for all state: `memory.turso`, `config.turso`, `attachments/`, `raw/`, `master.key`, `admin.token`.
     #[arg(long, env = "MNEMOSYNE_STATE_DIR")]
     state_dir: PathBuf,
 
@@ -62,9 +62,8 @@ async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("first start: the owner token is in {}", path.display());
     }
     let service = Arc::new(service);
-    // Ingest runs in the background: one job at a time, oldest first.
-    tokio::spawn(run_ingest_worker(service.clone()));
-    tokio::spawn(run_reminder_scheduler(service.clone()));
+    tokio::spawn(run_capture_worker(service.clone()));
+    tokio::spawn(run_trigger_scheduler(service.clone()));
     let router = build_router(service);
 
     let listener = TcpListener::bind(args.listen).await?;

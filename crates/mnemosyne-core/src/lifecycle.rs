@@ -3,12 +3,10 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// Where an entry is in its life: `inbox → active → contested/stale → archived`.
+/// Where an entry is in its life: `active → contested/stale → archived`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LifecycleStatus {
-    /// Proposed by ingestion or an agent, waiting for review.
-    Inbox,
     /// Reviewed and trusted.
     Active,
     /// Contradicted by another claim; both are kept.
@@ -33,7 +31,6 @@ pub enum LifecycleError {
 impl LifecycleStatus {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Inbox => "inbox",
             Self::Active => "active",
             Self::Contested => "contested",
             Self::Stale => "stale",
@@ -46,9 +43,7 @@ impl LifecycleStatus {
         use LifecycleStatus::*;
         matches!(
             (self, target),
-            (Inbox, Active)
-                | (Inbox, Archived)
-                | (Active, Contested)
+            (Active, Contested)
                 | (Active, Stale)
                 | (Active, Archived)
                 | (Contested, Active)
@@ -82,7 +77,6 @@ impl FromStr for LifecycleStatus {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text {
-            "inbox" => Ok(Self::Inbox),
             "active" => Ok(Self::Active),
             "contested" => Ok(Self::Contested),
             "stale" => Ok(Self::Stale),
@@ -99,7 +93,6 @@ mod tests {
     #[test]
     fn status_round_trips_through_text() {
         for status in [
-            LifecycleStatus::Inbox,
             LifecycleStatus::Active,
             LifecycleStatus::Contested,
             LifecycleStatus::Stale,
@@ -110,14 +103,14 @@ mod tests {
     }
 
     #[test]
-    fn inbox_cannot_skip_review_to_stale() {
+    fn contested_can_return_to_active_or_archive() {
         assert!(
-            LifecycleStatus::Inbox
+            LifecycleStatus::Contested
                 .transition(LifecycleStatus::Stale)
                 .is_err()
         );
         assert_eq!(
-            LifecycleStatus::Inbox.transition(LifecycleStatus::Active),
+            LifecycleStatus::Contested.transition(LifecycleStatus::Active),
             Ok(LifecycleStatus::Active)
         );
     }
@@ -125,7 +118,7 @@ mod tests {
     #[test]
     fn archived_entries_can_only_be_restored_to_active() {
         assert!(LifecycleStatus::Archived.can_become(LifecycleStatus::Active));
-        assert!(!LifecycleStatus::Archived.can_become(LifecycleStatus::Inbox));
+        assert!(!LifecycleStatus::Archived.can_become(LifecycleStatus::Stale));
     }
 
     #[test]

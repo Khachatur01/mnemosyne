@@ -8,28 +8,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::NotifyError;
-use crate::model::{NotifyFuture, ReminderEvent};
+use crate::model::NotifyFuture;
 use crate::trigger::AttentionEvent;
 
 const MAX_ERROR_BODY_CHARS: usize = 500;
 
-/// One way of reaching people (log, webhook, later Telegram). A channel turns
-/// a channel-agnostic [`ReminderEvent`] or [`AttentionEvent`] into its own
-/// message.
+/// One way of reaching the owner (log, webhook). A channel delivers a
+/// channel-agnostic [`AttentionEvent`].
 pub trait DeliveryChannel: Send + Sync {
     fn name(&self) -> &str;
 
-    fn deliver<'a>(&'a self, event: &'a ReminderEvent) -> NotifyFuture<'a, ()>;
-
-    fn deliver_attention<'a>(&'a self, event: &'a AttentionEvent) -> NotifyFuture<'a, ()> {
-        Box::pin(async move {
-            let compat = event.to_compat_reminder_event();
-            self.deliver(&compat).await
-        })
-    }
+    fn deliver_attention<'a>(&'a self, event: &'a AttentionEvent) -> NotifyFuture<'a, ()>;
 }
 
-/// Writes each reminder as one line to standard error (the service journal).
+/// Writes each attention event as one line to standard error (the service journal).
 pub struct LogChannel {
     name: String,
 }
@@ -45,13 +37,6 @@ impl DeliveryChannel for LogChannel {
         &self.name
     }
 
-    fn deliver<'a>(&'a self, event: &'a ReminderEvent) -> NotifyFuture<'a, ()> {
-        Box::pin(async move {
-            eprintln!("reminder: {message}", message = event.message());
-            Ok(())
-        })
-    }
-
     fn deliver_attention<'a>(&'a self, event: &'a AttentionEvent) -> NotifyFuture<'a, ()> {
         Box::pin(async move {
             eprintln!("attention: {message}", message = event.message());
@@ -61,8 +46,8 @@ impl DeliveryChannel for LogChannel {
 }
 
 /// POSTs `{"event": ..., "message": ...}` as JSON to a fixed URL, for ntfy,
-/// Home Assistant, n8n and similar bridges. Any non-2xx answer is a failure
-/// and is retried on later scheduler ticks.
+/// Home Assistant, n8n, Telegram push, and similar bridges. Any non-2xx answer
+/// is a failure and is retried on later scheduler ticks.
 pub struct WebhookChannel {
     name: String,
     url: String,
@@ -102,9 +87,7 @@ impl WebhookChannel {
             message,
         }
     }
-}
 
-impl WebhookChannel {
     async fn post_payload<T: serde::Serialize + Sync>(
         &self,
         payload: &T,
@@ -134,16 +117,6 @@ impl DeliveryChannel for WebhookChannel {
         &self.name
     }
 
-    fn deliver<'a>(&'a self, event: &'a ReminderEvent) -> NotifyFuture<'a, ()> {
-        Box::pin(async move {
-            self.post_payload(&json!({
-                "event": event,
-                "message": event.message(),
-            }))
-            .await
-        })
-    }
-
     fn deliver_attention<'a>(&'a self, event: &'a AttentionEvent) -> NotifyFuture<'a, ()> {
         Box::pin(async move {
             self.post_payload(&json!({
@@ -155,10 +128,9 @@ impl DeliveryChannel for WebhookChannel {
     }
 }
 
-/// Keeps every delivered event in memory; can be told to fail. For tests.
+/// Keeps every delivered attention event in memory; can be told to fail. For tests.
 pub struct RecordingChannel {
     name: String,
-    delivered: Mutex<Vec<ReminderEvent>>,
     attention_delivered: Mutex<Vec<AttentionEvent>>,
     failures_left: Mutex<u32>,
 }
@@ -167,7 +139,6 @@ impl RecordingChannel {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            delivered: Mutex::new(Vec::new()),
             attention_delivered: Mutex::new(Vec::new()),
             failures_left: Mutex::new(0),
         }
@@ -176,13 +147,6 @@ impl RecordingChannel {
     /// Makes the next `count` deliveries fail.
     pub fn fail_next(&self, count: u32) {
         *self.failures_left.lock().expect("failures lock poisoned") = count;
-    }
-
-    pub fn delivered(&self) -> Vec<ReminderEvent> {
-        self.delivered
-            .lock()
-            .expect("delivered lock poisoned")
-            .clone()
     }
 
     pub fn attention_delivered(&self) -> Vec<AttentionEvent> {
@@ -196,26 +160,6 @@ impl RecordingChannel {
 impl DeliveryChannel for RecordingChannel {
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn deliver<'a>(&'a self, event: &'a ReminderEvent) -> NotifyFuture<'a, ()> {
-        Box::pin(async move {
-            {
-                let mut failures_left = self.failures_left.lock().expect("failures lock poisoned");
-                if *failures_left > 0 {
-                    *failures_left -= 1;
-                    return Err(NotifyError::Delivery {
-                        channel: self.name.clone(),
-                        message: "scripted failure".to_owned(),
-                    });
-                }
-            }
-            self.delivered
-                .lock()
-                .expect("delivered lock poisoned")
-                .push(event.clone());
-            Ok(())
-        })
     }
 
     fn deliver_attention<'a>(&'a self, event: &'a AttentionEvent) -> NotifyFuture<'a, ()> {

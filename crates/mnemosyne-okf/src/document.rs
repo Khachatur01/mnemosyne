@@ -205,7 +205,7 @@ Send it to [[people/sam]].\n";
             (
                 "[a-z][a-z0-9_-]{0,20}",
                 proptest::option::of("[^\0]{1,60}"),
-                proptest::option::of("(inbox|active|contested|stale|archived)"),
+                proptest::option::of("(active|contested|stale|archived)"),
                 proptest::option::of(arbitrary_date()),
                 proptest::collection::vec("[^\0\r\n]{1,40}", 0..4),
                 proptest::option::of("[a-z0-9_@.-]{1,30}"),

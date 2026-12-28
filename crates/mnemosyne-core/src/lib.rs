@@ -22,8 +22,8 @@ pub use checked::{
 };
 pub use claim::{ClaimAttribution, UnknownClaimAttribution};
 pub use entry_types::{
-    EntryType, EntryTypeCatalog, EntryTypeDefinition, RESERVED_TYPE_NAMES, StoredEntryType,
-    TrackedFieldSpec, seed_types,
+    EntryType, EntryTypeCatalog, EntryTypeDefinition, RESERVED_TYPE_NAMES, TrackedFieldSpec,
+    seed_types,
 };
 pub use lifecycle::{LifecycleError, LifecycleStatus};
 pub use trigger::{

@@ -1,6 +1,5 @@
-//! Model router: maps each route (chat and embeddings) to configured
-//! providers and models, plus the prompts and answer contracts the ingestion
-//! pipeline uses.
+//! Model router: maps each explicit route to configured providers and models,
+//! plus the shared prompts and answer contracts for capture, planning, and synthesis.
 //!
 //! Providers sit behind adapters (see [`Adapter`]); the rest of the service
 //! uses only generic concepts. This build has adapters for any
@@ -27,9 +26,7 @@ pub use adapter::{
     check_provider, check_route, find_adapter,
 };
 pub use anthropic::{AnthropicChatModel, DEFAULT_ANTHROPIC_BASE_URL};
-pub use config::{
-    AdapterId, LlmConfig, ModelTarget, ProviderConfig, ReasoningEffort, TaskRoute, TaskRoutes,
-};
+pub use config::{AdapterId, LlmConfig, ModelTarget, ProviderConfig, ReasoningEffort, TaskRoutes};
 pub use error::LlmError;
 pub use hashing::{DEFAULT_HASHING_DIMENSIONS, HashingEmbedder};
 pub use http::CONNECT_TIMEOUT_SECONDS;
@@ -44,4 +41,4 @@ pub use openai_compatible::{
 pub use router::{
     FallbackChatModel, FallbackEmbeddingModel, FallbackTranscriptionModel, ModelRouter,
 };
-pub use scripted::{ScriptedChatModel, ScriptedReaderAndJudge, ScriptedTranscriber};
+pub use scripted::{ScriptedChatModel, ScriptedTranscriber};

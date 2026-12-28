@@ -14,7 +14,7 @@ Examples use a standalone server at `http://127.0.0.1:8080` and web UI at `http:
 6. [Relational tables & attachments](#6-relational-tables--attachments)
 7. [Capturing & reviewing ChangeSets](#7-capturing--reviewing-changesets)
 8. [Searching, dossiers & asking](#8-searching-dossiers--asking)
-9. [Unified triggers, briefings & reminders](#9-unified-triggers-briefings--reminders)
+9. [Unified triggers, briefings & notifications](#9-unified-triggers-briefings--notifications)
 10. [Exporting (Obsidian / CSV / JSON)](#10-exporting-obsidian--csv--json)
 11. [Connecting AI agents (MCP)](#11-connecting-ai-agents-mcp)
 12. [Configuration](#12-configuration)
@@ -28,7 +28,7 @@ Examples use a standalone server at `http://127.0.0.1:8080` and web UI at `http:
 
 **One owner.** The service belongs to one person, its owner. There are no other users, roles, or permissions: every client (the web UI, the CLI, AI agents, the Telegram bot) uses the same **owner token**, a secret string the server writes to `admin.token` in its state directory. Whoever holds the token may do everything; a request without it gets `401`. Give it only to programs you trust with all of your world model.
 
-**Single canonical state directory (`<state-dir>`).** All canonical knowledge, relational tables, `ChangeSet`s, and triggers live in one Turso SQLite ACID database: `<state-dir>/memory.turso`. Uploaded binary files live content-addressed in `<state-dir>/attachments/`, raw capture/ingest payloads in `<state-dir>/raw/`, and encrypted configuration in `<state-dir>/config.turso` + `master.key`. There is no git repository (`vault/`) and no separate disposable index database.
+**Single canonical state directory (`<state-dir>`).** All canonical knowledge, relational tables, `ChangeSet`s, `capture_jobs`, and triggers live in one Turso SQLite ACID database: `<state-dir>/memory.turso`. Uploaded binary files live content-addressed in `<state-dir>/attachments/`, raw capture payloads in `<state-dir>/raw/`, and encrypted configuration in `<state-dir>/config.turso` + `master.key`. There is no git repository (`vault/`) and no separate `jobs.turso`, `notify.turso`, or index database.
 
 **Entities vs. knowledge notes.**
 - **Entities (`is_entity: true`, `ent_<26-char-ulid>`):** People, organizations, projects, places, and assets that persist over time. Entities support **aliases** (`entity_aliases`), **disambiguation** (`resolve`), **atomic merges** (`merge`), and **auto-versioned temporal field history** (`entity_field_history` for tracked fields such as `phone`, `email`, `role`, `address`).
@@ -57,7 +57,7 @@ The module runs `mnemosyne` (server) and optionally `mnemosyne-web` (web UI) and
 
 ```bash
 systemctl status mnemosyne mnemosyne-web mnemosyne-telegram
-journalctl -u mnemosyne -f              # server log, including reminders/attention sent to log channels
+journalctl -u mnemosyne -f              # server log, including attention events sent to log channels
 ```
 
 On first start the server initializes `<state-dir>/memory.turso`, `config.turso`, `master.key`, and writes the owner token to `/var/lib/mnemosyne/admin.token` (readable by the `mnemosyne` group):
@@ -87,10 +87,10 @@ Open the web UI, sign in with the owner token, and go to **Settings**:
    - `analyze` for synthesizing presets in `POST /v1/analyze`.
    - `agent` for the tool-calling Assistant (`POST /v1/converse`, Telegram bot).
    - `vision` for visual/image tasks.
-   - `transcribe` for audio/voice transcription (`POST /v1/transcribe`, audio `ingest_file`).
+   - `transcribe` for audio/voice transcription (`POST /v1/transcribe`, audio `capture_file`).
    - `embed` for vector embeddings (search and indexing; skipped for sensitive items if no `allow_sensitive` embedder is listed).
-2. **General & History → Owner Names.** Set the names you go by in notes and transcripts so capture/ingest attributes your statements as `stated-by-owner`.
-3. **Notifications → Add Channel.** Add a `log` channel (e.g. `journal`) or a `webhook` channel, and configure reminder/trigger tick intervals.
+2. **General & History → Owner Names.** Set the names you go by in notes and transcripts so capture attributes your statements as `stated-by-owner`.
+3. **Triggers & Notifications → Add Channel.** Add a `log` channel (e.g. `journal`) or a `webhook` channel, and configure trigger tick intervals.
 4. Optionally connect AI agents ([MCP](#11-connecting-ai-agents-mcp)) and the [Telegram bot](#telegram-bot).
 
 Every settings change takes effect immediately without a restart.
@@ -105,9 +105,9 @@ Sign in with the owner token (`admin.token`). Tick **Keep me signed in on this d
 |---|---|
 | **Today** | Quick Capture hero card (text, drag-and-drop receipts/files, voice audio transcription, and `Sensitive` lock toggle) with inline 3-state `ChangeSet` results (`applied` 1-click Undo, `needs_clarification` buttons, `pending_review` Confirm/Discard), auto-hidden review queue, and **Today / This Week / By Context** briefings with guided `+ New Trigger` modal |
 | **Ask** | Unified segmented workspace: **Ask** (natural-language Q&A with clickable `[entry:...]` and `[row:...]` citations + collapsible retrieval proof), **Analyze** (guided presets for 1:1 Entity Brief, Budget vs Actual, and Self-Patterns), and **Chat** (multi-turn tool-calling assistant) |
-| **Knowledge** | Instant search + type filter pills + **List \| Graph** toggle + `+ New` entry/entity modal; opening any entry shows a two-column **Entity Dossier / Note** view with Markdown, related table slices, context reminders, profile fields, aliases, temporal field history, backlinks, local graph, Edit, Merge, and Archive / Hard Forget |
+| **Knowledge** | Instant search + type filter pills + **List \| Graph** toggle + `+ New` entry/entity modal; opening any entry shows a two-column **Entity Dossier / Note** view with Markdown, related table slices, context triggers, profile fields, aliases, temporal field history, backlinks, local graph, Edit, Merge, and Archive / Hard Forget |
 | **Tables** | Table sidebar with row counts, `Sensitive` lock, and `auto` badge; visual **+ New Table** column builder (all 12 column types); clean spreadsheet grid with filter, column sort, clickable resolved entity chips, tabular money formatting, attachment preview/download, numeric totals footer, CSV export, row editor modal, and schema manager |
-| **Settings** | Five sub-tabs: **Models & Routes** (`allow_sensitive` providers + 8 explicit ordered routes with live model fetch), **Notifications** (owner prefs, channels, scheduler timing), **Entry Types** (`identifiable` & `tracked_fields`), **Export & Jobs** (Obsidian `.tar`/`.json`, JSON backup, bulk file ingest, job queue), and **General & History** (owner names, custom instructions, config revision log) |
+| **Settings** | Five sub-tabs: **Models & Routes** (`allow_sensitive` providers + 8 explicit ordered routes with live model fetch), **Triggers & Notifications** (owner prefs, channels, scheduler timing, attention events), **Entry Types** (`identifiable` & `tracked_fields`), **Export & Capture Jobs** (Obsidian `.tar`/`.json`, JSON backup, bulk file capture, capture job queue), and **General & History** (owner names, custom instructions, capture settings, config revision log) |
 
 The web UI sets a strict Content Security Policy (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'`) and renders all untrusted text and Markdown exclusively via DOM text nodes with zero `innerHTML` or `outerHTML` assignments.
 
@@ -221,9 +221,9 @@ mnemosyne-cli attach get <sha256> -o out.jpg
 
 > **Passive connectors** (e.g. `bank-sms`, `google-calendar`, `git-hook`, `wearable-voice`, `das-iot`) always stage in `pending_review` or `needs_clarification`. See [`docs/connectors.md`](connectors.md).
 
-### Background file/audio ingest (`/v1/ingest`)
+### Background batch & file capture (`/v1/capture/batch`, `/v1/capture/file`)
 
-For bulk multi-part documents or audio/PDF/DOCX files (max 25 MiB), `mnemosyne-cli ingest`, `ingest-file`, and `transcribe` run through the background `jobs.turso` worker:
+For bulk multi-part documents or audio/PDF/DOCX files (max 25 MiB), `mnemosyne-cli capture-batch`, `capture-file`, and `transcribe` run through the background `capture_jobs` worker backed by `memory.turso`:
 
 | Input | Handling |
 |---|---|
@@ -252,7 +252,7 @@ For bulk multi-part documents or audio/PDF/DOCX files (max 25 MiB), `mnemosyne-c
 
 ---
 
-## 9. Unified triggers, briefings & reminders
+## 9. Unified triggers, briefings & notifications
 
 ### Unified triggers (`memory.turso`)
 
@@ -266,9 +266,9 @@ Create triggers via `POST /v1/triggers` (`mnemosyne-cli trigger create`) or insi
 | `data_date_relative` | Linked to `(table, row_id, date_column)` with `offset_days` and `deliver_at_local`; **atomically recomputes `next_eval_at`** inside the same SQLite transaction whenever that row is updated | `push` |
 | `data_threshold` | Evaluates a scalar `QuerySpec` against `operator` (`gt`, `gte`, `lt`, `lte`, `eq`) and `threshold` with `cooldown_hours` | `push` |
 | `drift` | Flags when an entity has no updates/table activity for `max_silence_days` | `push` |
-| `context` | Attaches a note/reminder to an entity/project/place/tag (`pull_only`; never pushes) | `pull_only` |
+| `context` | Attaches a note/trigger to an entity/project/place/tag (`pull_only`; never pushes) | `pull_only` |
 
-Delivery modes: `push` (immediate `AttentionEvent`), `digest` (batched), or `pull_only` (briefings only). Manage triggers with `mnemosyne-cli trigger {list,get,done,snooze,dismiss}`.
+Delivery modes: `push` (immediate `AttentionEvent`), `digest` (batched), or `pull_only` (briefings only). Manage triggers with `mnemosyne-cli trigger {list,get,done,snooze,dismiss}`, notification preferences with `mnemosyne-cli notify {show,set}`, and recent fired events with `mnemosyne-cli attention`.
 
 ### Briefings
 
@@ -279,18 +279,14 @@ mnemosyne-cli brief --scope today
 mnemosyne-cli brief --scope context --entity ent_01J...
 ```
 
-### Legacy reminders (`/v1/reminders`)
-
-The scheduler continues to run legacy `notify.turso` reminders (`mnemosyne-cli remind`, `upcoming`, `finish`, `cancel-reminder`, `reminders`, `snooze`, `done`, `notify show/set`) on the same tick alongside unified triggers (`run_trigger_tick`).
-
 ### Telegram bot
 
 `mnemosyne-telegram` runs as an optional standalone service with its own state directory (`/var/lib/mnemosyne-telegram`), web setup page (`http://127.0.0.1:8082/`), and sealed secrets:
 
 1. Sign in with the server's `admin.token`, set the `@BotFather` token, and generate a one-time pairing code (`/link CODE`).
-2. Plain messages talk to the assistant (`agent` route or the bot's own configured model); voice messages and files are forwarded to Mnemosyne.
+2. Plain messages talk to the assistant (`agent` route or the bot's own configured model); voice messages, photos, and files are forwarded to Mnemosyne (`/v1/capture` and `/v1/capture/file`).
 3. `/capture TEXT` calls `POST /v1/capture` and renders interactive inline buttons for all 3 `ChangeSet` states (1-click **Revert/Undo** when `applied`, inline clarification buttons when `needs_clarification`, **Commit** / **Reject** when `pending_review`).
-4. Pushed `AttentionEvent`s and reminders arrive at `POST /reminders` (authenticated with the shared push secret) with **Done** and **Snooze** buttons.
+4. Pushed `AttentionEvent`s arrive at `POST /attention` (authenticated with the shared push secret) with **Done** and **Snooze** buttons; use `/changesets`, `/triggers`, and `/brief` anytime.
 
 ---
 
@@ -320,10 +316,9 @@ Every REST operation (except `/healthz`) has a matching MCP tool enforced by `cr
 
 - **Entries & Entities:** `create_entry`, `get_entry`, `update_entry`, `delete_entry`, `resolve_entity`, `merge_entities`, `entity_history`, `entity_dossier`, `search`, `graph`
 - **Tables & Attachments:** `list_tables`, `create_table`, `get_table`, `alter_table`, `archive_table`, `insert_row`, `get_row`, `update_row`, `archive_row`, `query_tables`, `put_attachment`, `get_attachment`
-- **Capture & ChangeSets:** `capture`, `list_changesets`, `get_changeset`, `resolve_changeset`, `commit_changeset`, `reject_changeset`, `revert_changeset`
-- **Triggers, Briefing & Q&A:** `list_triggers`, `create_trigger`, `get_trigger`, `done_trigger`, `snooze_trigger`, `dismiss_trigger`, `get_briefing`, `ask_world`, `analyze_world`, `converse`
+- **Capture & ChangeSets:** `capture`, `capture_batch`, `capture_file`, `transcribe`, `capture_jobs`, `capture_job`, `cancel_capture_job`, `retry_capture_job`, `list_changesets`, `get_changeset`, `resolve_changeset`, `commit_changeset`, `reject_changeset`, `revert_changeset`
+- **Triggers, Briefing & Q&A:** `list_triggers`, `create_trigger`, `get_trigger`, `done_trigger`, `snooze_trigger`, `dismiss_trigger`, `get_briefing`, `notification_preferences`, `list_attention_events`, `ask_world`, `analyze_world`, `converse`
 - **Export:** `export_obsidian`, `export_json`
-- **Ingest & Reminders:** `ingest`, `ingest_file`, `transcribe`, `ingest_jobs`, `ingest_job`, `cancel_ingest_job`, `reminder_settings`, `list_reminders`, `set_reminder`, `upcoming_reminders`, `cancel_reminder`, `finish_reminder`, `snooze_reminder`, `reminder_done`
 - **Session & Admin:** `whoami`, `admin_overview`, `administer`, `admin_history`, `provider_models`
 
 ---
@@ -341,10 +336,10 @@ Configuration lives in `<state-dir>/config.turso` (with API keys and webhook tok
 | `route_task` | Assign ordered `targets` for `capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, or `embed` (empty `targets` clears the route) |
 | `put_channel` | Add/update a `log` or `webhook` (`url`, `timeout_seconds`, `bearer_token`) channel |
 | `remove_channel` | Remove a delivery channel |
-| `set_reminder_schedule` | Set `tick_seconds`, `max_attempts`, `max_delivery_age_hours` |
-| `set_ingest_settings` | Set `max_part_chars`, `max_parts`, `max_source_bytes`, `duplicate_similarity`, `related_similarity`, `max_neighbors`, `min_confidence` |
+| `update_triggers` | Set `tick_seconds`, `max_attempts`, `max_delivery_age_hours` |
+| `update_capture` | Set `max_part_chars`, `max_parts`, `max_source_bytes`, `duplicate_similarity`, `related_similarity`, `max_neighbors`, `min_confidence` |
 | `set_owner_names` | Set names identifying the owner in sources |
-| `set_instructions` | Set custom `assistant` or `extraction` prompt instructions (max 8000 chars) |
+| `set_instructions` | Set custom `assistant` or `capture` prompt instructions (max 8000 chars) |
 | `put_entry_type` | Add/update an entry type (`name`, `folder`, `description`, `extractable`, `identifiable`, `tracked_fields`) |
 | `remove_entry_type` | Remove an entry type (cannot remove the last one) |
 
@@ -356,13 +351,11 @@ Configuration lives in `<state-dir>/config.turso` (with API keys and webhook tok
 
 | Path | Contents | Back up? |
 |---|---|---|
-| `memory.turso` | Canonical world model DB (entries, tables, search, changesets, triggers) | Yes |
+| `memory.turso` | Canonical world model DB (entries, tables, search, changesets, capture jobs, triggers, attention events) | Yes |
 | `config.turso` | Configuration revisions and encrypted secrets | Yes |
 | `master.key` | Key for stored secrets (mode 0600) | Yes, keep private |
 | `attachments/` | Uploaded binary attachments | Yes |
 | `raw/` | Immutable archived raw sources | Yes |
-| `notify.turso` | Legacy reminder state & delivery log | Yes |
-| `jobs.turso` | Background ingest job queue | Yes, to keep queued jobs |
 | `admin.token` | Owner token (mode 0640) | Optional (`reset-admin-token` regenerates) |
 
 To back up cleanly, stop the service, archive `<state-dir>`, and start it again (or use `mnemosyne-cli export json` / `export obsidian` for portable snapshots while online):
@@ -393,8 +386,8 @@ cat /var/lib/mnemosyne/admin.token
 | "Not available on this server: no model is routed for task `…`" | Configure at least one target for that explicit task in **Admin → Models** (there are no cross-route fallbacks) |
 | HTTP 409 on `changeset revert` | An entry or row touched by the `ChangeSet` was modified after commit; inspect and edit manually instead |
 | HTTP 409 on admin change | Another change committed first; reload and retry |
-| "contains what looks like a … key; remove it" | Capture/ingest detected an API key or private key and refused to store it |
-| No pushed triggers/reminders | Ensure a channel (`log` or `webhook`) is configured in **Admin → Reminders**, the trigger's `delivery_mode` is `push` or `digest` (not `pull_only`), and check `journalctl -u mnemosyne` |
+| "contains what looks like a … key; remove it" | Capture detected an API key or private key and refused to store it |
+| No pushed triggers | Ensure a channel (`log` or `webhook`) is configured in **Settings → Triggers & Notifications**, the trigger's `delivery_mode` is `push` or `digest` (not `pull_only`), and check `journalctl -u mnemosyne` |
 
 ---
 
@@ -420,8 +413,8 @@ cat /var/lib/mnemosyne/admin.token
 | `export json <file\|-> [--include-archived]` | Export canonical JSON v2 snapshot |
 | `graph [--include-archived]` | Knowledge graph nodes & edges |
 | `chat [message...]` | Interactive assistant (`POST /v1/converse`, `agent` route) |
-| `ingest`, `ingest-file`, `transcribe [--sensitive]`, `ingest-jobs`, `ingest-job`, `cancel-ingest` | Background ingest queue and audio transcription (`transcribe` route) |
-| `remind`, `upcoming`, `finish`, `cancel-reminder`, `reminders`, `snooze`, `done`, `notify {show,set}` | Legacy reminder management & notification preferences |
+| `capture-batch`, `capture-file`, `transcribe [--sensitive]`, `capture-jobs`, `capture-job`, `capture-cancel`, `capture-retry` | Background capture queue and audio transcription (`transcribe` route) |
+| `notify {show,set}`, `attention` | Notification preferences and recent attention events |
 | `admin {show,apply,models,history}` | Live server configuration |
 
 ### NixOS options (`deploy/mnemosyne.nix`)
@@ -442,5 +435,5 @@ cat /var/lib/mnemosyne/admin.token
 | `services.mnemosyne.telegram.listenAddress` | `"127.0.0.1:8082"` | Bot setup page & push receiver address |
 | `services.mnemosyne.telegram.upstream` | `config.services.mnemosyne.url` | Upstream server URL |
 | `services.mnemosyne.telegram.botTokenFile` | `null` | Optional initial Telegram bot token file |
-| `services.mnemosyne.telegram.pushSecretFile` | `null` | Optional initial reminder push secret file |
+| `services.mnemosyne.telegram.pushSecretFile` | `null` | Optional initial attention push secret file |
 | `services.mnemosyne.telegram.telegramApiUrl` | `"https://api.telegram.org"` | Telegram Bot API base URL |

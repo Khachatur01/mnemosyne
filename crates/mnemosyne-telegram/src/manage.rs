@@ -1,5 +1,5 @@
 //! The bot's own API and page: its Telegram token, pairing chats, the
-//! conversation settings, and pointing the service's reminders here. It
+//! conversation settings, and pointing the service's attention events here. It
 //! answers to the Mnemosyne owner token, checked against the service; the
 //! first sign-in also gives the bot that token to reach the service with,
 //! and signing in with a new one (after the owner token was replaced)
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::TelegramError;
-use mnemosyne_llm::{ChatRequest, TaskRoute};
+use mnemosyne_llm::{ChatRequest, ModelTarget};
 
 use crate::bot::{Bot, SetTokenError};
 use crate::model::{ModelError, ModelView, ProviderRequest};
@@ -29,7 +29,7 @@ const BOT_JS: &str = include_str!("../assets/bot.js");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
 img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
-/// The service's webhook channel that brings reminders here.
+/// The service's webhook channel that brings attention events here.
 const CHANNEL_NAME: &str = "telegram";
 
 struct Manage {
@@ -58,7 +58,7 @@ pub fn manage_router(bot: Arc<Bot>, push_url: String) -> Router {
         .route("/api/v1/chats/{chat_id}", delete(unlink_chat))
         .route("/api/v1/pairing-codes", post(new_pairing_code))
         .route("/api/v1/settings", get(settings).put(set_settings))
-        .route("/api/v1/reminders/connect", post(connect_reminders))
+        .route("/api/v1/attention/connect", post(connect_attention))
         .route("/api/v1/model", get(model))
         .route(
             "/api/v1/model/providers/{name}",
@@ -176,7 +176,7 @@ struct StatusView {
     server: ServerStatus,
     telegram: TelegramStatus,
     linked_chats: usize,
-    reminders: RemindersStatus,
+    attention: AttentionStatus,
     assistant: AssistantStatus,
 }
 
@@ -202,7 +202,7 @@ struct TelegramStatus {
 }
 
 #[derive(Serialize)]
-struct RemindersStatus {
+struct AttentionStatus {
     push_url: String,
 }
 
@@ -229,7 +229,7 @@ async fn status_view(manage: &Manage) -> Result<StatusView, ApiError> {
             error: bot.last_poll_error(),
         },
         linked_chats: bot.state().linked_chats().len(),
-        reminders: RemindersStatus {
+        attention: AttentionStatus {
             push_url: manage.push_url.clone(),
         },
         assistant: match bot.own_model() {
@@ -367,9 +367,9 @@ async fn set_settings(
     Ok(Json(settings))
 }
 
-/// Has the service send reminders here: a webhook channel named
-/// `telegram` with the bot's push secret, among the reminder channels.
-async fn connect_reminders(
+/// Has the service send attention events here: a webhook channel named
+/// `telegram` with the bot's push secret, among the notification channels.
+async fn connect_attention(
     State(manage): State<Arc<Manage>>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -464,7 +464,7 @@ async fn provider_models(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoutesRequest {
-    routes: Vec<TaskRoute>,
+    routes: Vec<ModelTarget>,
 }
 
 async fn set_routes(

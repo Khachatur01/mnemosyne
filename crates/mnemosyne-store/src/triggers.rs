@@ -414,6 +414,30 @@ impl MemoryStore {
         Ok((trigger, events))
     }
 
+    pub async fn list_attention_events(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AttentionEventRecord>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT event_json FROM attention_events
+                 ORDER BY created_at DESC, event_id DESC
+                 LIMIT ?1",
+                [Value::Integer(limit as i64)],
+            )
+            .await?;
+        let mut events: Vec<AttentionEvent> = Vec::new();
+        while let Some(row) = rows.next().await? {
+            events.push(serde_json::from_str(&row.get::<String>(0)?)?);
+        }
+        drop(rows);
+        Self::attach_delivery_attempts_locked(&connection, events).await
+    }
+
     pub async fn list_triggers(&self, filter: &TriggerFilter) -> Result<Vec<Trigger>, StoreError> {
         if filter.limit == 0 {
             return Ok(Vec::new());
@@ -1499,7 +1523,13 @@ impl MemoryStore {
             events.push(serde_json::from_str(&row.get::<String>(0)?)?);
         }
         drop(rows);
+        Self::attach_delivery_attempts_locked(connection, events).await
+    }
 
+    async fn attach_delivery_attempts_locked(
+        connection: &Connection,
+        events: Vec<AttentionEvent>,
+    ) -> Result<Vec<AttentionEventRecord>, StoreError> {
         let mut records = Vec::with_capacity(events.len());
         for event in events {
             let mut attempt_rows = connection

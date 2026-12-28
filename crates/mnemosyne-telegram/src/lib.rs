@@ -4,7 +4,7 @@
 //! UI, acting with the owner token it is given when the owner signs in on
 //! its page. It has its own API and page (see [`manage`]) for its Telegram
 //! token, pairing chats with one-time codes, and conversation settings; the
-//! service knows nothing about chats. The service sends reminders to it
+//! service knows nothing about chats. The service sends attention events to it
 //! through an ordinary webhook channel, and the bot passes each one to every
 //! paired chat.
 

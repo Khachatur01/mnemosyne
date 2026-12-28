@@ -6,7 +6,7 @@ members = [
   "crates/mnemosyne-okf",
   "crates/mnemosyne-store",
   "crates/mnemosyne-llm",
-  "crates/mnemosyne-ingest",
+  "crates/mnemosyne-capture",
   "crates/mnemosyne-notify",
   "crates/mnemosyne-server",
   "crates/mnemosyne-cli",
@@ -49,7 +49,7 @@ mnemosyne-config = { path = "crates/mnemosyne-config" }
 mnemosyne-okf = { path = "crates/mnemosyne-okf" }
 mnemosyne-store = { path = "crates/mnemosyne-store" }
 mnemosyne-llm = { path = "crates/mnemosyne-llm" }
-mnemosyne-ingest = { path = "crates/mnemosyne-ingest" }
+mnemosyne-capture = { path = "crates/mnemosyne-capture" }
 mnemosyne-notify = { path = "crates/mnemosyne-notify" }
 mnemosyne-server = { path = "crates/mnemosyne-server" }
 mnemosyne-cli = { path = "crates/mnemosyne-cli" }

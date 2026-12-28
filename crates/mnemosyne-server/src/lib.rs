@@ -1,5 +1,5 @@
 //! HTTP gateway for the memory service: REST API and
-//! Model Context Protocol (MCP) Streamable HTTP endpoint, plus the reminder
+//! Model Context Protocol (MCP) Streamable HTTP endpoint, plus the trigger
 //! scheduler.
 
 pub mod admin;
@@ -25,13 +25,13 @@ pub use admin::{AdminAction, AdminOutcome, AdminOverview, ProviderModels, Secret
 pub use config::ServerConfig;
 pub use error::ServerError;
 pub use paging::{PageInfo, PageOffset, PageSize};
-pub use scheduler::run_reminder_scheduler;
+pub use scheduler::run_trigger_scheduler;
 pub use service::{
-    FileUpload, IngestFileParams, IngestFileResponse, MAX_FILE_BYTES, MnemosyneService,
-    ReminderTickReport, ServiceOptions, TranscribeParams, TranscribeResponse, TriggerTickReport,
-    is_sensitive_data_present, run_ingest_worker,
+    CaptureFileParams, CaptureFileResponse, FileUpload, MAX_FILE_BYTES, MnemosyneService,
+    ServiceOptions, TranscribeParams, TranscribeResponse, TriggerTickReport,
+    is_sensitive_data_present, run_capture_worker,
 };
-pub use settings::{ReminderSettings, ServiceSettings, StatePaths};
+pub use settings::{ServiceSettings, StatePaths, TriggerSettings};
 
 pub fn build_router(service: Arc<MnemosyneService>) -> Router {
     Router::new()

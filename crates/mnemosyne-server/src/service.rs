@@ -3,24 +3,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use mnemosyne_capture::{CaptureJobStore, CapturePipeline};
 use mnemosyne_config::{
     ConfigChange, ConfigStore, MasterKey, Revision, SecretChange, StoredConfiguration,
 };
 use mnemosyne_core::EntryTypeCatalog;
-use mnemosyne_ingest::{CapturePipeline, IngestPipeline, TursoJobQueue};
 use mnemosyne_llm::{EmbeddingModel, ModelRouter};
-use mnemosyne_notify::{
-    Deadline, DeliveryChannel, DeliveryReport, DeliverySettings, ManualReminderState,
-    NotificationPreference, NotifyStorage, PreferenceSource, TursoNotifyStore, deliver_pending,
-    manual_event, next_delivery_time, plan_reminder,
-};
+use mnemosyne_notify::DeliveryChannel;
 use mnemosyne_store::{AttachmentStore, MemoryStore, RawArchive, SearchQuery};
 
-use crate::api_types::{
-    DEFAULT_PAGE_SIZE, ListRemindersResponse, NotificationPreferenceUpdate,
-    NotificationPreferenceView, PreferenceOrigin, RemindersQueryParams, SearchHitView,
-    SearchRequest, SearchResponse, SessionView,
-};
+use crate::api_types::{SearchHitView, SearchRequest, SearchResponse, SessionView};
 use crate::auth::OwnerToken;
 use crate::config::ServerConfig;
 use crate::error::ServerError;
@@ -30,28 +22,29 @@ use crate::settings::{ServiceSettings, StatePaths};
 mod analyze;
 pub use analyze::is_sensitive_data_present;
 mod capture;
+mod capture_jobs;
+pub use capture_jobs::run_capture_worker;
 mod converse;
 mod entries;
 mod export;
 mod files;
-mod ingest_jobs;
 pub use files::{
-    FileUpload, IngestFileParams, IngestFileResponse, MAX_FILE_BYTES, TranscribeParams,
+    CaptureFileParams, CaptureFileResponse, FileUpload, MAX_FILE_BYTES, TranscribeParams,
     TranscribeResponse,
 };
-pub use ingest_jobs::run_ingest_worker;
-mod reminders;
 mod tables;
 mod triggers;
 pub use triggers::TriggerTickReport;
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
-const REMINDER_HISTORY_DAYS: i64 = 90;
 
 pub(crate) const OWNER: &str = "owner";
 pub(crate) const SYSTEM_ACTOR: &str = "system";
 
-fn earliest(left: Option<DateTime<Utc>>, right: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+pub(crate) fn earliest(
+    left: Option<DateTime<Utc>>,
+    right: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
     match (left, right) {
         (Some(left), Some(right)) => Some(left.min(right)),
         (time, None) | (None, time) => time,
@@ -92,30 +85,15 @@ pub struct MnemosyneService {
     pub(crate) attachments: Arc<AttachmentStore>,
     owner_token: OwnerToken,
     pub(crate) config_store: ConfigStore,
-    pub(crate) pipeline: IngestPipeline,
     pub(crate) capture_pipeline: CapturePipeline,
-    pub(crate) notify_store: Option<Arc<dyn NotifyStorage>>,
     router_override: Option<ModelRouter>,
     channel_overrides: BTreeMap<String, Arc<dyn DeliveryChannel>>,
     runtime: std::sync::RwLock<Arc<Runtime>>,
     reconfigure_lock: tokio::sync::Mutex<()>,
-    pub(crate) reminder_changes: tokio::sync::Notify,
-    pub(crate) jobs: Arc<TursoJobQueue>,
+    pub(crate) trigger_changes: tokio::sync::Notify,
+    pub(crate) jobs: Arc<CaptureJobStore>,
     pub(crate) job_changes: tokio::sync::Notify,
     revision_changes: tokio::sync::watch::Sender<i64>,
-}
-
-struct NotifyRuntime {
-    store: Arc<dyn NotifyStorage>,
-    channels: BTreeMap<String, Arc<dyn DeliveryChannel>>,
-    settings: DeliverySettings,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReminderTickReport {
-    pub new_reminders: usize,
-    pub next_wake: Option<DateTime<Utc>>,
-    pub delivery: DeliveryReport,
 }
 
 #[derive(Default)]
@@ -207,28 +185,16 @@ impl MnemosyneService {
         memory.migrate().await?;
         let attachments = Arc::new(AttachmentStore::open(&paths.attachments_dir)?);
 
-        let jobs = Arc::new(TursoJobQueue::open(&paths.jobs_db).await?);
+        let jobs = Arc::new(CaptureJobStore::new(memory.clone()));
         let interrupted = jobs.requeue_interrupted().await?;
         if interrupted > 0 {
-            eprintln!("ingest: {interrupted} interrupted jobs queued again");
+            eprintln!("capture: {interrupted} interrupted job(s) queued again");
         }
-
-        let notify_store: Option<Arc<dyn NotifyStorage>> = match &paths.notify_db {
-            Some(path) => {
-                let store = TursoNotifyStore::open(path).await?;
-                store.migrate().await?;
-                Some(Arc::new(store))
-            }
-            None => None,
-        };
 
         if let Some(config) = seed
             && let Some(preference) = &config.notify.preference
         {
             let normalized = preference.clone().normalize()?;
-            if let Some(store) = &notify_store {
-                store.seed_preference(&normalized).await?;
-            }
             memory.seed_owner_preference(&normalized).await?;
         }
 
@@ -289,22 +255,11 @@ impl MnemosyneService {
             Some(path) => Some(Arc::new(RawArchive::open(path)?)),
             None => None,
         };
-        let pipeline = IngestPipeline::new(
-            raw_archive.clone(),
-            runtime.router.clone(),
-            memory.clone(),
-            runtime.settings.ingest.clone(),
-        );
-        pipeline.reconfigure(
-            runtime.router.clone(),
-            runtime.settings.ingest.clone(),
-            runtime.catalog.clone(),
-        );
         let capture_pipeline = CapturePipeline::new(
             raw_archive,
             runtime.router.clone(),
             memory.clone(),
-            runtime.settings.ingest.clone(),
+            runtime.settings.capture.clone(),
             runtime.catalog.clone(),
         );
 
@@ -314,15 +269,13 @@ impl MnemosyneService {
             attachments,
             owner_token,
             config_store,
-            pipeline,
             capture_pipeline,
-            notify_store,
             router_override: options.router,
             channel_overrides: options.channels,
             revision_changes: tokio::sync::watch::Sender::new(runtime.revision.revision),
             runtime: std::sync::RwLock::new(Arc::new(runtime)),
             reconfigure_lock: tokio::sync::Mutex::new(()),
-            reminder_changes: tokio::sync::Notify::new(),
+            trigger_changes: tokio::sync::Notify::new(),
             jobs,
             job_changes: tokio::sync::Notify::new(),
         })
@@ -386,14 +339,9 @@ impl MnemosyneService {
             })
             .await?;
         next.revision = revision.clone();
-        self.pipeline.reconfigure(
-            next.router.clone(),
-            next.settings.ingest.clone(),
-            next.catalog.clone(),
-        );
         self.capture_pipeline.reconfigure(
             next.router.clone(),
-            next.settings.ingest.clone(),
+            next.settings.capture.clone(),
             next.catalog.clone(),
         );
         *self.runtime.write().expect("runtime lock poisoned") = Arc::new(next);
@@ -406,20 +354,13 @@ impl MnemosyneService {
     }
 
     pub fn trigger_tick_period(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.runtime().settings.reminders.tick_seconds.get())
-    }
-
-    pub fn reminder_tick_period(&self) -> Option<std::time::Duration> {
-        self.notify_store.as_ref()?;
-        Some(std::time::Duration::from_secs(
-            self.runtime().settings.reminders.tick_seconds.get(),
-        ))
+        std::time::Duration::from_secs(self.runtime().settings.triggers.tick_seconds.get())
     }
 
     pub async fn session(&self, raw_token: Option<&str>) -> Result<SessionView, ServerError> {
         self.authenticate(raw_token)?;
         Ok(SessionView {
-            reminders_available: self.notify_store.is_some(),
+            triggers_available: true,
             entry_types: self.runtime().catalog.types().to_vec(),
         })
     }
@@ -462,235 +403,6 @@ impl MnemosyneService {
             .collect();
         let (hits, page) = page.cut(hits);
         Ok(SearchResponse { hits, page })
-    }
-
-    pub async fn notification_preferences(
-        &self,
-        raw_token: Option<&str>,
-    ) -> Result<NotificationPreferenceView, ServerError> {
-        self.authenticate(raw_token)?;
-        self.preference_view(&self.notify_runtime()?).await
-    }
-
-    pub async fn update_notification_preferences(
-        &self,
-        raw_token: Option<&str>,
-        update: NotificationPreferenceUpdate,
-    ) -> Result<NotificationPreferenceView, ServerError> {
-        self.authenticate(raw_token)?;
-        let runtime = self.notify_runtime()?;
-        let mut preference = match runtime.store.get_preference().await? {
-            Some(stored) => stored.preference,
-            None => NotificationPreference::default(),
-        };
-        if let Some(enabled) = update.enabled {
-            preference.enabled = enabled;
-        }
-        if let Some(channels) = update.channels {
-            preference.channels = channels;
-        }
-        if let Some(lead_days) = update.lead_days {
-            preference.lead_days = lead_days;
-        }
-        if let Some(remind_on_due_date) = update.remind_on_due_date {
-            preference.remind_on_due_date = remind_on_due_date;
-        }
-        if let Some(overdue_repeat_days) = update.overdue_repeat_days {
-            preference.overdue_repeat_days = overdue_repeat_days;
-        }
-        if let Some(overdue_horizon_days) = update.overdue_horizon_days {
-            preference.overdue_horizon_days = overdue_horizon_days;
-        }
-        if let Some(deliver_at) = update.deliver_at {
-            preference.deliver_at = deliver_at;
-        }
-        if let Some(timezone) = update.timezone {
-            preference.timezone = timezone;
-        }
-        let preference = preference.normalize()?;
-        if let Some(unknown) = preference
-            .channels
-            .iter()
-            .find(|name| !runtime.channels.contains_key(name.as_str()))
-        {
-            return Err(ServerError::BadRequest(format!(
-                "unknown channel `{unknown}`; available: {}",
-                runtime
-                    .channels
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-        runtime.store.set_preference(&preference).await?;
-        self.memory.set_owner_preference(&preference).await?;
-        self.preference_view(&runtime).await
-    }
-
-    pub async fn list_reminders(
-        &self,
-        raw_token: Option<&str>,
-        query: RemindersQueryParams,
-    ) -> Result<ListRemindersResponse, ServerError> {
-        self.authenticate(raw_token)?;
-        let runtime = self.notify_runtime()?;
-        let page = Page::new(query.offset, query.limit, DEFAULT_PAGE_SIZE);
-        let records = runtime.store.list_reminders(page.read_up_to()).await?;
-        let (reminders, page) = page.cut(records);
-        Ok(ListRemindersResponse { reminders, page })
-    }
-
-    pub async fn run_reminder_tick(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<ReminderTickReport, ServerError> {
-        let runtime = self.notify_runtime()?;
-        let mut new_reminders = 0;
-        let mut next_wake: Option<DateTime<Utc>> = None;
-        let max_age = chrono::Duration::hours(i64::from(
-            self.runtime()
-                .settings
-                .reminders
-                .max_delivery_age_hours
-                .get(),
-        ));
-
-        if let Some(stored) = runtime.store.get_preference().await?
-            && stored.preference.enabled
-        {
-            let preference = stored.preference;
-            let channels: Vec<String> = preference
-                .channels
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            let deadlines: Vec<Deadline> = runtime
-                .store
-                .list_set_reminders(false)
-                .await?
-                .iter()
-                .filter_map(Deadline::of)
-                .collect();
-            for deadline in &deadlines {
-                if let Some(event) = plan_reminder(deadline, &preference, now)
-                    && runtime.store.record_event(&event, &channels).await?
-                {
-                    new_reminders += 1;
-                }
-            }
-            if !deadlines.is_empty() {
-                next_wake = earliest(next_wake, next_delivery_time(&preference, now));
-            }
-        }
-
-        new_reminders += self.fire_set_reminders(&runtime, now, max_age).await?;
-        next_wake = earliest(next_wake, runtime.store.next_set_reminder_at().await?);
-        runtime
-            .store
-            .prune(now - chrono::Duration::days(REMINDER_HISTORY_DAYS))
-            .await?;
-
-        let delivery = deliver_pending(
-            runtime.store.as_ref(),
-            &runtime.channels,
-            runtime.settings,
-            now,
-        )
-        .await?;
-        let trigger_report = self.run_trigger_tick(now).await?;
-        Ok(ReminderTickReport {
-            new_reminders: new_reminders + trigger_report.fired_events,
-            next_wake: earliest(next_wake, trigger_report.next_wake),
-            delivery: DeliveryReport {
-                delivered: delivery.delivered + trigger_report.delivered,
-                failed: delivery.failed + trigger_report.failed,
-                abandoned: delivery.abandoned + trigger_report.abandoned,
-            },
-        })
-    }
-
-    async fn fire_set_reminders(
-        &self,
-        runtime: &NotifyRuntime,
-        now: DateTime<Utc>,
-        max_age: chrono::Duration,
-    ) -> Result<usize, ServerError> {
-        let mut fired = 0;
-        for mut reminder in runtime.store.due_set_reminders(now).await? {
-            let Some(due_at) = reminder.next_fire_at else {
-                continue;
-            };
-            let preference = runtime.store.get_preference().await?;
-            let timezone = preference
-                .as_ref()
-                .map_or(chrono_tz::Tz::UTC, |stored| stored.preference.timezone);
-            let event = manual_event(&reminder, due_at, timezone, now);
-            let channels: Vec<String> = if now - due_at > max_age {
-                Vec::new()
-            } else if !reminder.channels.is_empty() {
-                reminder.channels.iter().map(ToString::to_string).collect()
-            } else {
-                preference
-                    .map(|stored| {
-                        stored
-                            .preference
-                            .channels
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            if runtime.store.record_event(&event, &channels).await? {
-                fired += 1;
-            }
-            reminder.next_fire_at = reminder.schedule.next_after(now);
-            if reminder.next_fire_at.is_none() {
-                reminder.state = ManualReminderState::Finished;
-            }
-            runtime.store.put_set_reminder(&reminder).await?;
-        }
-        Ok(fired)
-    }
-
-    fn notify_runtime(&self) -> Result<NotifyRuntime, ServerError> {
-        let store = self.notify_store.clone().ok_or_else(|| {
-            ServerError::NotConfigured("reminders need a notify database".to_owned())
-        })?;
-        let runtime = self.runtime();
-        Ok(NotifyRuntime {
-            store,
-            channels: runtime.channels.clone(),
-            settings: runtime.settings.reminders.delivery_settings(),
-        })
-    }
-
-    async fn preference_view(
-        &self,
-        runtime: &NotifyRuntime,
-    ) -> Result<NotificationPreferenceView, ServerError> {
-        let available_channels = runtime.channels.keys().cloned().collect();
-        Ok(match runtime.store.get_preference().await? {
-            Some(stored) => NotificationPreferenceView {
-                preference: stored.preference,
-                source: match stored.source {
-                    PreferenceSource::Config => PreferenceOrigin::Config,
-                    PreferenceSource::User => PreferenceOrigin::User,
-                },
-                updated_at: Some(stored.updated_at),
-                available_channels,
-            },
-            None => NotificationPreferenceView {
-                preference: NotificationPreference {
-                    enabled: false,
-                    ..NotificationPreference::default()
-                },
-                source: PreferenceOrigin::Default,
-                updated_at: None,
-                available_channels,
-            },
-        })
     }
 
     fn require_entry_type(&self, name: &str) -> Result<(), ServerError> {
@@ -739,7 +451,7 @@ fn build_runtime(
         },
     };
     let mut channels = BTreeMap::new();
-    for channel in &resolved.reminders.channels {
+    for channel in &resolved.triggers.channels {
         match channel.build() {
             Ok(built) => {
                 channels.insert(channel.name.clone(), built);

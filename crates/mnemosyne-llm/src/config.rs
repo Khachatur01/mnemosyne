@@ -103,7 +103,6 @@ impl std::fmt::Display for AdapterId {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderConfig {
-    #[serde(alias = "kind")]
     pub adapter: AdapterId,
     #[serde(default)]
     pub base_url: Option<String>,
@@ -327,18 +326,15 @@ pub struct ModelTarget {
     pub provider: String,
     pub model: String,
     /// Longest answer, for chat tasks.
-    #[serde(default, alias = "max_tokens", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     /// For chat tasks, where the adapter supports it.
-    #[serde(default, alias = "effort", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Vector size, for embeddings, where the adapter supports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<usize>,
 }
-
-/// Backwards-compatible type alias for [`ModelTarget`].
-pub type TaskRoute = ModelTarget;
 
 impl ModelTarget {
     pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {

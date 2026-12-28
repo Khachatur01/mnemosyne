@@ -1754,6 +1754,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mnemosyne-capture"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "lopdf",
+ "mnemosyne-core",
+ "mnemosyne-llm",
+ "mnemosyne-okf",
+ "mnemosyne-store",
+ "mnemosyne-tables",
+ "pdf-extract",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "zip",
+]
+
+[[package]]
 name = "mnemosyne-cli"
 version = "0.1.0"
 dependencies = [
@@ -1795,29 +1815,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mnemosyne-ingest"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "lopdf",
- "mnemosyne-core",
- "mnemosyne-llm",
- "mnemosyne-okf",
- "mnemosyne-store",
- "mnemosyne-tables",
- "pdf-extract",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "turso",
- "zip",
-]
-
-[[package]]
 name = "mnemosyne-llm"
 version = "0.1.0"
 dependencies = [
@@ -1837,7 +1834,6 @@ dependencies = [
 name = "mnemosyne-notify"
 version = "0.1.0"
 dependencies = [
- "axum",
  "chrono",
  "chrono-tz",
  "mnemosyne-core",
@@ -1846,11 +1842,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
  "thiserror",
- "tokio",
  "toml",
- "turso",
 ]
 
 [[package]]
@@ -1874,10 +1867,10 @@ dependencies = [
  "chrono-tz",
  "clap",
  "getrandom 0.3.4",
+ "mnemosyne-capture",
  "mnemosyne-cli",
  "mnemosyne-config",
  "mnemosyne-core",
- "mnemosyne-ingest",
  "mnemosyne-llm",
  "mnemosyne-notify",
  "mnemosyne-okf",

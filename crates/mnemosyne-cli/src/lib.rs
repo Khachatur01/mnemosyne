@@ -229,7 +229,7 @@ pub enum CliSourceFormat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CliIngestRequest {
+pub struct CliCaptureBatchRequest {
     pub source_kind: String,
     pub source_reference: String,
     pub format: CliSourceFormat,
@@ -243,29 +243,6 @@ pub struct CliIngestRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliProposedEntry {
-    pub inbox_path: String,
-    pub target_path: String,
-    pub entry_type: String,
-    pub title: String,
-    pub attribution: ClaimAttribution,
-    #[serde(default)]
-    pub conflicts_with: Vec<String>,
-    #[serde(default)]
-    pub refines: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CliDuplicateEntry {
-    pub entry_type: String,
-    pub title: String,
-    pub existing_path: String,
-    pub reason: String,
-    #[serde(default)]
-    pub similarity: Option<f64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliRejectedItem {
     pub part: usize,
     pub title: Option<String>,
@@ -275,29 +252,27 @@ pub struct CliRejectedItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CliIngestReport {
-    pub raw_content_id: String,
+pub struct CliCaptureJobReport {
+    pub raw_archive_hash: String,
     pub raw_already_archived: bool,
-    pub already_ingested: bool,
     pub parts: usize,
     pub extracted_by: Option<String>,
-    pub proposed: Vec<CliProposedEntry>,
-    pub duplicates: Vec<CliDuplicateEntry>,
+    #[serde(default)]
+    pub changeset_ids: Vec<String>,
+    #[serde(default)]
+    pub operations_total: usize,
+    #[serde(default)]
     pub rejected: Vec<CliRejectedItem>,
     #[serde(default)]
     pub warnings: Vec<String>,
-    #[serde(default)]
-    pub commits: Vec<String>,
-    #[serde(default)]
-    pub changeset_ids: Vec<String>,
     /// How many parts were read when the job was stopped early.
     #[serde(default)]
     pub stopped_after: Option<usize>,
 }
 
-/// A source queued for extraction, and how far it got.
+/// A source queued for background capture, and how far it got.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CliIngestJob {
+pub struct CliCaptureJob {
     pub job_id: String,
     /// `queued`, `running`, `done`, `failed` or `cancelled`.
     pub state: String,
@@ -307,22 +282,24 @@ pub struct CliIngestJob {
     pub parts_total: usize,
     #[serde(default)]
     pub cancel_requested: bool,
-    pub report: Option<CliIngestReport>,
+    #[serde(default)]
+    pub retryable: bool,
+    pub report: Option<CliCaptureJobReport>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-impl CliIngestJob {
+impl CliCaptureJob {
     pub fn is_finished(&self) -> bool {
         matches!(self.state.as_str(), "done" | "failed" | "cancelled")
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CliIngestJobs {
-    pub jobs: Vec<CliIngestJob>,
+pub struct CliCaptureJobs {
+    pub jobs: Vec<CliCaptureJob>,
     #[serde(default)]
     pub page: Option<CliPageInfo>,
 }
@@ -369,7 +346,7 @@ pub struct CliNotificationPreference {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliNotificationPreferenceView {
     pub preference: CliNotificationPreference,
-    /// `default` (nothing stored, reminders off), `config`, or `owner`.
+    /// `default` (nothing stored, notifications off), `config`, or `owner`.
     pub source: String,
     pub updated_at: Option<DateTime<Utc>>,
     pub available_channels: Vec<String>,
@@ -378,13 +355,13 @@ pub struct CliNotificationPreferenceView {
 /// What the server offers; answering at all means the token is right.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliSessionView {
-    pub reminders_available: bool,
+    pub triggers_available: bool,
     /// The entry types the server offers, as the admin API describes them.
     #[serde(default)]
     pub entry_types: Vec<Value>,
 }
 
-/// Changes to reminder settings; `None` keeps the current value.
+/// Changes to notification preferences; `None` keeps the current value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliNotificationPreferenceUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,46 +383,43 @@ pub struct CliNotificationPreferenceUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliDeliveryStatus {
-    pub channel: String,
-    /// `pending`, `delivered`, `failed` (will retry) or `abandoned`.
-    pub state: String,
-    pub attempts: u32,
-    pub last_error: Option<String>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliReminder {
+pub struct CliTriggerDeliveryAttempt {
+    pub attempt_id: i64,
     pub event_id: String,
-    /// The entry it is about, when it is about one.
+    pub channel_name: String,
+    /// `sent`, `failed`, or `abandoned`.
+    pub status: String,
     #[serde(default)]
-    pub entry_path: Option<String>,
-    pub title: String,
-    /// A deadline's date.
-    #[serde(default)]
-    pub due: Option<NaiveDate>,
-    /// `upcoming`, `due_today`, `overdue` (a deadline), `manual`, or
-    /// `scheduled` (earlier builds).
-    pub kind: String,
-    /// The deadline reminder a notice is about.
-    #[serde(default)]
-    pub deadline_id: Option<String>,
-    #[serde(default)]
-    pub done_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub days_until_due: Option<i64>,
-    #[serde(default)]
-    pub days_overdue: Option<i64>,
-    pub slot: String,
-    pub scheduled_for: NaiveDate,
-    pub created_at: DateTime<Utc>,
-    pub deliveries: Vec<CliDeliveryStatus>,
+    pub error_message: Option<String>,
+    pub attempted_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliListRemindersResponse {
-    pub reminders: Vec<CliReminder>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliAttentionEvent {
+    pub event_id: String,
+    pub trigger_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    pub condition_kind: String,
+    pub delivery_mode: String,
+    #[serde(default)]
+    pub linked_entities: Vec<String>,
+    #[serde(default)]
+    pub context_entity_id: Option<String>,
+    #[serde(default)]
+    pub metric_value: Option<f64>,
+    #[serde(default)]
+    pub digest_events: Vec<String>,
+    pub fired_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub attempts: Vec<CliTriggerDeliveryAttempt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliListAttentionEventsResponse {
+    pub events: Vec<CliAttentionEvent>,
     #[serde(default)]
     pub page: Option<CliPageInfo>,
 }
@@ -614,9 +588,12 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    /// Queues a source for extraction; returns the job at once.
-    pub async fn ingest(&self, request: &CliIngestRequest) -> Result<CliIngestJob, CliError> {
-        let endpoint = format!("{}/v1/ingest", self.base_url);
+    /// Queues a source for multi-part background capture; returns the job at once.
+    pub async fn capture_batch(
+        &self,
+        request: &CliCaptureBatchRequest,
+    ) -> Result<CliCaptureJob, CliError> {
+        let endpoint = format!("{}/v1/capture/batch", self.base_url);
         let response = self
             .http
             .post(endpoint)
@@ -666,11 +643,11 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    pub async fn list_reminders(
+    pub async fn list_attention_events(
         &self,
         page: CliPage,
-    ) -> Result<CliListRemindersResponse, CliError> {
-        let endpoint = format!("{}/v1/reminders", self.base_url);
+    ) -> Result<CliListAttentionEventsResponse, CliError> {
+        let endpoint = format!("{}/v1/attention/events", self.base_url);
         let mut query_pairs = Vec::new();
         page.add_to(&mut query_pairs);
         let response = self
@@ -700,33 +677,13 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    /// Sets a reminder: `{"message", "in" | "at" | "cron" | "due", "timezone"?, "link"?, "channels"?}`.
-    pub async fn set_reminder(&self, request: &Value) -> Result<Value, CliError> {
-        let response = self
-            .http
-            .post(format!("{}/v1/reminders", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(request)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    /// Reminders to come and open deadlines, soonest first; with `link`,
-    /// only those about that entry.
-    pub async fn upcoming_reminders(
-        &self,
-        link: Option<&str>,
-        page: CliPage,
-    ) -> Result<Value, CliError> {
+    /// Background capture jobs, newest first.
+    pub async fn capture_jobs(&self, page: CliPage) -> Result<CliCaptureJobs, CliError> {
         let mut query_pairs = Vec::new();
-        if let Some(link) = link {
-            query_pairs.push(("link", link.to_owned()));
-        }
         page.add_to(&mut query_pairs);
         let response = self
             .http
-            .get(format!("{}/v1/reminders/upcoming", self.base_url))
+            .get(format!("{}/v1/capture/jobs", self.base_url))
             .bearer_auth(&self.bearer_token)
             .query(&query_pairs)
             .send()
@@ -734,83 +691,10 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    pub async fn cancel_reminder(&self, reminder_id: &str) -> Result<Value, CliError> {
+    pub async fn capture_job(&self, job_id: &str) -> Result<CliCaptureJob, CliError> {
         let response = self
             .http
-            .delete(format!(
-                "{}/v1/reminders/upcoming/{reminder_id}",
-                self.base_url
-            ))
-            .bearer_auth(&self.bearer_token)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    /// Marks a reminder done for good: a deadline sends no more notices.
-    pub async fn finish_reminder(&self, reminder_id: &str) -> Result<Value, CliError> {
-        let response = self
-            .http
-            .post(format!(
-                "{}/v1/reminders/upcoming/{reminder_id}/done",
-                self.base_url
-            ))
-            .bearer_auth(&self.bearer_token)
-            .json(&serde_json::json!({}))
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    /// Brings a sent reminder back after `wait` (default ten minutes).
-    pub async fn snooze_reminder(
-        &self,
-        event_id: &str,
-        wait: Option<&str>,
-    ) -> Result<Value, CliError> {
-        let body = match wait {
-            Some(wait) => serde_json::json!({ "in": wait }),
-            None => serde_json::json!({}),
-        };
-        let response = self
-            .http
-            .post(format!("{}/v1/reminders/{event_id}/snooze", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(&body)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    pub async fn reminder_done(&self, event_id: &str) -> Result<Value, CliError> {
-        let response = self
-            .http
-            .post(format!("{}/v1/reminders/{event_id}/done", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(&serde_json::json!({}))
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    /// Ingest jobs, newest first.
-    pub async fn ingest_jobs(&self, page: CliPage) -> Result<CliIngestJobs, CliError> {
-        let mut query_pairs = Vec::new();
-        page.add_to(&mut query_pairs);
-        let response = self
-            .http
-            .get(format!("{}/v1/ingest/jobs", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .query(&query_pairs)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    pub async fn ingest_job(&self, job_id: &str) -> Result<CliIngestJob, CliError> {
-        let response = self
-            .http
-            .get(format!("{}/v1/ingest/jobs/{job_id}", self.base_url))
+            .get(format!("{}/v1/capture/jobs/{job_id}", self.base_url))
             .bearer_auth(&self.bearer_token)
             .send()
             .await?;
@@ -818,11 +702,27 @@ impl MnemosyneRestClient {
     }
 
     /// Cancels a queued job, or stops a running one after its current part.
-    pub async fn cancel_ingest_job(&self, job_id: &str) -> Result<CliIngestJob, CliError> {
+    pub async fn cancel_capture_job(&self, job_id: &str) -> Result<CliCaptureJob, CliError> {
         let response = self
             .http
-            .delete(format!("{}/v1/ingest/jobs/{job_id}", self.base_url))
+            .delete(format!("{}/v1/capture/jobs/{job_id}", self.base_url))
             .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Retries a failed or cancelled capture job, resuming from completed parts.
+    pub async fn retry_capture_job(&self, job_id: &str) -> Result<CliCaptureJob, CliError> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/capture/jobs/{}/retry",
+                self.base_url,
+                job_id.trim()
+            ))
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({}))
             .send()
             .await?;
         decode_json_response(response).await
@@ -1007,9 +907,9 @@ impl MnemosyneRestClient {
     }
 }
 
-/// What `POST /v1/ingest/file` answers.
+/// What `POST /v1/capture/file` answers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CliIngestFileResponse {
+pub struct CliCaptureFileResponse {
     pub file_name: String,
     /// `text`, `markdown`, `chat_json`, `pdf`, `docx` or `audio`.
     pub read_as: String,
@@ -1017,7 +917,7 @@ pub struct CliIngestFileResponse {
     pub transcript: Option<String>,
     #[serde(default)]
     pub transcribed_by: Option<String>,
-    pub job: CliIngestJob,
+    pub job: CliCaptureJob,
 }
 
 /// What `POST /v1/transcribe` answers.
@@ -1036,15 +936,15 @@ pub struct CliFile {
 }
 
 impl MnemosyneRestClient {
-    /// Sends any file for the server to read (or transcribe) and ingest.
-    pub async fn ingest_file(
+    /// Sends any file for the server to read (or transcribe) and capture.
+    pub async fn capture_file(
         &self,
         file: CliFile,
         source_kind: Option<&str>,
         source_reference: Option<&str>,
         force: bool,
-    ) -> Result<CliIngestFileResponse, CliError> {
-        let endpoint = format!("{}/v1/ingest/file", self.base_url);
+    ) -> Result<CliCaptureFileResponse, CliError> {
+        let endpoint = format!("{}/v1/capture/file", self.base_url);
         let mut query_pairs = vec![("file_name", file.file_name.clone())];
         if let Some(kind) = source_kind {
             query_pairs.push(("source_kind", kind.to_owned()));

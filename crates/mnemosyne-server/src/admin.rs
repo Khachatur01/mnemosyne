@@ -1,5 +1,5 @@
 //! The admin API: one typed set of actions over the stored configuration
-//! (entry types, models, reminder channels, ingest thresholds, git identity,
+//! (entry types, models, trigger channels, capture thresholds,
 //! the owner's names). REST and MCP both call
 //! [`MnemosyneService::administer`]; only the owner token gets through.
 //!
@@ -12,9 +12,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
+use mnemosyne_capture::CaptureSettings;
 use mnemosyne_config::{Revision, SecretChange};
 use mnemosyne_core::{ChannelName, EntryType, EntryTypeName, HttpUrl, Line, ProviderName};
-use mnemosyne_ingest::IngestSettings;
 use mnemosyne_llm::{
     AdapterDescriptor, AdapterId, LlmTask, ModelTarget, ProviderConfig, ReasoningEffort,
     Requirement, adapter_descriptors, check_provider,
@@ -279,12 +279,12 @@ impl From<RouteSpec> for ModelTarget {
 }
 
 // ---------------------------------------------------------------------------
-// Reminder channels
+// Trigger channels & scheduler timing
 
 /// A channel with exactly the settings its kind understands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelSetup {
-    /// Writes reminders to the server log; nothing to configure.
+    /// Writes attention events to the server log; nothing to configure.
     Log,
     Webhook {
         url: HttpUrl,
@@ -366,7 +366,7 @@ impl From<ChannelSpec> for ChannelFields {
     }
 }
 
-/// New reminder scheduling values; at least one.
+/// New trigger scheduling values; at least one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "ScheduleFields", into = "ScheduleFields")]
 pub struct ScheduleChange(ScheduleFields);
@@ -423,11 +423,11 @@ pub enum AdminAction {
     RemoveChannel {
         name: ChannelName,
     },
-    SetReminderSchedule(ScheduleChange),
-    SetIngestSettings {
-        settings: IngestSettings,
+    UpdateTriggers(ScheduleChange),
+    UpdateCapture {
+        settings: CaptureSettings,
     },
-    /// The names the owner goes by, so extraction knows who "I" is.
+    /// The names the owner goes by, so capture knows who "I" is.
     SetOwnerNames {
         names: Vec<Line>,
     },
@@ -441,8 +441,7 @@ pub enum AdminAction {
     /// Adds an entry type, or changes the one with that name.
     PutEntryType(EntryType),
     /// Removes an entry type (not the last one). Existing entries keep it,
-    /// but new ones cannot use it and, without a type with due dates, they
-    /// are no longer tracked or reminded.
+    /// but new ones cannot use it.
     RemoveEntryType {
         name: EntryTypeName,
     },
@@ -474,7 +473,7 @@ pub struct AdminCatalog {
 #[serde(rename_all = "snake_case")]
 pub enum InstructionTask {
     Assistant,
-    Extraction,
+    Capture,
 }
 
 /// Instructions to a model: not blank, at most [`Instructions::MAX_CHARS`].
@@ -519,7 +518,7 @@ impl From<Instructions> for String {
 #[derive(Debug, Clone, Serialize)]
 pub struct BuiltinPrompts {
     pub assistant: String,
-    pub extraction: String,
+    pub capture: String,
 }
 
 /// What a provider says it offers.
@@ -753,19 +752,16 @@ impl MnemosyneService {
                         bearer_token,
                     ),
                 };
-                let summary = format!(
-                    "Set reminder channel `{name}` ({})",
-                    channel_kind_name(kind)
-                );
+                let summary = format!("Set trigger channel `{name}` ({})", channel_kind_name(kind));
                 let secrets = secret_changes(channel_secret_name(&name), bearer_token);
                 let revision = self
                     .reconfigure(actor_id, &summary, secrets, |settings| {
                         let previous = settings
-                            .reminders
+                            .triggers
                             .channels
                             .iter()
                             .position(|channel| channel.name == name)
-                            .map(|index| settings.reminders.channels.remove(index));
+                            .map(|index| settings.triggers.channels.remove(index));
                         let keeps_references = previous
                             .as_ref()
                             .is_some_and(|previous| previous.kind == ChannelKind::Webhook)
@@ -788,9 +784,9 @@ impl MnemosyneService {
                                 .or(previous.as_ref().map(|channel| channel.timeout_seconds))
                                 .unwrap_or(DEFAULT_CHANNEL_TIMEOUT_SECONDS),
                         };
-                        settings.reminders.channels.push(channel);
+                        settings.triggers.channels.push(channel);
                         settings
-                            .reminders
+                            .triggers
                             .channels
                             .sort_by(|left, right| left.name.cmp(&right.name));
                         Ok(())
@@ -801,16 +797,16 @@ impl MnemosyneService {
 
             AdminAction::RemoveChannel { name } => {
                 let name = name.to_string();
-                let summary = format!("Remove reminder channel `{name}`");
+                let summary = format!("Remove trigger channel `{name}`");
                 let secrets = BTreeMap::from([(channel_secret_name(&name), SecretChange::Remove)]);
                 let revision = self
                     .reconfigure(actor_id, &summary, secrets, |settings| {
-                        let before = settings.reminders.channels.len();
+                        let before = settings.triggers.channels.len();
                         settings
-                            .reminders
+                            .triggers
                             .channels
                             .retain(|channel| channel.name != name);
-                        if settings.reminders.channels.len() == before {
+                        if settings.triggers.channels.len() == before {
                             return Err(ServerError::NotFound(format!(
                                 "channel `{name}` does not exist"
                             )));
@@ -821,20 +817,20 @@ impl MnemosyneService {
                 Ok(config_outcome(summary, revision))
             }
 
-            AdminAction::SetReminderSchedule(change) => {
+            AdminAction::UpdateTriggers(change) => {
                 let fields = ScheduleFields::from(change);
-                let summary = "Change the reminder schedule".to_owned();
+                let summary = "Change trigger scheduler settings".to_owned();
                 let revision = self
                     .reconfigure(actor_id, &summary, BTreeMap::new(), |settings| {
-                        let reminders = &mut settings.reminders;
+                        let triggers = &mut settings.triggers;
                         if let Some(tick_seconds) = fields.tick_seconds {
-                            reminders.tick_seconds = tick_seconds;
+                            triggers.tick_seconds = tick_seconds;
                         }
                         if let Some(max_attempts) = fields.max_attempts {
-                            reminders.max_attempts = max_attempts;
+                            triggers.max_attempts = max_attempts;
                         }
                         if let Some(max_delivery_age_hours) = fields.max_delivery_age_hours {
-                            reminders.max_delivery_age_hours = max_delivery_age_hours;
+                            triggers.max_delivery_age_hours = max_delivery_age_hours;
                         }
                         Ok(())
                     })
@@ -842,11 +838,11 @@ impl MnemosyneService {
                 Ok(config_outcome(summary, revision))
             }
 
-            AdminAction::SetIngestSettings { settings: ingest } => {
-                let summary = "Change ingestion settings".to_owned();
+            AdminAction::UpdateCapture { settings: capture } => {
+                let summary = "Change capture settings".to_owned();
                 let revision = self
                     .reconfigure(actor_id, &summary, BTreeMap::new(), |settings| {
-                        settings.ingest = ingest;
+                        settings.capture = capture;
                         Ok(())
                     })
                     .await?;
@@ -873,7 +869,7 @@ impl MnemosyneService {
                 let text = text.map(String::from);
                 let what = match task {
                     InstructionTask::Assistant => "the assistant",
-                    InstructionTask::Extraction => "extraction",
+                    InstructionTask::Capture => "capture",
                 };
                 let summary = match &text {
                     Some(_) => format!("Set the owner's instructions for {what}"),
@@ -883,7 +879,7 @@ impl MnemosyneService {
                     .reconfigure(actor_id, &summary, BTreeMap::new(), |settings| {
                         match task {
                             InstructionTask::Assistant => settings.instructions.assistant = text,
-                            InstructionTask::Extraction => settings.instructions.extraction = text,
+                            InstructionTask::Capture => settings.instructions.capture = text,
                         }
                         Ok(())
                     })
@@ -981,10 +977,10 @@ mod tests {
             json!({"action": "put_model_provider", "name": "a", "adapter": "anthropic", "max_retries": 99}),
             json!({"action": "put_channel", "name": "phone", "kind": "webhook"}),
             json!({"action": "put_channel", "name": "journal", "kind": "log", "url": "https://x.org"}),
-            json!({"action": "set_reminder_schedule"}),
-            json!({"action": "set_reminder_schedule", "tick_seconds": 0}),
-            json!({"action": "set_ingest_settings", "settings": {"duplicate_similarity": 1.5}}),
-            json!({"action": "set_ingest_settings", "settings": {"max_parts": 0}}),
+            json!({"action": "update_triggers"}),
+            json!({"action": "update_triggers", "tick_seconds": 0}),
+            json!({"action": "update_capture", "settings": {"duplicate_similarity": 1.5}}),
+            json!({"action": "update_capture", "settings": {"max_parts": 0}}),
             json!({"action": "set_owner_names", "names": [""]}),
             json!({"action": "put_space", "space_id": "family"}),
             json!({"action": "issue_token", "principal_id": "anna", "all_spaces": true, "operations": ["read"]}),
@@ -1048,9 +1044,9 @@ mod tests {
             assert!(parse(refused).is_err());
         }
         assert!(matches!(
-            parse(json!({"action": "set_instructions", "task": "extraction"})).unwrap(),
+            parse(json!({"action": "set_instructions", "task": "capture"})).unwrap(),
             AdminAction::SetInstructions {
-                task: InstructionTask::Extraction,
+                task: InstructionTask::Capture,
                 text: None
             }
         ));

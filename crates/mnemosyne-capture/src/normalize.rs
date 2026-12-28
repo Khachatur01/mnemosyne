@@ -1,15 +1,15 @@
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::error::IngestError;
+use crate::error::CaptureError;
 use crate::source::SourceFormat;
 
 /// Turns a raw payload into clean text: UTF-8, `\n` line endings, no BOM, no
 /// control characters other than tab and newline, no trailing spaces, at most
 /// one blank line in a row. Chat transcripts become one line per message.
-pub fn normalize_payload(format: SourceFormat, payload: &[u8]) -> Result<String, IngestError> {
+pub fn normalize_payload(format: SourceFormat, payload: &[u8]) -> Result<String, CaptureError> {
     let text = std::str::from_utf8(payload)
-        .map_err(|_| IngestError::InvalidSource("payload is not valid UTF-8".to_owned()))?;
+        .map_err(|_| CaptureError::InvalidSource("payload is not valid UTF-8".to_owned()))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let text = match format {
         SourceFormat::Text | SourceFormat::Markdown => text.to_owned(),
@@ -35,9 +35,10 @@ struct ChatMessage {
     sent_at: Option<DateTime<Utc>>,
 }
 
-fn render_chat_transcript(json_text: &str) -> Result<String, IngestError> {
-    let transcript: ChatTranscript = serde_json::from_str(json_text)
-        .map_err(|error| IngestError::InvalidSource(format!("invalid chat transcript: {error}")))?;
+fn render_chat_transcript(json_text: &str) -> Result<String, CaptureError> {
+    let transcript: ChatTranscript = serde_json::from_str(json_text).map_err(|error| {
+        CaptureError::InvalidSource(format!("invalid chat transcript: {error}"))
+    })?;
     let messages = match transcript {
         ChatTranscript::Wrapped { messages } | ChatTranscript::Bare(messages) => messages,
     };

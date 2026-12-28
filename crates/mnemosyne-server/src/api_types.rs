@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
+use mnemosyne_capture::{CaptureJobReport, SourceFormat};
 use mnemosyne_core::{
     AttachmentRef, ChangeOp, ChangeSet, ChangeSetStatus, ChannelName, ClaimAttribution,
     ClarificationResponse, DeliveryMode, EntityAlias, EntryId, EntrySlug, EntryType, EntryTypeName,
     FieldName, LifecycleStatus, Line, LinkedRowRef, Text, TriggerConditionKind, TriggerStateFilter,
 };
-use mnemosyne_ingest::{IngestReport, SourceFormat};
 use mnemosyne_notify::{
-    AttentionEventRecord, BriefingReport, BriefingScope, CronSchedule, DeliveryTime, LeadDays,
-    NotificationPreference, ReminderRecord, Trigger, TriggerCondition,
+    AttentionEventRecord, BriefingReport, BriefingScope, DeliveryTime, LeadDays,
+    NotificationPreference, Trigger, TriggerCondition,
 };
 use mnemosyne_store::{
     ArchiveRowMode, AttachmentMeta, BacklinkView, EntryLinkView, EntryRecord, FieldHistoryRecord,
@@ -443,11 +443,11 @@ pub struct EntityHistoryResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Ingest (stubbed until M3 CapturePipeline)
+// Background Capture Jobs
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct IngestRequest {
+pub struct CaptureBatchRequest {
     pub source_kind: Line,
     pub source_reference: Line,
     #[serde(default)]
@@ -462,7 +462,7 @@ pub struct IngestRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IngestJobView {
+pub struct CaptureJobView {
     pub job_id: String,
     pub state: String,
     pub source_kind: String,
@@ -470,7 +470,8 @@ pub struct IngestJobView {
     pub parts_done: usize,
     pub parts_total: usize,
     pub cancel_requested: bool,
-    pub report: Option<IngestReport>,
+    pub retryable: bool,
+    pub report: Option<CaptureJobReport>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -479,7 +480,7 @@ pub struct IngestJobView {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct IngestJobsQuery {
+pub struct CaptureJobsQuery {
     #[serde(default)]
     pub limit: Option<PageSize>,
     #[serde(default)]
@@ -487,13 +488,13 @@ pub struct IngestJobsQuery {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IngestJobsResponse {
-    pub jobs: Vec<IngestJobView>,
+pub struct CaptureJobsResponse {
+    pub jobs: Vec<CaptureJobView>,
     pub page: PageInfo,
 }
 
 // ---------------------------------------------------------------------------
-// Notifications & Reminders (replaced by Triggers in M4)
+// Notifications & Attention
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -534,7 +535,7 @@ pub struct NotificationPreferenceUpdate {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RemindersQueryParams {
+pub struct AttentionEventsQuery {
     #[serde(default)]
     pub limit: Option<PageSize>,
     #[serde(default)]
@@ -550,15 +551,15 @@ pub struct PageQuery {
     pub offset: Option<PageOffset>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListRemindersResponse {
-    pub reminders: Vec<ReminderRecord>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListAttentionEventsResponse {
+    pub events: Vec<AttentionEventRecord>,
     pub page: PageInfo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionView {
-    pub reminders_available: bool,
+    pub triggers_available: bool,
     pub entry_types: Vec<EntryType>,
 }
 
@@ -598,7 +599,7 @@ impl TryFrom<String> for WaitFor {
             return Err(invalid());
         }
         if total > chrono::Duration::days(366) {
-            return Err(format!("`{text}`: a reminder is at most a year away"));
+            return Err(format!("`{text}`: a snooze wait is at most a year away"));
         }
         Ok(Self(total))
     }
@@ -609,197 +610,6 @@ impl From<WaitFor> for String {
         let minutes = wait.0.num_minutes();
         format!("{minutes}m")
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReminderTime {
-    In(WaitFor),
-    At {
-        at: chrono::NaiveDateTime,
-        offset: Option<chrono::FixedOffset>,
-        timezone: Option<chrono_tz::Tz>,
-    },
-    Cron {
-        cron: CronSchedule,
-        timezone: Option<chrono_tz::Tz>,
-    },
-    Due(NaiveDate),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "SetReminderFields", into = "SetReminderFields")]
-pub struct SetReminderRequest {
-    pub message: Line,
-    pub time: ReminderTime,
-    pub link: Option<String>,
-    pub channels: BTreeSet<ChannelName>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SetReminderFields {
-    pub message: Line,
-    #[serde(default, rename = "in", skip_serializing_if = "Option::is_none")]
-    pub in_: Option<WaitFor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cron: Option<CronSchedule>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub due: Option<NaiveDate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timezone: Option<chrono_tz::Tz>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<Line>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub channels: BTreeSet<ChannelName>,
-}
-
-impl TryFrom<SetReminderFields> for SetReminderRequest {
-    type Error = String;
-
-    fn try_from(fields: SetReminderFields) -> Result<Self, Self::Error> {
-        let time = match (fields.in_, fields.at, fields.cron, fields.timezone) {
-            (None, None, None, None) if let Some(due) = fields.due => ReminderTime::Due(due),
-            (None, None, None, Some(_)) if fields.due.is_some() => {
-                return Err("a deadline is read in your time zone; leave out `timezone`".to_owned());
-            }
-            _ if fields.due.is_some() => {
-                return Err("give only one of `in`, `at`, `cron` and `due`".to_owned());
-            }
-            (Some(wait), None, None, None) => ReminderTime::In(wait),
-            (Some(_), None, None, Some(_)) => {
-                return Err("`timezone` goes with `at` or `cron`, not `in`".to_owned());
-            }
-            (None, Some(at), None, timezone) => {
-                let at = at.trim();
-                if let Ok(exact) = chrono::DateTime::parse_from_rfc3339(at) {
-                    if timezone.is_some() {
-                        return Err("`at` has an offset already; leave out `timezone`".to_owned());
-                    }
-                    ReminderTime::At {
-                        at: exact.naive_local(),
-                        offset: Some(*exact.offset()),
-                        timezone: None,
-                    }
-                } else {
-                    let local = chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%dT%H:%M")
-                        .or_else(|_| chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M"))
-                        .map_err(|_| {
-                            format!(
-                                "`at` `{at}`: write `2026-12-16T18:30`, optionally with an offset"
-                            )
-                        })?;
-                    ReminderTime::At {
-                        at: local,
-                        offset: None,
-                        timezone,
-                    }
-                }
-            }
-            (None, None, Some(cron), timezone) => ReminderTime::Cron { cron, timezone },
-            (None, None, None, _) => {
-                return Err(
-                    "say when: `in` (`10m`), `at` (a time), `cron` (a schedule) or `due` (a deadline)".to_owned(),
-                );
-            }
-            _ => return Err("give only one of `in`, `at`, `cron` and `due`".to_owned()),
-        };
-        Ok(Self {
-            message: fields.message,
-            time,
-            link: fields.link.map(String::from),
-            channels: fields.channels,
-        })
-    }
-}
-
-impl From<SetReminderRequest> for SetReminderFields {
-    fn from(request: SetReminderRequest) -> Self {
-        let mut fields = Self {
-            message: request.message,
-            in_: None,
-            at: None,
-            cron: None,
-            due: None,
-            timezone: None,
-            link: request.link.and_then(|link| Line::new(&link).ok()),
-            channels: request.channels,
-        };
-        match request.time {
-            ReminderTime::In(wait) => fields.in_ = Some(wait),
-            ReminderTime::At {
-                at,
-                offset,
-                timezone,
-            } => {
-                fields.at = Some(match offset {
-                    Some(offset) => at
-                        .and_local_timezone(offset)
-                        .single()
-                        .map_or_else(|| at.to_string(), |exact| exact.to_rfc3339()),
-                    None => at.format("%Y-%m-%dT%H:%M").to_string(),
-                });
-                fields.timezone = timezone;
-            }
-            ReminderTime::Cron { cron, timezone } => {
-                fields.cron = Some(cron);
-                fields.timezone = timezone;
-            }
-            ReminderTime::Due(due) => fields.due = Some(due),
-        }
-        fields
-    }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SnoozeRequest {
-    #[serde(default, rename = "in")]
-    pub in_: Option<WaitFor>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetReminderView {
-    pub reminder_id: String,
-    pub message: String,
-    pub link: Option<String>,
-    pub repeat: String,
-    pub timezone: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub due: Option<NaiveDate>,
-    pub next_fire_at: Option<DateTime<Utc>>,
-    pub state: String,
-    pub channels: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpcomingReminder {
-    pub source: String,
-    pub reminder_id: Option<String>,
-    pub title: String,
-    pub link: Option<String>,
-    pub repeat: String,
-    pub next_fire_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub due: Option<NaiveDate>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UpcomingQuery {
-    #[serde(default)]
-    pub link: Option<Line>,
-    #[serde(default)]
-    pub limit: Option<PageSize>,
-    #[serde(default)]
-    pub offset: Option<PageOffset>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpcomingRemindersResponse {
-    pub reminders: Vec<UpcomingReminder>,
-    pub page: PageInfo,
 }
 
 // ---------------------------------------------------------------------------

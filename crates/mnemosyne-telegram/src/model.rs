@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mnemosyne_llm::{
-    AdapterDescriptor, AdapterId, ChatModel, LlmConfig, LlmTask, ModelRouter, ProviderConfig,
-    Requirement, TaskRoute, adapter_descriptors, check_provider, check_route,
+    AdapterDescriptor, AdapterId, ChatModel, LlmConfig, LlmTask, ModelRouter, ModelTarget,
+    ProviderConfig, Requirement, adapter_descriptors, check_provider, check_route,
 };
 use serde::{Deserialize, Serialize};
 
@@ -73,7 +73,7 @@ pub struct ProviderView {
 pub struct ModelView {
     pub adapters: Vec<&'static AdapterDescriptor>,
     pub providers: Vec<ProviderView>,
-    pub routes: Vec<TaskRoute>,
+    pub routes: Vec<ModelTarget>,
     /// `own` when the bot's models answer, `server` when the service's
     /// assistant does.
     pub uses: &'static str,
@@ -225,7 +225,7 @@ pub fn remove_provider(state: &BotState, name: &str) -> Result<(), ModelError> {
     Ok(())
 }
 
-pub fn set_routes(state: &BotState, routes: Vec<TaskRoute>) -> Result<(), ModelError> {
+pub fn set_routes(state: &BotState, routes: Vec<ModelTarget>) -> Result<(), ModelError> {
     let providers = state.model_providers();
     build(state, &providers, &routes)?;
     state.set_model(providers, routes)?;
@@ -257,7 +257,7 @@ pub fn provider_config(
 pub fn build(
     state: &BotState,
     providers: &BTreeMap<String, StoredProvider>,
-    routes: &[TaskRoute],
+    routes: &[ModelTarget],
 ) -> Result<Option<Arc<dyn ChatModel>>, ModelError> {
     if routes.is_empty() {
         return Ok(None);

@@ -11,13 +11,13 @@ pub type LlmFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, LlmError>> + S
 
 /// An explicit model route. Every server operation targets its own route with
 /// zero implicit cross-route fallback:
-/// - `capture`: extraction and ChangeSet routing (`POST /v1/capture`, `ingest`)
+/// - `capture`: extraction and ChangeSet routing (`POST /v1/capture`, `capture_batch`)
 /// - `plan`: deterministic retrieval planning (`POST /v1/ask`)
 /// - `ask`: cited Q&A synthesis (`POST /v1/ask`)
 /// - `analyze`: cited analysis presets (`POST /v1/analyze`)
 /// - `agent`: tool-calling assistant (`POST /v1/converse`, Telegram bot)
 /// - `vision`: multimodal image/receipt extraction
-/// - `transcribe`: speech-to-text (`POST /v1/transcribe`, audio `ingest_file`)
+/// - `transcribe`: speech-to-text (`POST /v1/transcribe`, audio `capture_file`)
 /// - `embed`: dense vector embeddings (`search`, `entries`, `capture`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

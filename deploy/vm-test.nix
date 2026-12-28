@@ -64,6 +64,8 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test -d /var/lib/mnemosyne/attachments")
         machine.succeed("test -d /var/lib/mnemosyne/raw")
         machine.fail("test -e /var/lib/mnemosyne/vault")
+        machine.fail("test -e /var/lib/mnemosyne/jobs.turso")
+        machine.fail("test -e /var/lib/mnemosyne/notify.turso")
         assert "The token works." in as_operator("mnemosyne-cli whoami")
         machine.fail("su - outsider -c 'cat /var/lib/mnemosyne/admin.token'")
         machine.fail("su - operator -c 'cat /var/lib/mnemosyne/master.key'")
@@ -77,7 +79,7 @@ pkgs.testers.runNixOSTest {
         administer({"action": "route_task", "task": "ask", "targets": [{"provider": "local", "model": "qwen3"}]})
         administer({"action": "route_task", "task": "ask", "targets": []})
         administer({"action": "put_channel", "name": "journal", "kind": "log"})
-        outcome = administer({"action": "set_reminder_schedule", "tick_seconds": 2})
+        outcome = administer({"action": "update_triggers", "tick_seconds": 2})
         assert outcome["revision"] >= 5, outcome
         admin_text = as_operator("mnemosyne-cli admin show")
         assert "Owner names: Alice" in admin_text, admin_text
@@ -194,7 +196,7 @@ pkgs.testers.runNixOSTest {
         session = json.loads(machine.succeed(
             f"curl -fsS -H 'Authorization: Bearer {owner}' http://127.0.0.1:8081/api/v1/session"
         ))
-        assert session["reminders_available"] is True, session
+        assert session["triggers_available"] is True, session
         tables = json.loads(machine.succeed(
             f"curl -fsS -H 'Authorization: Bearer {owner}' http://127.0.0.1:8081/api/v1/tables"
         ))
@@ -202,23 +204,33 @@ pkgs.testers.runNixOSTest {
         overview = json.loads(machine.succeed(
             f"curl -fsS -H 'Authorization: Bearer {owner}' http://127.0.0.1:8081/api/v1/admin"
         ))
-        assert overview["settings"]["reminders"]["tick_seconds"] == 2
+        assert overview["settings"]["triggers"]["tick_seconds"] == 2
         machine.fail("curl -fsS http://127.0.0.1:8081/api/v1/session")
         machine.fail("curl -fsS -X POST http://127.0.0.1:8081/api/mcp")
 
     with subtest("the telegram bot runs hardened, has its own page and enforces its push secret"):
         health = json.loads(machine.succeed("curl -fsS http://127.0.0.1:8082/healthz"))
         assert health["status"] == "ok", health
+        now_iso = machine.succeed("date -u +%Y-%m-%dT%H:%M:%SZ").strip()
         payload = json.dumps({
-            "event": {"trigger_id": "trg_01JFZA00000000000000000001"},
+            "event": {
+                "event_id": "att_01JFZA00000000000000000001",
+                "trigger_id": "trg_01JFZA00000000000000000001",
+                "title": "Check with Aram",
+                "condition_kind": "once",
+                "delivery_mode": "push",
+                "slot": "once",
+                "fired_at": now_iso,
+                "created_at": now_iso,
+            },
             "message": "Check with Aram",
         })
         code = machine.succeed(
-            f"curl -s -o /dev/null -w '%{{http_code}}' -X POST -H 'Content-Type: application/json' -d {shlex.quote(payload)} http://127.0.0.1:8082/reminders"
+            f"curl -s -o /dev/null -w '%{{http_code}}' -X POST -H 'Content-Type: application/json' -d {shlex.quote(payload)} http://127.0.0.1:8082/attention"
         ).strip()
         assert code == "401", code
         code = machine.succeed(
-            f"curl -s -o /dev/null -w '%{{http_code}}' -X POST -H 'Authorization: Bearer vm-push-secret' -H 'Content-Type: application/json' -d {shlex.quote(payload)} http://127.0.0.1:8082/reminders"
+            f"curl -s -o /dev/null -w '%{{http_code}}' -X POST -H 'Authorization: Bearer vm-push-secret' -H 'Content-Type: application/json' -d {shlex.quote(payload)} http://127.0.0.1:8082/attention"
         ).strip()
         assert code == "404", code
         page = machine.succeed("curl -fsS -D - http://127.0.0.1:8082/")

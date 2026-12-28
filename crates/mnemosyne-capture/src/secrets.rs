@@ -1,5 +1,4 @@
-//! Refuses text that carries credentials: once committed, a secret stays in
-//! git history until an explicit hard-forget rewrite.
+//! Refuses text that carries credentials before it reaches an LLM or `raw/`.
 
 const TOKEN_PREFIXES: [(&str, &str, usize); 9] = [
     ("sk-ant-", "Anthropic API key", 20),

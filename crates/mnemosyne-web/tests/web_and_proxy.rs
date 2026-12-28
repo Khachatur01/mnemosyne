@@ -28,7 +28,7 @@ async fn start_server(root: &std::path::Path) -> String {
         owner_token: Some(OWNER_TOKEN.to_owned()),
         owner_names: Vec::new(),
         llm: Default::default(),
-        ingest: Default::default(),
+        capture: Default::default(),
         notify: Default::default(),
     };
     let service = Arc::new(MnemosyneService::from_config(&config).await.unwrap());
@@ -127,7 +127,7 @@ async fn serves_the_app_and_passes_api_calls_through() {
         .json()
         .await
         .unwrap();
-    assert!(session["reminders_available"].is_boolean());
+    assert!(session["triggers_available"].is_boolean());
     assert!(session["entry_types"].is_array());
     assert!(session.get("spaces").is_none());
 

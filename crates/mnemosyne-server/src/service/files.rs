@@ -1,17 +1,17 @@
 //! Any file the owner sends: the server reads what it can (text, Markdown,
 //! chat JSON, PDF, DOCX), transcribes speech with the `transcribe` route,
-//! and queues the text for extraction like `ingest`; anything else is
-//! refused with the reason.
+//! and queues the text for background capture; anything else is refused with
+//! the reason.
 
 use chrono::{DateTime, Utc};
+use mnemosyne_capture::SourceFormat;
+use mnemosyne_capture::files::{FileKind, FileReading, read_file};
 use mnemosyne_core::{Line, Text};
-use mnemosyne_ingest::SourceFormat;
-use mnemosyne_ingest::files::{FileKind, FileReading, read_file};
 use mnemosyne_llm::{AudioInput, Transcript, TranscriptionModel};
 use serde::{Deserialize, Serialize};
 
 use super::MnemosyneService;
-use crate::api_types::{IngestJobView, IngestRequest};
+use crate::api_types::{CaptureBatchRequest, CaptureJobView};
 use crate::error::ServerError;
 
 /// The largest file taken: what hosted speech-to-text services accept.
@@ -25,11 +25,11 @@ pub struct FileUpload {
     pub bytes: Vec<u8>,
 }
 
-/// Where the file came from, for `POST /v1/ingest/file` (the file is the
-/// body) and the MCP tool `ingest_file`.
+/// Where the file came from, for `POST /v1/capture/file` (the file is the
+/// body) and the MCP tool `capture_file`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct IngestFileParams {
+pub struct CaptureFileParams {
     pub file_name: Line,
     /// Default `file`.
     #[serde(default)]
@@ -55,7 +55,7 @@ pub struct TranscribeParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IngestFileResponse {
+pub struct CaptureFileResponse {
     pub file_name: String,
     pub read_as: FileKind,
     /// What was heard, for audio.
@@ -63,7 +63,7 @@ pub struct IngestFileResponse {
     pub transcript: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcribed_by: Option<String>,
-    pub job: IngestJobView,
+    pub job: CaptureJobView,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,13 +74,13 @@ pub struct TranscribeResponse {
 }
 
 impl MnemosyneService {
-    /// Reads a file and queues its text for extraction.
-    pub async fn ingest_file(
+    /// Reads a file and queues its text for background capture.
+    pub async fn capture_file(
         &self,
         raw_token: Option<&str>,
-        params: IngestFileParams,
+        params: CaptureFileParams,
         upload: FileUpload,
-    ) -> Result<IngestFileResponse, ServerError> {
+    ) -> Result<CaptureFileResponse, ServerError> {
         self.authenticate(raw_token)?;
         check_size(&upload)?;
         let sensitive = params.sensitive.unwrap_or(false);
@@ -114,9 +114,9 @@ impl MnemosyneService {
         let content = Text::new(&text)
             .map_err(|_| ServerError::Unsupported(format!("`{file_name}` has no text")))?;
         let job = self
-            .ingest(
+            .capture_batch(
                 raw_token,
-                IngestRequest {
+                CaptureBatchRequest {
                     source_kind: params
                         .source_kind
                         .unwrap_or_else(|| Line::new("file").expect("a line")),
@@ -131,7 +131,7 @@ impl MnemosyneService {
                 },
             )
             .await?;
-        Ok(IngestFileResponse {
+        Ok(CaptureFileResponse {
             file_name,
             read_as,
             transcribed_by: transcript

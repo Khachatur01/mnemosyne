@@ -2,6 +2,7 @@
 //! content-addressed raw source archive.
 
 mod attachments;
+mod capture_jobs;
 mod changeset;
 mod error;
 mod memory;

@@ -18,6 +18,7 @@ getrandom.workspace = true
 mnemosyne-cli.workspace = true
 mnemosyne-core.workspace = true
 mnemosyne-llm.workspace = true
+mnemosyne-notify.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,7 +28,6 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-mnemosyne-notify.workspace = true
 mnemosyne-server.workspace = true
 mnemosyne-store.workspace = true
 tempfile.workspace = true

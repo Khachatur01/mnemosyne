@@ -1,6 +1,6 @@
 //! What the bot does with a Telegram update: the commands of a linked chat,
 //! conversation with the service's assistant for plain messages, button
-//! presses, and reminders pushed by the service. A linked chat holds the
+//! presses, and attention events pushed by the service. A linked chat holds the
 //! owner token; a chat that is not linked reaches nothing.
 
 use std::collections::HashMap;
@@ -19,13 +19,14 @@ use mnemosyne_llm::agent::{
     AssistantContext, PromptEntryType, ToolFuture, ToolRunner, assistant_tools, run_assistant,
 };
 use mnemosyne_llm::{ChatModel, ConversationMessage, LlmError};
+use mnemosyne_notify::AttentionEvent;
 
 use crate::api::{
     Button, CallbackQuery, MAX_DOWNLOAD_BYTES, Message, TelegramApi, TelegramConnector,
     TelegramError, TelegramFile, Update,
 };
 use crate::model::ModelError;
-use crate::state::{BotState, LinkedChat, PendingAction, PendingIngest, StateError};
+use crate::state::{BotState, LinkedChat, PendingAction, PendingCapture, StateError};
 
 /// Telegram refuses messages over 4096 characters.
 const MAX_MESSAGE_CHARS: usize = 3500;
@@ -37,23 +38,24 @@ const WRONG_CODE_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Telegram shows "typing…" for about five seconds.
 const TYPING_REFRESH: Duration = Duration::from_secs(4);
 
-const HELP: &str = "I keep your notes and reminders in Mnemosyne.\n\
+const HELP: &str = "I keep your notes, tables, and triggers in Mnemosyne.\n\
 \n\
 Pair this chat first: make a code on the bot's page, then send\n\
 /link CODE\n\
 \n\
 After that, just talk to me: ask about your people, projects and plans, tell me what \
-to remember, ask me to remind you of something or to go through your inbox.\n\
+to remember, create triggers, or review open ChangeSets.\n\
 \n\
-Send me voice messages and files (PDF, DOCX, text, audio): Mnemosyne transcribes or \
-reads them and proposes what is worth keeping.\n\
+Send me voice messages, photos, and files (PDF, DOCX, text, audio): Mnemosyne transcribes or \
+reads them and proposes ChangeSets for review.\n\
 \n\
 • /new — start a new conversation\n\
-• /capture TEXT — extract entries from a note, without conversation\n\
-• /inbox — review what was captured\n\
-• /reminders — what is coming, with Done and Cancel\n\
+• /capture TEXT — capture a note into a ChangeSet\n\
+• /changesets — review pending ChangeSets\n\
+• /triggers — active triggers, with Done and Snooze\n\
+• /brief — today's attention briefing\n\
 • /search WORDS — find entries\n\
-• /status — whether this chat is linked and reminders are on\n\
+• /status — whether this chat is linked and triggers are on\n\
 • /unlink — disconnect this chat";
 
 #[derive(Debug, thiserror::Error)]
@@ -71,35 +73,11 @@ pub enum PushError {
     State(#[from] StateError),
 }
 
-/// A reminder as the service's webhook channel posts it; only what the bot
-/// needs is read.
+/// An attention event as the service's webhook channel posts it.
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct PushedReminder {
-    pub event: PushedEvent,
+pub struct PushedAttention {
+    pub event: AttentionEvent,
     pub message: String,
-}
-
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct PushedEvent {
-    #[serde(default)]
-    pub event_id: String,
-    /// Present on v2 `AttentionEvent` payloads (`trg_<ulid>`).
-    #[serde(default)]
-    pub trigger_id: Option<String>,
-    /// `upcoming`, `due_today`, `overdue` (a deadline's notices) or `manual`.
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub condition_kind: Option<String>,
-    #[serde(default)]
-    pub delivery_mode: Option<String>,
-    /// The entry it is about, when it is about one.
-    #[serde(default)]
-    pub entry_path: Option<String>,
-    #[serde(default)]
-    pub context_entity_id: Option<String>,
-    #[serde(default)]
-    pub digest_events: Vec<String>,
 }
 
 /// What a chat has said to the assistant lately. Kept in memory only: a
@@ -235,31 +213,31 @@ impl Bot {
                 eprintln!("mnemosyne-telegram: {error}");
             }
         }
-        self.report_finished_ingests().await;
+        self.report_finished_captures().await;
         Ok(updates.len())
     }
 
-    /// Whether some chat waits for a message to be read; the bot then
+    /// Whether some chat waits for a file capture job; the bot then
     /// polls briefly so it can answer soon after.
-    pub fn waits_for_ingests(&self) -> bool {
-        !self.state.pending_ingests().is_empty()
+    pub fn waits_for_captures(&self) -> bool {
+        !self.state.pending_captures().is_empty()
     }
 
-    /// Tells each chat what was found in messages read in the background.
-    async fn report_finished_ingests(&self) {
-        for pending in self.state.pending_ingests() {
+    /// Tells each chat what was captured in files read in the background.
+    async fn report_finished_captures(&self) {
+        for pending in self.state.pending_captures() {
             let Some(chat) = self.state.chat(pending.chat_id) else {
-                let _ = self.state.forget_pending_ingest(&pending.job_id);
+                let _ = self.state.forget_pending_capture(&pending.job_id);
                 continue;
             };
             let Ok(client) = self.client_of(&chat) else {
                 continue;
             };
-            let job = match client.ingest_job(&pending.job_id).await {
+            let job = match client.capture_job(&pending.job_id).await {
                 Ok(job) if job.is_finished() => job,
                 Ok(_) => continue,
                 Err(error) if matches!(error.http_status(), Some(401 | 404)) => {
-                    let _ = self.state.forget_pending_ingest(&pending.job_id);
+                    let _ = self.state.forget_pending_capture(&pending.job_id);
                     continue;
                 }
                 Err(error) => {
@@ -268,28 +246,21 @@ impl Bot {
                 }
             };
             let answer = match (&job.report, &job.error, job.state.as_str()) {
-                (Some(report), _, _) if report.already_ingested => "Already captured.".to_owned(),
-                (Some(report), _, _) if report.proposed.is_empty() => format!(
-                    "Nothing new to keep from that ({} already known, {} set aside).",
-                    report.duplicates.len(),
+                (Some(report), _, _) if report.changeset_ids.is_empty() => format!(
+                    "Nothing new to capture from that ({} part(s), {} rejected).",
+                    report.parts,
                     report.rejected.len()
                 ),
-                (Some(report), _, _) => {
-                    let titles: Vec<String> = report
-                        .proposed
-                        .iter()
-                        .map(|proposal| format!("• {} ({})", proposal.title, proposal.entry_type))
-                        .collect();
-                    format!(
-                        "Captured for review:\n{}\nSee them with /inbox.",
-                        titles.join("\n")
-                    )
-                }
+                (Some(report), _, _) => format!(
+                    "Captured {} ChangeSet(s) with {} operation(s) for review.\nSee them with /changesets.",
+                    report.changeset_ids.len(),
+                    report.operations_total
+                ),
                 (None, Some(error), _) => format!("Could not read that: {error}"),
-                (None, None, state) => format!("Reading stopped ({state})."),
+                (None, None, state) => format!("Capture stopped ({state})."),
             };
             self.reply(pending.chat_id, &answer).await;
-            if let Err(error) = self.state.forget_pending_ingest(&pending.job_id) {
+            if let Err(error) = self.state.forget_pending_capture(&pending.job_id) {
                 eprintln!("mnemosyne-telegram: {error}");
             }
         }
@@ -303,11 +274,10 @@ impl Bot {
         }
     }
 
-    /// Sends a reminder to every linked chat (they all belong to the one
-    /// owner), with buttons: Done (for a deadline's notice, the deadline is
-    /// met and sends no more) and Snooze for ten minutes.
-    pub async fn send_reminder(&self, reminder: &PushedReminder) -> Result<usize, PushError> {
-        let event = &reminder.event;
+    /// Sends an attention event to every linked chat (they all belong to the
+    /// one owner), with Done and Snooze (10 min) buttons for non-digest events.
+    pub async fn send_attention(&self, attention: &PushedAttention) -> Result<usize, PushError> {
+        let event = &attention.event;
         let chats: Vec<i64> = self
             .state
             .linked_chats()
@@ -318,36 +288,14 @@ impl Bot {
             return Err(PushError::NotLinked);
         }
         let telegram = self.telegram().ok_or(PushError::NoTelegram)?;
+        let trigger_id = event.trigger_id.to_string();
         for chat_id in &chats {
             let mut buttons = Vec::new();
-            if let Some(trigger_id) = &event.trigger_id {
-                if event.digest_events.is_empty() {
-                    let id = self.state.remember_action(
-                        *chat_id,
-                        PendingAction::TriggerDone {
-                            trigger_id: trigger_id.clone(),
-                        },
-                    )?;
-                    buttons.push(Button {
-                        label: "Done".to_owned(),
-                        data: format!("{CALLBACK_PREFIX}{id}"),
-                    });
-                    let id = self.state.remember_action(
-                        *chat_id,
-                        PendingAction::TriggerSnooze {
-                            trigger_id: trigger_id.clone(),
-                        },
-                    )?;
-                    buttons.push(Button {
-                        label: "Snooze 10 min".to_owned(),
-                        data: format!("{CALLBACK_PREFIX}{id}"),
-                    });
-                }
-            } else if !event.event_id.is_empty() {
+            if event.digest_events.is_empty() {
                 let id = self.state.remember_action(
                     *chat_id,
-                    PendingAction::Dismiss {
-                        event_id: event.event_id.clone(),
+                    PendingAction::TriggerDone {
+                        trigger_id: trigger_id.clone(),
                     },
                 )?;
                 buttons.push(Button {
@@ -356,8 +304,8 @@ impl Bot {
                 });
                 let id = self.state.remember_action(
                     *chat_id,
-                    PendingAction::Snooze {
-                        event_id: event.event_id.clone(),
+                    PendingAction::TriggerSnooze {
+                        trigger_id: trigger_id.clone(),
                     },
                 )?;
                 buttons.push(Button {
@@ -368,7 +316,7 @@ impl Bot {
             telegram
                 .send_message(
                     *chat_id,
-                    &clip(&reminder.message, MAX_MESSAGE_CHARS),
+                    &clip(&attention.message, MAX_MESSAGE_CHARS),
                     &buttons,
                 )
                 .await?;
@@ -437,8 +385,9 @@ impl Bot {
             }
             Some("unlink") => self.unlink(chat_id).await,
             Some("status" | "whoami") => self.status(chat_id).await,
-            Some("inbox" | "changesets") => self.inbox(chat_id).await,
-            Some("reminders" | "tasks" | "commitments") => self.upcoming(chat_id).await,
+            Some("changesets") => self.changesets(chat_id).await,
+            Some("triggers") => self.triggers(chat_id).await,
+            Some("brief") => self.brief(chat_id).await,
             Some("search") => self.search(chat_id, argument).await,
             Some("new" | "reset") => {
                 self.forget_conversation(chat_id);
@@ -571,7 +520,7 @@ impl Bot {
     }
 
     /// Asks the service whether the chat's token still works and whether it
-    /// can send reminders.
+    /// can evaluate/deliver triggers.
     async fn status(&self, chat_id: i64) {
         let Some(chat) = self.state.chat(chat_id) else {
             return self.reply_not_linked(chat_id).await;
@@ -582,14 +531,14 @@ impl Bot {
         };
         match session {
             Ok(session) => {
-                let reminders = if session.reminders_available {
-                    "Reminders are on: they arrive here when a channel points at this bot."
+                let triggers = if session.triggers_available {
+                    "Triggers are on: attention events arrive here when a channel points at this bot."
                 } else {
-                    "Reminders are off at the service."
+                    "Triggers are off at the service."
                 };
                 self.reply(
                     chat_id,
-                    &format!("This chat is linked to Mnemosyne.\n{reminders}"),
+                    &format!("This chat is linked to Mnemosyne.\n{triggers}"),
                 )
                 .await;
             }
@@ -799,7 +748,7 @@ impl Bot {
 
     /// Sends a voice message, audio or file to Mnemosyne: voice/audio is
     /// transcribed and routed through `POST /v1/capture`; documents go to
-    /// `POST /v1/ingest/file`.
+    /// `POST /v1/capture/file`.
     async fn receive_file(
         &self,
         chat_id: i64,
@@ -882,7 +831,7 @@ impl Bot {
         }
 
         let outcome = client
-            .ingest_file(upload, Some("telegram"), Some(&reference), false)
+            .capture_file(upload, Some("telegram"), Some(&reference), false)
             .await;
         typing.abort();
         let response = match outcome {
@@ -907,7 +856,7 @@ impl Bot {
                 self.reply(chat_id, &part).await;
             }
         }
-        if let Err(error) = self.state.add_pending_ingest(PendingIngest {
+        if let Err(error) = self.state.add_pending_capture(PendingCapture {
             chat_id,
             job_id: response.job.job_id.clone(),
         }) {
@@ -1113,7 +1062,7 @@ impl Bot {
         }
     }
 
-    async fn inbox(&self, chat_id: i64) {
+    async fn changesets(&self, chat_id: i64) {
         let Some(chat) = self.state.chat(chat_id) else {
             return self.reply_not_linked(chat_id).await;
         };
@@ -1149,9 +1098,8 @@ impl Bot {
         }
     }
 
-    /// `/reminders`: what is coming and open deadlines, overdue ones first,
-    /// each with Done and Cancel.
-    async fn upcoming(&self, chat_id: i64) {
+    /// `/triggers`: active triggers, each with Done and Snooze (10 min) buttons.
+    async fn triggers(&self, chat_id: i64) {
         let Some(chat) = self.state.chat(chat_id) else {
             return self.reply_not_linked(chat_id).await;
         };
@@ -1160,53 +1108,57 @@ impl Bot {
             Err(error) => return self.report_failure(chat_id, &error).await,
         };
         let page = CliPage {
-            limit: Some(10),
+            limit: Some(ITEMS_PER_LIST),
             offset: None,
         };
-        let listing = match client.upcoming_reminders(None, page).await {
+        let listing = match client.list_triggers(Some("armed"), None, None, page).await {
             Ok(listing) => listing,
             Err(error) => return self.report_failure(chat_id, &error).await,
         };
-        let reminders = listing["reminders"].as_array().cloned().unwrap_or_default();
-        if reminders.is_empty() {
-            return self.reply(chat_id, "Nothing to come.").await;
+        let triggers = listing["triggers"].as_array().cloned().unwrap_or_default();
+        if triggers.is_empty() {
+            return self.reply(chat_id, "No active triggers.").await;
         }
-        let today = chrono::Utc::now().date_naive();
-        for reminder in &reminders {
-            let Some(reminder_id) = reminder["reminder_id"].as_str() else {
+        for trig in &triggers {
+            let Some(trigger_id) = trig["trigger_id"].as_str() else {
                 continue;
             };
-            let title = reminder["title"].as_str().unwrap_or("(untitled)");
-            let when = match reminder["due"]
+            let title = trig["title"].as_str().unwrap_or("(untitled)");
+            let kind = trig["condition"]["kind"].as_str().unwrap_or("trigger");
+            let state_label = trig["state"]["state"]
                 .as_str()
-                .and_then(|due| chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d").ok())
+                .or_else(|| trig["state"].as_str())
+                .unwrap_or("armed");
+            let when = trig["condition"]["due"]
+                .as_str()
+                .map(|due| format!("due {due}"))
+                .or_else(|| {
+                    trig["next_eval_at"]
+                        .as_str()
+                        .map(|next| format!("next {next}"))
+                })
+                .unwrap_or_else(|| kind.to_owned());
+            let mut text = format!("{title} [{kind}/{state_label}] — {when}");
+            if let Some(entities) = trig["linked_entities"].as_array()
+                && !entities.is_empty()
             {
-                Some(due) if due < today => format!("due {due}, overdue"),
-                Some(due) => format!("due {due}"),
-                None => {
-                    let next = reminder["next_fire_at"].as_str().unwrap_or_default();
-                    match reminder["repeat"].as_str() {
-                        Some("once") | None => format!("at {next}"),
-                        Some(repeat) => format!("{repeat}, next {next}"),
-                    }
+                let ids: Vec<&str> = entities.iter().filter_map(|v| v.as_str()).collect();
+                if !ids.is_empty() {
+                    text.push_str(&format!("\n[{}]", ids.join(", ")));
                 }
-            };
-            let mut text = format!("{title} — {when}");
-            if let Some(link) = reminder["link"].as_str() {
-                text.push_str(&format!("\n[{link}]"));
             }
             let mut buttons = Vec::new();
             for (label, action) in [
                 (
                     "Done",
-                    PendingAction::Finish {
-                        reminder_id: reminder_id.to_owned(),
+                    PendingAction::TriggerDone {
+                        trigger_id: trigger_id.to_owned(),
                     },
                 ),
                 (
-                    "Cancel",
-                    PendingAction::Cancel {
-                        reminder_id: reminder_id.to_owned(),
+                    "Snooze 10 min",
+                    PendingAction::TriggerSnooze {
+                        trigger_id: trigger_id.to_owned(),
                     },
                 ),
             ] {
@@ -1219,6 +1171,77 @@ impl Bot {
             }
             self.reply_with(chat_id, &text, &buttons).await;
         }
+    }
+
+    /// `/brief`: today's attention briefing (due triggers, drift warnings, stale entries).
+    async fn brief(&self, chat_id: i64) {
+        let Some(chat) = self.state.chat(chat_id) else {
+            return self.reply_not_linked(chat_id).await;
+        };
+        let client = match self.client_of(&chat) {
+            Ok(client) => client,
+            Err(error) => return self.report_failure(chat_id, &error).await,
+        };
+        let report = match client.get_briefing(Some("today"), None).await {
+            Ok(report) => report,
+            Err(error) => return self.report_failure(chat_id, &error).await,
+        };
+        let due = report["due_triggers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let drifts = report["drift_warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let stale = report["stale_entries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if due.is_empty() && drifts.is_empty() && stale.is_empty() {
+            return self
+                .reply(chat_id, "Nothing due in today's briefing.")
+                .await;
+        }
+        let mut lines = vec![format!(
+            "Today's briefing ({}):",
+            report["today"].as_str().unwrap_or("today")
+        )];
+        if !due.is_empty() {
+            lines.push(format!("Due triggers ({}):", due.len()));
+            for trig in due.iter().take(ITEMS_PER_LIST) {
+                lines.push(format!(
+                    "• {} [{}]",
+                    trig["title"].as_str().unwrap_or("(untitled)"),
+                    trig["condition"]["kind"].as_str().unwrap_or("trigger")
+                ));
+            }
+        }
+        if !drifts.is_empty() {
+            lines.push(format!("Drift warnings ({}):", drifts.len()));
+            for drift in drifts.iter().take(ITEMS_PER_LIST) {
+                let name = drift["entity_title"]
+                    .as_str()
+                    .or_else(|| drift["entity_id"].as_str())
+                    .unwrap_or("(entity)");
+                lines.push(format!(
+                    "• {} ({}d silent)",
+                    name,
+                    drift["silence_days"].as_i64().unwrap_or(0)
+                ));
+            }
+        }
+        if !stale.is_empty() {
+            lines.push(format!("Stale entries ({}):", stale.len()));
+            for entry in stale.iter().take(ITEMS_PER_LIST) {
+                lines.push(format!(
+                    "• {} (stale {})",
+                    entry["title"].as_str().unwrap_or("(entry)"),
+                    entry["stale_after"].as_str().unwrap_or("")
+                ));
+            }
+        }
+        self.reply(chat_id, &lines.join("\n")).await;
     }
     async fn search(&self, chat_id: i64, query: &str) {
         let Some(chat) = self.state.chat(chat_id) else {
@@ -1306,28 +1329,6 @@ impl Bot {
         };
         let mut follow_up: Option<ChangeSet> = None;
         let outcome = match &action {
-            PendingAction::Accept { .. } | PendingAction::Reject { .. } => {
-                Ok("Inbox review moves to ChangeSets; send /inbox.".to_owned())
-            }
-            PendingAction::Complete { .. } => {
-                Ok("Commitments are reminders now: send /reminders.".to_owned())
-            }
-            PendingAction::Finish { reminder_id } => client
-                .finish_reminder(reminder_id)
-                .await
-                .map(|_| "Done.".to_owned()),
-            PendingAction::Cancel { reminder_id } => client
-                .cancel_reminder(reminder_id)
-                .await
-                .map(|_| "Cancelled.".to_owned()),
-            PendingAction::Snooze { event_id } => client
-                .snooze_reminder(event_id, None)
-                .await
-                .map(|_| "Snoozed for 10 minutes.".to_owned()),
-            PendingAction::Dismiss { event_id } => client
-                .reminder_done(event_id)
-                .await
-                .map(|_| "Done.".to_owned()),
             PendingAction::ChangeSetRevert { changeset_id } => {
                 client.revert_changeset(changeset_id).await.map(|cs| {
                     follow_up = Some(cs);
@@ -1632,7 +1633,10 @@ mod tests {
     #[test]
     fn commands_split_from_their_arguments_and_bot_names() {
         assert_eq!(split_command("/link ABCD"), (Some("link"), "ABCD"));
-        assert_eq!(split_command("/inbox@my_bot"), (Some("inbox"), ""));
+        assert_eq!(
+            split_command("/changesets@my_bot"),
+            (Some("changesets"), "")
+        );
         assert_eq!(
             split_command("/search  two words "),
             (Some("search"), "two words")

@@ -51,25 +51,6 @@ const VIEWS = {
   settings: { render: settingsView, wide: false, nav: "settings", title: "Settings" },
 };
 
-// Redirect legacy bookmarks cleanly to the 5-view routes.
-const LEGACY_REDIRECTS = {
-  search: (route) => `#/knowledge${route.query.toString() ? `?${route.query}` : ""}`,
-  graph: () => "#/knowledge?view=graph",
-  changesets: () => "#/today",
-  briefing: () => "#/today",
-  remember: () => "#/today",
-  inbox: () => "#/today",
-  assistant: () => "#/ask?mode=chat",
-  ingest: () => "#/settings/export",
-  reminders: () => "#/today",
-  account: () => "#/settings/notifications",
-  admin: (route) => {
-    const seg = route.segments[0];
-    const map = { models: "models", types: "types", reminders: "notifications", general: "general", history: "general" };
-    return `#/settings/${map[seg] || "models"}`;
-  },
-};
-
 function themeLabel(pref) {
   return pref === "light" ? "Light" : pref === "dark" ? "Dark" : "Auto";
 }
@@ -367,10 +348,6 @@ export async function render() {
   }
 
   const route = currentRoute();
-  if (LEGACY_REDIRECTS[route.name]) {
-    location.replace(LEGACY_REDIRECTS[route.name](route));
-    return;
-  }
   const viewMeta = VIEWS[route.name];
   if (!viewMeta) {
     location.replace("#/today");

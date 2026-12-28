@@ -7,10 +7,11 @@ use std::process::ExitCode;
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use mnemosyne_cli::{
-    CliCaptureRequest, CliConverseTurn, CliCreateEntryRequest, CliEntryView, CliError, CliFile,
-    CliIngestJob, CliIngestRequest, CliMergeEntitiesRequest, CliNotificationPreferenceUpdate,
-    CliNotificationPreferenceView, CliPage, CliResolveEntityResponse, CliSearchRequest,
-    CliSourceFormat, MnemosyneRestClient, write_obsidian_bundle,
+    CliCaptureBatchRequest, CliCaptureJob, CliCaptureRequest, CliConverseTurn,
+    CliCreateEntryRequest, CliEntryView, CliError, CliFile, CliMergeEntitiesRequest,
+    CliNotificationPreferenceUpdate, CliNotificationPreferenceView, CliPage,
+    CliResolveEntityResponse, CliSearchRequest, CliSourceFormat, MnemosyneRestClient,
+    write_obsidian_bundle,
 };
 use mnemosyne_core::{
     ChangeSet, ClaimAttribution, ClarificationAnswer, ClarificationKind, ClarificationResponse,
@@ -83,7 +84,7 @@ fn file_at(path: &std::path::Path) -> Result<CliFile, CliError> {
     })
 }
 
-fn print_ingest_job(job: &CliIngestJob) {
+fn print_capture_job(job: &CliCaptureJob) {
     println!(
         "Job {}: {} ({}/{} parts)",
         job.job_id, job.state, job.parts_done, job.parts_total
@@ -94,35 +95,16 @@ fn print_ingest_job(job: &CliIngestJob) {
     let Some(report) = &job.report else {
         return;
     };
-    if report.already_ingested {
-        println!(
-            "Already ingested (raw {}); ingest with --force to extract again.",
-            report.raw_content_id
-        );
-        return;
-    }
     println!(
-        "Extracted with {}: {} changeset(s), {} proposed, {} duplicate(s), {} rejected",
+        "Captured with {} (raw {}): {} changeset(s), {} operation(s), {} rejected",
         report.extracted_by.as_deref().unwrap_or("no model"),
+        report.raw_archive_hash,
         report.changeset_ids.len(),
-        report.proposed.len(),
-        report.duplicates.len(),
+        report.operations_total,
         report.rejected.len()
     );
     if !report.changeset_ids.is_empty() {
         println!("ChangeSets: {}", report.changeset_ids.join(", "));
-    }
-    for entry in &report.proposed {
-        println!(
-            "- `{}` ({}): {}",
-            entry.inbox_path, entry.entry_type, entry.title
-        );
-    }
-    for duplicate in &report.duplicates {
-        println!(
-            "= {} (already in `{}`, {})",
-            duplicate.title, duplicate.existing_path, duplicate.reason
-        );
     }
     for rejected in &report.rejected {
         println!(
@@ -134,6 +116,9 @@ fn print_ingest_job(job: &CliIngestJob) {
     }
     for warning in &report.warnings {
         println!("! {warning}");
+    }
+    if let Some(stopped_after) = report.stopped_after {
+        println!("Stopped after {stopped_after} part(s).");
     }
 }
 
@@ -259,34 +244,8 @@ enum Command {
         hard: bool,
     },
 
-    /// Resolve a mention against identifiable entities.
-    Resolve {
-        query: String,
-        #[arg(long = "type")]
-        entry_type: Option<String>,
-    },
-
-    /// Merge source entity into target entity in one atomic transaction.
-    Merge {
-        #[arg(long = "source")]
-        source_id: String,
-        #[arg(long = "target")]
-        target_id: String,
-        #[arg(long = "body")]
-        merged_body: Option<String>,
-    },
-
-    /// Read temporal field history for an entry.
-    History {
-        entry_id: String,
-        #[arg(long)]
-        field: Option<String>,
-        #[arg(long = "as-of")]
-        as_of: Option<NaiveDate>,
-    },
-
-    /// Queue a file (or stdin) for extraction; returns at once.
-    Ingest {
+    /// Queue a file (or stdin) for background multi-part capture; returns at once.
+    CaptureBatch {
         path: Option<PathBuf>,
         #[arg(long, default_value = "cli")]
         source_kind: String,
@@ -302,8 +261,8 @@ enum Command {
         force: bool,
     },
 
-    /// Send any file for the server to read and queue for extraction.
-    IngestFile {
+    /// Send any file (.txt, .md, .json, .pdf, .docx, or audio) for background capture.
+    CaptureFile {
         path: PathBuf,
         #[arg(long, default_value = "cli")]
         source_kind: String,
@@ -326,69 +285,28 @@ enum Command {
         include_archived: bool,
     },
 
-    /// Your ingest jobs, newest first.
-    IngestJobs {
+    /// Your background capture jobs, newest first.
+    CaptureJobs {
         #[command(flatten)]
         page: PageArgs,
     },
 
-    /// One ingest job: its state, progress and, when done, the report.
-    IngestJob { job_id: String },
+    /// One capture job: its state, progress and, when done, the report.
+    CaptureJob { job_id: String },
 
-    /// Cancel a queued ingest job, or stop a running one after its current part.
-    CancelIngest { job_id: String },
+    /// Cancel a queued capture job, or stop a running one after its current part.
+    CaptureCancel { job_id: String },
 
-    /// Set a reminder for yourself: after a wait, at a time, on a schedule,
-    /// or a deadline.
-    Remind {
-        message: String,
-        #[arg(long = "in", conflicts_with_all = ["at", "cron", "due"])]
-        wait: Option<String>,
-        #[arg(long, conflicts_with_all = ["cron", "due"])]
-        at: Option<String>,
-        #[arg(long, conflicts_with = "due")]
-        cron: Option<String>,
-        #[arg(long, conflicts_with = "timezone")]
-        due: Option<NaiveDate>,
-        #[arg(long)]
-        timezone: Option<String>,
-        #[arg(long)]
-        link: Option<String>,
-        #[arg(long = "channel")]
-        channels: Vec<String>,
-    },
+    /// Retry a failed or cancelled capture job, resuming from completed parts.
+    CaptureRetry { job_id: String },
 
-    /// Reminders to come and open deadlines (overdue first).
-    Upcoming {
-        #[arg(long)]
-        link: Option<String>,
+    /// Show recent fired attention events and their delivery attempts.
+    Attention {
         #[command(flatten)]
         page: PageArgs,
     },
 
-    /// Cancel a reminder you set (its id from `upcoming`).
-    CancelReminder { reminder_id: String },
-
-    /// Mark a reminder done for good (its id from `upcoming`).
-    Finish { reminder_id: String },
-
-    /// Bring a sent reminder back later (its id from `reminders`).
-    Snooze {
-        event_id: String,
-        #[arg(long = "in")]
-        wait: Option<String>,
-    },
-
-    /// Mark a sent reminder done.
-    Done { event_id: String },
-
-    /// Show your recent reminders and how they were delivered.
-    Reminders {
-        #[command(flatten)]
-        page: PageArgs,
-    },
-
-    /// Show or change your reminder settings.
+    /// Show or change your notification preferences.
     Notify {
         #[command(subcommand)]
         action: NotifyCommand,
@@ -698,7 +616,7 @@ enum ExportCommand {
 
 #[derive(Debug, Subcommand)]
 enum AdminCommand {
-    /// Show owner names, models, entry types and reminder channels.
+    /// Show owner names, models, entry types and trigger notification channels.
     Show,
     /// Make one change, given as JSON.
     Apply { action: String },
@@ -713,9 +631,9 @@ enum AdminCommand {
 
 #[derive(Debug, Subcommand)]
 enum NotifyCommand {
-    /// Show your current reminder settings.
+    /// Show your current notification preferences.
     Show,
-    /// Change reminder settings; options left out keep their value.
+    /// Change notification preferences; options left out keep their value.
     Set {
         #[arg(long, conflicts_with = "disable")]
         enable: bool,
@@ -941,81 +859,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
         }
-        Command::Resolve { query, entry_type } => {
-            let resolved = client.resolve_entity(&query, entry_type.as_deref()).await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&resolved)?);
-            } else {
-                match resolved {
-                    CliResolveEntityResponse::Exact { entity } => {
-                        println!(
-                            "exact: {} ({}, {})",
-                            entity.entry_id, entity.entry_type, entity.title
-                        );
-                    }
-                    CliResolveEntityResponse::Ambiguous { candidates } => {
-                        println!("ambiguous ({} candidates):", candidates.len());
-                        for candidate in candidates {
-                            println!(
-                                "  - {} ({}, {})",
-                                candidate.entry_id, candidate.entry_type, candidate.title
-                            );
-                        }
-                    }
-                    CliResolveEntityResponse::NotFound => println!("not_found"),
-                }
-            }
-        }
-        Command::Merge {
-            source_id,
-            target_id,
-            merged_body,
-        } => {
-            let merged = client
-                .merge_entities(&CliMergeEntitiesRequest {
-                    source_id,
-                    target_id,
-                    merged_body,
-                })
-                .await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&merged)?);
-            } else {
-                println!(
-                    "Merged `{}` into `{}` ({} link(s) rewritten across {} entry/entries)",
-                    merged.source_id,
-                    merged.target_id,
-                    merged.links_rewritten,
-                    merged.updated_entries.len()
-                );
-            }
-        }
-        Command::History {
-            entry_id,
-            field,
-            as_of,
-        } => {
-            let history = client
-                .entity_history(&entry_id, field.as_deref(), as_of)
-                .await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&history)?);
-            } else if history.records.is_empty() {
-                println!("No history records.");
-            } else {
-                for record in &history.records {
-                    println!(
-                        "{}: {} = {} (from={:?}, to={:?})",
-                        record.recorded_at,
-                        record.field_name,
-                        record.value,
-                        record.valid_from,
-                        record.valid_to
-                    );
-                }
-            }
-        }
-        Command::Ingest {
+        Command::CaptureBatch {
             path,
             source_kind,
             source_reference,
@@ -1045,7 +889,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 _ => "stdin".to_owned(),
             });
             let job = client
-                .ingest(&CliIngestRequest {
+                .capture_batch(&CliCaptureBatchRequest {
                     source_kind,
                     source_reference,
                     format,
@@ -1059,19 +903,19 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 println!("{}", serde_json::to_string_pretty(&job)?);
             } else {
                 println!(
-                    "Queued as job {} ({} part(s)); follow it with `mnemosyne-cli ingest-job {}`.",
+                    "Queued as job {} ({} part(s)); follow it with `mnemosyne-cli capture-job {}`.",
                     job.job_id, job.parts_total, job.job_id
                 );
             }
         }
-        Command::IngestFile {
+        Command::CaptureFile {
             path,
             source_kind,
             source_reference,
             force,
         } => {
             let response = client
-                .ingest_file(
+                .capture_file(
                     file_at(&path)?,
                     Some(&source_kind),
                     source_reference.as_deref(),
@@ -1085,7 +929,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                     println!("Transcript:\n{transcript}\n");
                 }
                 println!(
-                    "Read `{}` as {}; queued as job {}; follow it with `mnemosyne-cli ingest-job {}`.",
+                    "Read `{}` as {}; queued as job {}; follow it with `mnemosyne-cli capture-job {}`.",
                     response.file_name, response.read_as, response.job.job_id, response.job.job_id
                 );
             }
@@ -1098,12 +942,12 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 println!("{}", transcript.text);
             }
         }
-        Command::IngestJobs { page } => {
-            let listing = client.ingest_jobs(page.into()).await?;
+        Command::CaptureJobs { page } => {
+            let listing = client.capture_jobs(page.into()).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&listing)?);
             } else if listing.jobs.is_empty() {
-                println!("No ingest jobs.");
+                println!("No capture jobs.");
             } else {
                 for job in &listing.jobs {
                     println!(
@@ -1119,22 +963,33 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 print_next_page(listing.page.and_then(|page| page.next_offset));
             }
         }
-        Command::IngestJob { job_id } => {
-            let job = client.ingest_job(&job_id).await?;
+        Command::CaptureJob { job_id } => {
+            let job = client.capture_job(&job_id).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&job)?);
             } else {
-                print_ingest_job(&job);
+                print_capture_job(&job);
             }
         }
-        Command::CancelIngest { job_id } => {
-            let job = client.cancel_ingest_job(&job_id).await?;
+        Command::CaptureCancel { job_id } => {
+            let job = client.cancel_capture_job(&job_id).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&job)?);
             } else if job.cancel_requested && job.state == "running" {
                 println!("Job {} stops after its current part.", job.job_id);
             } else {
                 println!("Job {} is {}.", job.job_id, job.state);
+            }
+        }
+        Command::CaptureRetry { job_id } => {
+            let job = client.retry_capture_job(&job_id).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&job)?);
+            } else {
+                println!(
+                    "Re-queued job {} ({}/{} parts done); follow it with `mnemosyne-cli capture-job {}`.",
+                    job.job_id, job.parts_done, job.parts_total, job.job_id
+                );
             }
         }
         Command::Admin { action } => match action {
@@ -1208,8 +1063,8 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
             } else {
                 println!("The token works.");
                 println!(
-                    "Reminders: {}",
-                    if session.reminders_available {
+                    "Triggers: {}",
+                    if session.triggers_available {
                         "available"
                     } else {
                         "not available"
@@ -1239,154 +1094,31 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
         }
-        Command::Remind {
-            message,
-            wait,
-            at,
-            cron,
-            due,
-            timezone,
-            link,
-            channels,
-        } => {
-            let mut request = serde_json::json!({ "message": message });
-            if let Some(due) = due {
-                request["due"] = serde_json::json!(due);
-            }
-            for (key, value) in [
-                ("in", wait),
-                ("at", at),
-                ("cron", cron),
-                ("timezone", timezone),
-                ("link", link),
-            ] {
-                if let Some(value) = value {
-                    request[key] = serde_json::Value::String(value);
-                }
-            }
-            if !channels.is_empty() {
-                request["channels"] = serde_json::json!(channels);
-            }
-            let view = client.set_reminder(&request).await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&view)?);
-            } else {
-                let when = match view["due"].as_str() {
-                    Some(due) => format!("due {due}"),
-                    None => format!("next {}", text_of(&view["next_fire_at"])),
-                };
-                println!(
-                    "Reminder {} set: {} ({}), {when}",
-                    text_of(&view["reminder_id"]),
-                    text_of(&view["message"]),
-                    text_of(&view["repeat"]),
-                );
-            }
-        }
-        Command::Upcoming { link, page } => {
-            let listing = client
-                .upcoming_reminders(link.as_deref(), page.into())
-                .await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&listing)?);
-            } else {
-                let reminders = listing["reminders"].as_array().cloned().unwrap_or_default();
-                if reminders.is_empty() {
-                    println!("Nothing to come.");
-                }
-                for reminder in &reminders {
-                    let when = match reminder["due"].as_str() {
-                        Some(due) => format!("due {due}"),
-                        None => text_of(&reminder["next_fire_at"]),
-                    };
-                    println!(
-                        "{when} {} ({}) {}{}",
-                        reminder["reminder_id"].as_str().unwrap_or("-"),
-                        text_of(&reminder["repeat"]),
-                        text_of(&reminder["title"]),
-                        reminder["link"]
-                            .as_str()
-                            .map(|link| format!(" [{link}]"))
-                            .unwrap_or_default()
-                    );
-                }
-                print_next_page(
-                    listing["page"]["next_offset"]
-                        .as_u64()
-                        .map(|next| next as usize),
-                );
-            }
-        }
-        Command::CancelReminder { reminder_id } => {
-            let view = client.cancel_reminder(&reminder_id).await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&view)?);
-            } else {
-                println!("Cancelled: {}", text_of(&view["message"]));
-            }
-        }
-        Command::Finish { reminder_id } => {
-            let view = client.finish_reminder(&reminder_id).await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&view)?);
-            } else {
-                println!("Done: {}", text_of(&view["message"]));
-            }
-        }
-        Command::Snooze { event_id, wait } => {
-            let view = client.snooze_reminder(&event_id, wait.as_deref()).await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&view)?);
-            } else {
-                println!("Snoozed until {}", text_of(&view["next_fire_at"]));
-            }
-        }
-        Command::Done { event_id } => {
-            let reply = client.reminder_done(&event_id).await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&reply)?);
-            } else {
-                println!("Done.");
-            }
-        }
-        Command::Reminders { page } => {
-            let response = client.list_reminders(page.into()).await?;
+        Command::Attention { page } => {
+            let response = client.list_attention_events(page.into()).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&response)?);
-            } else if response.reminders.is_empty() {
-                println!("No reminders yet.");
+            } else if response.events.is_empty() {
+                println!("No attention events yet.");
             } else {
-                for reminder in &response.reminders {
-                    let deliveries = reminder
-                        .deliveries
+                for evt in &response.events {
+                    let attempts = evt
+                        .attempts
                         .iter()
-                        .map(|status| format!("{}: {}", status.channel, status.state))
+                        .map(|attempt| format!("{}: {}", attempt.channel_name, attempt.status))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let place = reminder
-                        .entry_path
-                        .as_ref()
-                        .map(|path| format!(" [{path}]"))
-                        .unwrap_or_default();
-                    let due = reminder
-                        .due
-                        .map(|due| format!(" (due {due})"))
-                        .unwrap_or_default();
                     println!(
-                        "{created} {id} {kind}{place}{due} {title}{deliveries}{done}",
-                        created = reminder.created_at.format("%Y-%m-%d %H:%M"),
-                        id = reminder.event_id,
-                        kind = reminder.kind,
-                        title = reminder.title,
-                        deliveries = if deliveries.is_empty() {
+                        "{fired} {id} [{kind}/{mode}] {title}{attempts}",
+                        fired = evt.fired_at.format("%Y-%m-%d %H:%M"),
+                        id = evt.event_id,
+                        kind = evt.condition_kind,
+                        mode = evt.delivery_mode,
+                        title = evt.title,
+                        attempts = if attempts.is_empty() {
                             String::new()
                         } else {
-                            format!(" — {deliveries}")
-                        },
-                        done = if reminder.done_at.is_some() {
-                            " (done)"
-                        } else {
-                            ""
+                            format!(" — {attempts}")
                         },
                     );
                 }
@@ -2465,7 +2197,7 @@ fn print_admin_overview(overview: &serde_json::Value) {
             owner_names.join(", ")
         }
     );
-    for (task, label) in [("assistant", "Assistant"), ("extraction", "Extraction")] {
+    for (task, label) in [("assistant", "Assistant"), ("capture", "Capture")] {
         if let Some(text) = settings["instructions"][task].as_str() {
             let first_line = text.lines().next().unwrap_or_default();
             let more = if text.lines().nth(1).is_some() {
@@ -2526,12 +2258,12 @@ fn print_admin_overview(overview: &serde_json::Value) {
     println!();
     print_entry_types(&list(&settings["types"]));
 
-    let reminders = &settings["reminders"];
+    let triggers = &settings["triggers"];
     println!(
-        "\nReminders: every {} s, up to {} attempts, give up after {} h",
-        reminders["tick_seconds"], reminders["max_attempts"], reminders["max_delivery_age_hours"]
+        "\nTriggers: every {} s, up to {} attempts, give up after {} h",
+        triggers["tick_seconds"], triggers["max_attempts"], triggers["max_delivery_age_hours"]
     );
-    for channel in list(&reminders["channels"]) {
+    for channel in list(&triggers["channels"]) {
         println!(
             "  channel {}: {}{}",
             text_of(&channel["name"]),
@@ -2578,7 +2310,7 @@ fn print_notification_preferences(view: &CliNotificationPreferenceView) {
         }
     };
     println!(
-        "Reminders {} (from {})",
+        "Notifications {} (from {})",
         if preference.enabled { "on" } else { "off" },
         view.source
     );
@@ -2661,18 +2393,25 @@ mod tests {
             "mnemosyne-cli",
             "--token",
             "mem_test_token_12345",
+            "entity",
             "resolve",
             "Aram",
             "--type",
             "person",
         ])
         .unwrap();
-        assert!(matches!(resolve.command, Command::Resolve { .. }));
+        assert!(matches!(
+            resolve.command,
+            Command::Entity {
+                action: EntityCommand::Resolve { .. }
+            }
+        ));
 
         let merge = CliArgs::try_parse_from([
             "mnemosyne-cli",
             "--token",
             "mem_test_token_12345",
+            "entity",
             "merge",
             "--source",
             "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -2680,10 +2419,16 @@ mod tests {
             "ent_01ARZ3NDEKTSV4RRFFQ69G5FAW",
         ])
         .unwrap();
-        assert!(matches!(merge.command, Command::Merge { .. }));
+        assert!(matches!(
+            merge.command,
+            Command::Entity {
+                action: EntityCommand::Merge { .. }
+            }
+        ));
 
         let history = CliArgs::try_parse_from([
             "mnemosyne-cli",
+            "entity",
             "history",
             "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "--field",
@@ -2692,13 +2437,18 @@ mod tests {
             "2026-06-01",
         ])
         .unwrap();
-        assert!(matches!(history.command, Command::History { .. }));
+        assert!(matches!(
+            history.command,
+            Command::Entity {
+                action: EntityCommand::History { .. }
+            }
+        ));
 
-        let ingest = CliArgs::try_parse_from([
+        let batch = CliArgs::try_parse_from([
             "mnemosyne-cli",
             "--token",
             "mem_test_token_12345",
-            "ingest",
+            "capture-batch",
             "--format",
             "chat-json",
             "--owner",
@@ -2707,8 +2457,8 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(
-            ingest.command,
-            Command::Ingest {
+            batch.command,
+            Command::CaptureBatch {
                 format: CliSourceFormat::ChatJson,
                 ..
             }
@@ -2716,53 +2466,49 @@ mod tests {
     }
 
     #[test]
-    fn reminder_commands_parse() {
-        let deadline = CliArgs::try_parse_from([
-            "mnemosyne-cli",
-            "remind",
-            "File taxes",
-            "--due",
-            "2027-03-09",
-            "--link",
-            "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV",
-        ])
-        .unwrap();
+    fn trigger_and_notify_commands_parse() {
         assert!(matches!(
-            deadline.command,
-            Command::Remind {
-                due: Some(_),
-                wait: None,
-                ..
-            }
-        ));
-        assert!(
             CliArgs::try_parse_from([
                 "mnemosyne-cli",
-                "remind",
-                "File taxes",
-                "--due",
-                "2027-03-09",
-                "--in",
-                "10m",
+                "trigger",
+                "list",
+                "--state",
+                "armed",
+                "--kind",
+                "deadline",
             ])
-            .is_err()
-        );
-        let upcoming = CliArgs::try_parse_from([
-            "mnemosyne-cli",
-            "upcoming",
-            "--link",
-            "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV",
-        ])
-        .unwrap();
-        assert!(matches!(
-            upcoming.command,
-            Command::Upcoming { link: Some(_), .. }
+            .unwrap()
+            .command,
+            Command::Trigger {
+                action: TriggerCommand::List { .. }
+            }
         ));
         assert!(matches!(
-            CliArgs::try_parse_from(["mnemosyne-cli", "finish", "0123456789abcdef"])
+            CliArgs::try_parse_from([
+                "mnemosyne-cli",
+                "trigger",
+                "done",
+                "trg_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            ])
+            .unwrap()
+            .command,
+            Command::Trigger {
+                action: TriggerCommand::Done { .. }
+            }
+        ));
+        assert!(matches!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "notify", "show"])
                 .unwrap()
                 .command,
-            Command::Finish { .. }
+            Command::Notify {
+                action: NotifyCommand::Show
+            }
+        ));
+        assert!(matches!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "attention", "--limit", "10"])
+                .unwrap()
+                .command,
+            Command::Attention { .. }
         ));
     }
 
@@ -3008,6 +2754,36 @@ mod tests {
             Command::Export {
                 action: ExportCommand::Obsidian { .. }
             }
+        ));
+        assert!(matches!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "capture-retry", "0123456789abcdef"])
+                .unwrap()
+                .command,
+            Command::CaptureRetry { .. }
+        ));
+        assert!(matches!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "capture-jobs"])
+                .unwrap()
+                .command,
+            Command::CaptureJobs { .. }
+        ));
+        assert!(matches!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "capture-job", "0123456789abcdef"])
+                .unwrap()
+                .command,
+            Command::CaptureJob { .. }
+        ));
+        assert!(matches!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "capture-cancel", "0123456789abcdef"])
+                .unwrap()
+                .command,
+            Command::CaptureCancel { .. }
+        ));
+        assert!(matches!(
+            CliArgs::try_parse_from(["mnemosyne-cli", "capture-file", "notes.pdf"])
+                .unwrap()
+                .command,
+            Command::CaptureFile { .. }
         ));
         assert!(matches!(
             CliArgs::try_parse_from(["mnemosyne-cli", "export", "json", "snapshot.json"])

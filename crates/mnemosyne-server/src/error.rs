@@ -1,9 +1,9 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use mnemosyne_capture::CaptureError;
 use mnemosyne_config::ConfigError;
 use mnemosyne_core::{CheckedValueError, LifecycleError};
-use mnemosyne_ingest::IngestError;
 use mnemosyne_llm::LlmError;
 use mnemosyne_notify::NotifyError;
 use mnemosyne_okf::OkfError;
@@ -107,17 +107,17 @@ impl From<NotifyError> for ServerError {
     }
 }
 
-impl From<IngestError> for ServerError {
-    fn from(error: IngestError) -> Self {
+impl From<CaptureError> for ServerError {
+    fn from(error: CaptureError) -> Self {
         match error {
-            IngestError::InvalidSource(reason) | IngestError::InvalidProposal(reason) => {
+            CaptureError::InvalidSource(reason) | CaptureError::InvalidProposal(reason) => {
                 Self::BadRequest(reason)
             }
-            IngestError::NotConfigured(reason) => Self::NotConfigured(reason),
-            IngestError::Llm(llm_error) => llm_error.into(),
-            IngestError::Store(store_error) => Self::Store(store_error),
-            IngestError::Okf(okf_error) => Self::Okf(okf_error),
-            IngestError::Queue(reason) => Self::Config(format!("ingest queue: {reason}")),
+            CaptureError::NotConfigured(reason) => Self::NotConfigured(reason),
+            CaptureError::Llm(llm_error) => llm_error.into(),
+            CaptureError::Store(store_error) => Self::Store(store_error),
+            CaptureError::Okf(okf_error) => Self::Okf(okf_error),
+            CaptureError::Queue(reason) => Self::Config(format!("capture job store: {reason}")),
         }
     }
 }

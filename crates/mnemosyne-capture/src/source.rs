@@ -4,9 +4,9 @@ use std::pin::Pin;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::error::IngestError;
+use crate::error::CaptureError;
 
-pub type IngestFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, IngestError>> + Send + 'a>>;
+pub type CaptureFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CaptureError>> + Send + 'a>>;
 
 /// How a raw payload is to be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -20,7 +20,7 @@ pub enum SourceFormat {
     ChatJson,
 }
 
-/// One piece of raw material to ingest, exactly as captured.
+/// One piece of raw material to capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceInput {
     /// Where it came from, such as `telegram`, `chat-export`, `mcp`.
@@ -40,11 +40,10 @@ impl SourceInput {
 }
 
 /// A pull-based source of raw material (message history, mailboxes,
-/// calendars). Implemented by the Telegram and import connectors; the
-/// scheduler polls each connector and feeds what it returns to the pipeline.
+/// calendars).
 pub trait Connector: Send + Sync {
     fn name(&self) -> &str;
 
     /// New material since the previous successful poll.
-    fn poll<'a>(&'a self) -> IngestFuture<'a, Vec<SourceInput>>;
+    fn poll<'a>(&'a self) -> CaptureFuture<'a, Vec<SourceInput>>;
 }

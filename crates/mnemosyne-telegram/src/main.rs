@@ -28,7 +28,7 @@ struct BotArgs {
     #[arg(long, env = "MNEMOSYNE_URL", default_value = "http://127.0.0.1:8080")]
     url: String,
 
-    /// Where the bot serves its page, its API and the reminder endpoint.
+    /// Where the bot serves its page, its API and the attention endpoint.
     #[arg(
         long,
         env = "MNEMOSYNE_TELEGRAM_LISTEN",
@@ -36,8 +36,8 @@ struct BotArgs {
     )]
     listen: SocketAddr,
 
-    /// The reminder endpoint as the service reaches it (default:
-    /// `http://<listen>/reminders`).
+    /// The attention endpoint as the service reaches it (default:
+    /// `http://<listen>/attention`).
     #[arg(long, env = "MNEMOSYNE_TELEGRAM_PUSH_URL")]
     push_url: Option<String>,
 
@@ -109,17 +109,17 @@ async fn run(args: BotArgs) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             address.ip().to_string()
         };
-        format!("http://{host}:{}/reminders", address.port())
+        format!("http://{host}:{}/attention", address.port())
     });
     eprintln!(
-        "mnemosyne-telegram: page at http://{address}/, reminders at {push_url}, service at {}",
+        "mnemosyne-telegram: page at http://{address}/, attention at {push_url}, service at {}",
         args.url
     );
     let app = manage_router(bot.clone(), push_url).merge(push_router(bot.clone()));
     let server = axum::serve(listener, app);
     tokio::spawn(async move {
         if let Err(error) = server.await {
-            eprintln!("mnemosyne-telegram: the page and reminder endpoint stopped: {error}");
+            eprintln!("mnemosyne-telegram: the page and attention endpoint stopped: {error}");
         }
     });
 
@@ -130,7 +130,7 @@ async fn run(args: BotArgs) -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             // While a message is being read, poll briefly to answer soon after.
-            let timeout = if bot.waits_for_ingests() {
+            let timeout = if bot.waits_for_captures() {
                 PENDING_POLL_SECONDS
             } else {
                 POLL_TIMEOUT_SECONDS

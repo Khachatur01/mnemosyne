@@ -1,14 +1,9 @@
 //! What the bot remembers between runs, in its state directory: its
 //! Telegram token, the owner token it reaches the service with and its
-//! reminder push secret (all sealed, see [`crate::secrets`]), which chats
+//! attention push secret (all sealed, see [`crate::secrets`]), which chats
 //! are paired, pending pairing codes and button actions, the conversation
 //! settings, and how far it has read Telegram's updates. One JSON file,
 //! readable by the bot's user only, replaced atomically on each change.
-//!
-//! Files written before stay readable: fields that no longer exist
-//! (principal, token id, display name, default space, the space of an
-//! action) are ignored, and the owner token each chat used to hold becomes
-//! the bot's own.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,7 +14,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
 use mnemosyne_core::ClarificationAnswer;
-use mnemosyne_llm::TaskRoute;
+use mnemosyne_llm::ModelTarget;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
@@ -60,45 +55,12 @@ pub enum StateError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingAction {
-    Accept {
-        inbox_path: String,
-    },
-    Reject {
-        inbox_path: String,
-    },
-    /// A button from an earlier build (commitments are reminders now); it
-    /// stays readable so saved state loads.
-    Complete {
-        path: String,
-    },
-    /// Mark a reminder done for good (a deadline is met).
-    Finish {
-        reminder_id: String,
-    },
-    /// Cancel a reminder.
-    Cancel {
-        reminder_id: String,
-    },
-    /// Bring a sent reminder back in ten minutes.
-    Snooze {
-        event_id: String,
-    },
-    /// Mark a sent reminder done.
-    Dismiss {
-        event_id: String,
-    },
     /// Revert an auto-applied ChangeSet.
-    ChangeSetRevert {
-        changeset_id: String,
-    },
+    ChangeSetRevert { changeset_id: String },
     /// Commit a pending_review ChangeSet.
-    ChangeSetCommit {
-        changeset_id: String,
-    },
+    ChangeSetCommit { changeset_id: String },
     /// Reject a pending_review or needs_clarification ChangeSet.
-    ChangeSetReject {
-        changeset_id: String,
-    },
+    ChangeSetReject { changeset_id: String },
     /// Resolve one clarification question on a ChangeSet.
     ChangeSetResolve {
         changeset_id: String,
@@ -106,13 +68,9 @@ pub enum PendingAction {
         answer: ClarificationAnswer,
     },
     /// Mark a unified Trigger done.
-    TriggerDone {
-        trigger_id: String,
-    },
+    TriggerDone { trigger_id: String },
     /// Snooze a unified Trigger.
-    TriggerSnooze {
-        trigger_id: String,
-    },
+    TriggerSnooze { trigger_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,9 +174,9 @@ struct StateData {
     next_update_id: i64,
     #[serde(default)]
     chats: BTreeMap<i64, LinkedChat>,
-    /// Ingest jobs whose result a chat is waiting for.
+    /// Capture jobs whose result a chat is waiting for.
     #[serde(default)]
-    pending_ingests: Vec<PendingIngest>,
+    pending_captures: Vec<PendingCapture>,
     /// Sealed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     telegram_token: Option<String>,
@@ -240,16 +198,16 @@ struct StateData {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_providers: BTreeMap<String, StoredProvider>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    model_routes: Vec<TaskRoute>,
+    model_routes: Vec<ModelTarget>,
     /// The owner's instructions for the bot's own model; none uses the
     /// service's assistant instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instructions: Option<String>,
 }
 
-/// A message being read in the background; its chat hears the result.
+/// A file being captured in the background; its chat hears the result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingIngest {
+pub struct PendingCapture {
     pub chat_id: i64,
     pub job_id: String,
 }
@@ -485,7 +443,7 @@ impl BotState {
         self.lock().model_providers.clone()
     }
 
-    pub fn model_routes(&self) -> Vec<TaskRoute> {
+    pub fn model_routes(&self) -> Vec<ModelTarget> {
         self.lock().model_routes.clone()
     }
 
@@ -493,7 +451,7 @@ impl BotState {
     pub fn set_model(
         &self,
         providers: BTreeMap<String, StoredProvider>,
-        routes: Vec<TaskRoute>,
+        routes: Vec<ModelTarget>,
     ) -> Result<(), StateError> {
         let mut data = self.lock();
         data.model_providers = providers;
@@ -586,19 +544,19 @@ impl BotState {
         self.save(&data)
     }
 
-    pub fn add_pending_ingest(&self, pending: PendingIngest) -> Result<(), StateError> {
+    pub fn add_pending_capture(&self, pending: PendingCapture) -> Result<(), StateError> {
         let mut data = self.lock();
-        data.pending_ingests.push(pending);
+        data.pending_captures.push(pending);
         self.save(&data)
     }
 
-    pub fn pending_ingests(&self) -> Vec<PendingIngest> {
-        self.lock().pending_ingests.clone()
+    pub fn pending_captures(&self) -> Vec<PendingCapture> {
+        self.lock().pending_captures.clone()
     }
 
-    pub fn forget_pending_ingest(&self, job_id: &str) -> Result<(), StateError> {
+    pub fn forget_pending_capture(&self, job_id: &str) -> Result<(), StateError> {
         let mut data = self.lock();
-        data.pending_ingests
+        data.pending_captures
             .retain(|pending| pending.job_id != job_id);
         self.save(&data)
     }
@@ -671,8 +629,8 @@ mod tests {
         let id = state
             .remember_action(
                 7,
-                PendingAction::Finish {
-                    reminder_id: "0123456789abcdef".into(),
+                PendingAction::TriggerDone {
+                    trigger_id: "trg_01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
                 },
             )
             .unwrap();
@@ -737,52 +695,12 @@ mod tests {
     }
 
     #[test]
-    fn a_file_from_before_keeps_its_chats_and_gives_the_bot_their_token() {
-        let directory = tempfile::tempdir().unwrap();
-        fs::write(
-            directory.path().join("state.json"),
-            r#"{
-              "next_update_id": 3,
-              "chats": { "7": {
-                "principal_id": "alice", "display_name": "Alice",
-                "token_id": "tok", "token": "secret", "default_space": "private",
-                "actions": [{ "id": "ab", "action":
-                  { "kind": "complete", "space": "private", "path": "commitments/x.md" } }]
-              } },
-              "pending_ingests": [{ "chat_id": 7, "space": "private", "job_id": "job-1" }]
-            }"#,
-        )
-        .unwrap();
-        let state = BotState::open(directory.path()).unwrap();
-        assert!(state.chat(7).is_some());
-        assert_eq!(state.server_token().unwrap().as_deref(), Some("secret"));
-        assert!(
-            !fs::read_to_string(directory.path().join("state.json"))
-                .unwrap()
-                .contains("\"secret\""),
-            "the chat no longer holds it in the clear"
-        );
-        assert_eq!(
-            state.pending_action(7, "ab"),
-            Some(PendingAction::Complete {
-                path: "commitments/x.md".into()
-            }),
-            "a button from an earlier build still loads"
-        );
-        assert_eq!(state.pending_ingests()[0].job_id, "job-1");
-        state.import(Some("123:OLD"), Some("push")).unwrap();
-        state.import(Some("123:NEWER"), None).unwrap();
-        assert_eq!(state.telegram_token().unwrap().as_deref(), Some("123:OLD"));
-        assert_eq!(state.push_secret().unwrap(), "push");
-    }
-
-    #[test]
     fn old_actions_expire_bad_settings_and_a_damaged_file_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let state = BotState::open(directory.path()).unwrap();
         state.link(1, LinkedChat::new(None)).unwrap();
-        let action = || PendingAction::Reject {
-            inbox_path: "inbox/x.md".into(),
+        let action = || PendingAction::ChangeSetReject {
+            changeset_id: "chg_01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
         };
         let first = state.remember_action(1, action()).unwrap();
         for _ in 0..MAX_PENDING_ACTIONS {

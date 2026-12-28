@@ -999,7 +999,7 @@ async fn transcribe_respects_sensitive_flag_and_allow_sensitive() {
 }
 
 #[tokio::test]
-async fn multipart_bulk_ingest_creates_changesets_and_never_auto_applies() {
+async fn multipart_bulk_capture_creates_changesets_and_never_auto_applies() {
     let part1_llm = json!({
         "summary": "Tile selection decision",
         "operations": [{
@@ -1021,7 +1021,7 @@ async fn multipart_bulk_ingest_creates_changesets_and_never_auto_applies() {
     .to_string();
 
     // Part 3 writes to an auto_apply table from an owner-direct source (`web`);
-    // bulk ingest must still force `pending_review` (`auto_apply_hint: Some(false)`).
+    // bulk capture must still force `pending_review` (`auto_apply_hint: Some(false)`).
     let part3_llm = json!({
         "summary": "Paid tile supplier",
         "operations": [{
@@ -1037,8 +1037,8 @@ async fn multipart_bulk_ingest_creates_changesets_and_never_auto_applies() {
     })
     .to_string();
 
-    // Second job submitted via POST /v1/ingest (single part).
-    let ingest_post_llm = json!({
+    // Second job submitted via POST /v1/capture/batch (single part).
+    let batch_post_llm = json!({
         "summary": "Painter scheduled",
         "operations": [{
             "op": "create_note",
@@ -1052,8 +1052,8 @@ async fn multipart_bulk_ingest_creates_changesets_and_never_auto_applies() {
     .to_string();
 
     let chat = Arc::new(ScriptedChatModel::new(
-        "scripted/bulk-ingest",
-        [part1_llm, part2_llm, part3_llm, ingest_post_llm],
+        "scripted/bulk-capture",
+        [part1_llm, part2_llm, part3_llm, batch_post_llm],
     ));
     let server = start_server_with_chat(chat).await;
     let http = Client::new();
@@ -1065,7 +1065,7 @@ async fn multipart_bulk_ingest_creates_changesets_and_never_auto_applies() {
         .post(format!("{base}/v1/admin/actions"))
         .bearer_auth(OWNER_TOKEN)
         .json(&json!({
-            "action": "set_ingest_settings",
+            "action": "update_capture",
             "settings": { "max_part_chars": 110 }
         }))
         .send()
@@ -1080,10 +1080,10 @@ async fn multipart_bulk_ingest_creates_changesets_and_never_auto_applies() {
         "Paid TileWorks $1850 on 2026-08-12 for kitchen tiles delivery and grout."
     );
 
-    // 1. Queue multi-part Markdown file via POST /v1/ingest/file.
+    // 1. Queue multi-part Markdown file via POST /v1/capture/file.
     let file_resp = http
         .post(format!(
-            "{base}/v1/ingest/file?file_name=renovation-log.md&source_kind=web"
+            "{base}/v1/capture/file?file_name=renovation-log.md&source_kind=web"
         ))
         .bearer_auth(OWNER_TOKEN)
         .header("content-type", "text/markdown")
@@ -1096,9 +1096,9 @@ async fn multipart_bulk_ingest_creates_changesets_and_never_auto_applies() {
     let file_job_id = file_body["job"]["job_id"].as_str().unwrap().to_owned();
     assert_eq!(file_body["job"]["parts_total"], 3);
 
-    // 2. Queue single-part note via POST /v1/ingest.
-    let ingest_resp = http
-        .post(format!("{base}/v1/ingest"))
+    // 2. Queue single-part note via POST /v1/capture/batch.
+    let batch_resp = http
+        .post(format!("{base}/v1/capture/batch"))
         .bearer_auth(OWNER_TOKEN)
         .json(&json!({
             "source_kind": "note",
@@ -1109,17 +1109,17 @@ async fn multipart_bulk_ingest_creates_changesets_and_never_auto_applies() {
         .send()
         .await
         .unwrap();
-    assert_eq!(ingest_resp.status(), StatusCode::ACCEPTED);
-    let ingest_body: Value = ingest_resp.json().await.unwrap();
-    let note_job_id = ingest_body["job_id"].as_str().unwrap().to_owned();
+    assert_eq!(batch_resp.status(), StatusCode::ACCEPTED);
+    let batch_body: Value = batch_resp.json().await.unwrap();
+    let note_job_id = batch_body["job_id"].as_str().unwrap().to_owned();
 
     // 3. Process queued jobs.
-    let processed = server.service.process_ingest_queue().await.unwrap();
+    let processed = server.service.process_capture_queue().await.unwrap();
     assert_eq!(processed, 2);
 
     // 4. Inspect finished file job.
     let job_1: Value = http
-        .get(format!("{base}/v1/ingest/jobs/{file_job_id}"))
+        .get(format!("{base}/v1/capture/jobs/{file_job_id}"))
         .bearer_auth(OWNER_TOKEN)
         .send()
         .await
@@ -1132,10 +1132,10 @@ async fn multipart_bulk_ingest_creates_changesets_and_never_auto_applies() {
     assert_eq!(job_1["parts_total"], 3);
     let cs_ids_1 = job_1["report"]["changeset_ids"].as_array().unwrap();
     assert_eq!(cs_ids_1.len(), 2, "only non-empty parts create ChangeSets");
-    assert_eq!(job_1["report"]["proposed"].as_array().unwrap().len(), 2);
+    assert_eq!(job_1["report"]["operations_total"], 2);
 
     let job_2: Value = http
-        .get(format!("{base}/v1/ingest/jobs/{note_job_id}"))
+        .get(format!("{base}/v1/capture/jobs/{note_job_id}"))
         .bearer_auth(OWNER_TOKEN)
         .send()
         .await
@@ -1184,4 +1184,278 @@ async fn multipart_bulk_ingest_creates_changesets_and_never_auto_applies() {
             .iter()
             .any(|cs| cs["source_reference"] == "schedule-memo")
     );
+}
+
+#[tokio::test]
+async fn capture_job_retry_resumes_from_completed_parts_and_rejects_done() {
+    let part1_llm = json!({
+        "summary": "Part 1 decision",
+        "operations": [{
+            "op": "create_note",
+            "entry_type": "decision",
+            "title": "Use cedar siding",
+            "body": "Decided on cedar siding for the garage.",
+            "attribution": "stated-by-owner",
+            "quotes": ["Decided on cedar siding for the garage."]
+        }]
+    })
+    .to_string();
+
+    let part2_llm = json!({
+        "summary": "Part 2 event",
+        "operations": [{
+            "op": "create_note",
+            "entry_type": "event",
+            "title": "Cedar delivery",
+            "body": "Cedar siding arrives next Thursday.",
+            "attribution": "stated-by-owner",
+            "quotes": ["Cedar siding arrives next Thursday."]
+        }]
+    })
+    .to_string();
+
+    // Only script part 1 initially; part 2 will fail when ScriptedChatModel runs out of answers.
+    let chat = Arc::new(ScriptedChatModel::new(
+        "scripted/retry-capture",
+        [part1_llm],
+    ));
+    let server = start_server_with_chat(chat.clone()).await;
+    let http = Client::new();
+    let base = &server.base_url;
+
+    let admin_resp = http
+        .post(format!("{base}/v1/admin/actions"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "action": "update_capture",
+            "settings": { "max_part_chars": 60 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_resp.status(), StatusCode::OK);
+
+    let queued: Value = http
+        .post(format!("{base}/v1/capture/batch"))
+        .bearer_auth(OWNER_TOKEN)
+        .json(&json!({
+            "source_kind": "note",
+            "source_reference": "siding-plan.md",
+            "format": "markdown",
+            "content": "Decided on cedar siding for the garage.\n\nCedar siding arrives next Thursday."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_id = queued["job_id"].as_str().unwrap().to_owned();
+    assert_eq!(queued["parts_total"], 2);
+    assert_eq!(queued["retryable"], false);
+
+    // Part 1 succeeds, part 2 fails.
+    assert_eq!(server.service.process_capture_queue().await.unwrap(), 1);
+
+    let failed: Value = http
+        .get(format!("{base}/v1/capture/jobs/{job_id}"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(failed["state"], "failed", "failed={failed}");
+    assert_eq!(failed["parts_done"], 1);
+    assert_eq!(failed["parts_total"], 2);
+    assert_eq!(failed["retryable"], true);
+    assert!(failed["error"].as_str().is_some());
+    assert_eq!(
+        failed["report"]["changeset_ids"].as_array().unwrap().len(),
+        1
+    );
+
+    // Fix model by pushing part 2's response, then retry.
+    chat.push_answer(part2_llm);
+    let retry_resp = http
+        .post(format!("{base}/v1/capture/jobs/{job_id}/retry"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+    let retried: Value = retry_resp.json().await.unwrap();
+    assert_eq!(retried["state"], "queued");
+    assert_eq!(retried["parts_done"], 1);
+    assert_eq!(retried["parts_total"], 2);
+    assert_eq!(retried["retryable"], false);
+    assert!(retried["error"].is_null());
+
+    assert_eq!(server.service.process_capture_queue().await.unwrap(), 1);
+
+    let done: Value = http
+        .get(format!("{base}/v1/capture/jobs/{job_id}"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done["state"], "done", "done={done}");
+    assert_eq!(done["parts_done"], 2);
+    assert_eq!(done["parts_total"], 2);
+    assert_eq!(done["retryable"], false);
+    assert!(done["error"].is_null());
+    assert_eq!(done["report"]["changeset_ids"].as_array().unwrap().len(), 2);
+
+    // Only 2 ChangeSets exist: part 1 was NOT duplicated on retry.
+    let cs_list: Value = http
+        .get(format!("{base}/v1/changesets"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let changesets = cs_list["changesets"].as_array().unwrap();
+    assert_eq!(changesets.len(), 2, "changesets={changesets:?}");
+    assert!(
+        changesets
+            .iter()
+            .any(|cs| cs["source_reference"] == "siding-plan.md#part-1/2")
+    );
+    assert!(
+        changesets
+            .iter()
+            .any(|cs| cs["source_reference"] == "siding-plan.md#part-2/2")
+    );
+
+    // Retrying a `done` job returns 409 Conflict.
+    let conflict = http
+        .post(format!("{base}/v1/capture/jobs/{job_id}/retry"))
+        .bearer_auth(OWNER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn capture_job_cancel_and_mcp_retry_work_identically() {
+    let chat = Arc::new(ScriptedChatModel::new("scripted/mcp-retry", []));
+    let server = start_server_with_chat(chat.clone()).await;
+    let http = Client::new();
+    let base = &server.base_url;
+
+    // 1. Failed on part 1 -> retry via MCP `retry_capture_job`.
+    let queued = mcp_call(
+        &http,
+        base,
+        1,
+        "capture_batch",
+        json!({
+            "source_reference": "mcp-retry-1.md",
+            "content": "Roof inspection passed on Monday."
+        }),
+    )
+    .await;
+    let job1_id = queued["job_id"].as_str().unwrap().to_owned();
+    assert_eq!(server.service.process_capture_queue().await.unwrap(), 1);
+
+    let failed = mcp_call(&http, base, 2, "capture_job", json!({ "job_id": job1_id })).await;
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["parts_done"], 0);
+    assert_eq!(failed["retryable"], true);
+
+    chat.push_answer(
+        json!({
+            "summary": "Roof inspection passed",
+            "operations": [{
+                "op": "create_note",
+                "entry_type": "event",
+                "title": "Roof inspection passed",
+                "body": "Roof inspection passed on Monday.",
+                "attribution": "stated-by-owner",
+                "quotes": ["Roof inspection passed on Monday."]
+            }]
+        })
+        .to_string(),
+    );
+
+    let retried = mcp_call(
+        &http,
+        base,
+        3,
+        "retry_capture_job",
+        json!({ "job_id": job1_id }),
+    )
+    .await;
+    assert_eq!(retried["state"], "queued");
+    assert_eq!(retried["retryable"], false);
+
+    assert_eq!(server.service.process_capture_queue().await.unwrap(), 1);
+    let done1 = mcp_call(&http, base, 4, "capture_job", json!({ "job_id": job1_id })).await;
+    assert_eq!(done1["state"], "done");
+    assert_eq!(done1["parts_done"], 1);
+    assert_eq!(done1["parts_total"], 1);
+    assert_eq!(done1["retryable"], false);
+
+    // 2. Cancelled queued job keeps payload (`retryable == true`) and succeeds on MCP retry.
+    let queued2 = mcp_call(
+        &http,
+        base,
+        5,
+        "capture_batch",
+        json!({
+            "source_reference": "mcp-cancel-retry.md",
+            "content": "Plumbing rough-in approved Tuesday."
+        }),
+    )
+    .await;
+    let job2_id = queued2["job_id"].as_str().unwrap().to_owned();
+    let cancelled = mcp_call(
+        &http,
+        base,
+        6,
+        "cancel_capture_job",
+        json!({ "job_id": job2_id }),
+    )
+    .await;
+    assert_eq!(cancelled["state"], "cancelled");
+    assert_eq!(cancelled["retryable"], true);
+
+    chat.push_answer(
+        json!({
+            "summary": "Plumbing approved",
+            "operations": [{
+                "op": "create_note",
+                "entry_type": "event",
+                "title": "Plumbing approved",
+                "body": "Plumbing rough-in approved Tuesday.",
+                "attribution": "stated-by-owner",
+                "quotes": ["Plumbing rough-in approved Tuesday."]
+            }]
+        })
+        .to_string(),
+    );
+
+    let retried2 = mcp_call(
+        &http,
+        base,
+        7,
+        "retry_capture_job",
+        json!({ "job_id": job2_id }),
+    )
+    .await;
+    assert_eq!(retried2["state"], "queued");
+    assert_eq!(server.service.process_capture_queue().await.unwrap(), 1);
+
+    let done2 = mcp_call(&http, base, 8, "capture_job", json!({ "job_id": job2_id })).await;
+    assert_eq!(done2["state"], "done");
+    assert_eq!(done2["parts_done"], 1);
+    assert_eq!(done2["parts_total"], 1);
+    assert_eq!(done2["retryable"], false);
 }

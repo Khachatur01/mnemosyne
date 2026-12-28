@@ -70,7 +70,7 @@ Designed for 5-second brain-offloading and zero-stress daily review.
    - Single auto-growing textarea: *"Drop a thought, payment, decision, reminder, or drop a file/receipt..."*
    - Bottom toolbar inside the card:
      - **Attach file / receipt / audio** button (also drag-and-drop onto card):
-       - Images/generic files -> `POST /v1/attachments` (`multipart/form-data`) -> shows chip (`receipt.jpg`, removable) and passes `attachment_ref` (or uploads via `POST /v1/ingest/file` for PDF/DOCX/audio!).
+       - Images/generic files -> `POST /v1/attachments` (`multipart/form-data`) -> shows chip (`receipt.jpg`, removable) and passes `attachment_ref` (or uploads via `POST /v1/capture/file` for PDF/DOCX/audio!).
        - Audio files -> optionally transcribes (`POST /v1/transcribe`) and routes text into `POST /v1/capture`!
      - **`Sensitive` toggle pill** (lock icon, off by default -> sets `sensitive: true` on `POST /v1/capture` / `POST /v1/transcribe`).
      - Primary button **`Capture`** (`Ctrl/Cmd + Enter` shortcut).
@@ -177,7 +177,7 @@ Merges old `Settings` and `Admin` into 5 clean sub-tabs:
    - List of entry types showing `identifiable` & `extractable` badges and `tracked_fields` (`track_history`, `match_key`), with `+ Add / Edit / Remove` form.
 4. **Export & Jobs:**
    - 1-click **`Download Obsidian Export (JSON bundle / individual files)`** (`POST /v1/export/obsidian`) and **`Download Full JSON Backup`** (`POST /v1/export/json`) as browser file downloads.
-   - Background Ingest Jobs status list (`GET /v1/ingest/jobs`) with Cancel button for running jobs.
+   - Background Capture Jobs status list (`GET /v1/capture/jobs`) with Cancel button for running jobs.
 5. **General & History:**
    - Owner names, custom assistant/capture prompt instructions, and Configuration Revision History (`GET /v1/admin/history`).
 

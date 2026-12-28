@@ -238,7 +238,7 @@ async fn the_assistant_answers_from_memory_and_is_restricted_to_safe_tools() {
         .unwrap();
     assert!(builtin.contains("Khachatur") && !builtin.contains("Armenian"));
     assert!(
-        overview["catalog"]["builtin_prompts"]["extraction"]
+        overview["catalog"]["builtin_prompts"]["capture"]
             .as_str()
             .unwrap()
             .contains("verbatim")

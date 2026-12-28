@@ -115,7 +115,7 @@ in
       timeoutSeconds = lib.mkOption {
         type = lib.types.ints.positive;
         default = 300;
-        description = "Seconds one API call may take (ingestion waits for the model).";
+        description = "Seconds one API call may take (capture waits for the model).";
       };
     };
 
@@ -124,12 +124,12 @@ in
         the Mnemosyne Telegram bot (mnemosyne-telegram). It is configured on
         its own page at `http://<listenAddress>/`: sign in with the owner
         token, set the bot token from @BotFather, pair chats and send
-        reminders to it'';
+        trigger attention events to it'';
 
       listenAddress = lib.mkOption {
         type = lib.types.str;
         default = "127.0.0.1:8082";
-        description = "Address and port of the bot's page, its API and its reminder endpoint.";
+        description = "Address and port of the bot's page, its API and its attention endpoint.";
       };
 
       upstream = lib.mkOption {
@@ -153,7 +153,7 @@ in
         type = lib.types.nullOr lib.types.path;
         default = null;
         description = ''
-          Optional. A reminder push secret the bot takes over when it has
+          Optional. An attention push secret the bot takes over when it has
           none yet, so a webhook channel already set up with it keeps
           working. Otherwise the bot makes its own, and its page sets up the
           channel.

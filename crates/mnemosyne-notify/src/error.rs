@@ -12,12 +12,6 @@ pub enum NotifyError {
     #[error("delivery through `{channel}` failed: {message}")]
     Delivery { channel: String, message: String },
 
-    #[error("turso error: {0}")]
-    Turso(#[from] turso::Error),
-
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-
     #[error("json serialization error: {0}")]
     Json(#[from] serde_json::Error),
 

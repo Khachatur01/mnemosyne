@@ -154,3 +154,13 @@ CREATE TABLE IF NOT EXISTS owner_preference (
     preference_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+-- 9. Background Capture Jobs
+CREATE TABLE IF NOT EXISTS capture_jobs (
+    job_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    job_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_capture_jobs_queue ON capture_jobs (state, created_at);
+CREATE INDEX IF NOT EXISTS idx_capture_jobs_created ON capture_jobs (created_at);

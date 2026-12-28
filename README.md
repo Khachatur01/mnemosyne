@@ -42,14 +42,12 @@ The state directory holds:
 
 | Path | Contents |
 |---|---|
-| `memory.turso` | Single canonical ACID database: entries, aliases, field history, links, BM25 terms, embeddings, table schemas, `tbl_<slug>` tables, `table_refs`, `changesets`, `triggers`, `attention_events`, `delivery_attempts`, and `owner_preference` |
+| `memory.turso` | Single canonical ACID database: entries, aliases, field history, links, BM25 terms, embeddings, table schemas, `tbl_<slug>` tables, `table_refs`, `changesets`, `capture_jobs`, `triggers`, `attention_events`, `delivery_attempts`, and `owner_preference` |
 | `admin.token` | The owner token (mode 0640) |
 | `config.turso` | Configuration revisions and encrypted secrets |
 | `master.key` | AES-256-GCM key that seals stored secrets (mode 0600). Back it up with the rest; without it, stored secrets must be re-entered |
 | `attachments/` | Content-addressed binary attachments (`<sha256[0..2]>/<sha256>.<ext>`) |
-| `raw/` | Immutable content-addressed archive of captured/ingested raw sources (`<sha256[0..2]>/<sha256>`) |
-| `notify.turso` | Legacy reminder settings and delivery log (`/v1/reminders`) |
-| `jobs.turso` | Background ingest job queue (`/v1/ingest`) |
+| `raw/` | Immutable content-addressed archive of captured raw sources (`<sha256[0..2]>/<sha256>`) |
 
 ### What the owner configures
 
@@ -58,7 +56,7 @@ The state directory holds:
 | Entry types | 11 seed types (`person`, `organization`, `project`, `place`, `asset` with `identifiable: true`; `decision`, `preference`, `concept`, `event`, `reference`, `sensitive`), all editable and removable. Each has an export folder, a description guiding extraction, `extractable`, `identifiable`, and `tracked_fields` (`track_history`, `match_key`) |
 | Models | Providers reached through adapters (`openai-compatible` for hosted or local servers such as Ollama/llama.cpp, and `anthropic`) with an owner-controlled `allow_sensitive` flag, and ordered `ModelTarget` routes for 8 explicit tasks (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`) with zero implicit cross-route fallback |
 | Channels & schedule | Delivery channels (`log` to the server journal, `webhook` with an optional bearer token) and scheduler tick interval, max delivery attempts, and give-up age |
-| General | The names the owner goes by in sources (so extraction marks owner statements `stated-by-owner`), custom instructions (`assistant`, `extraction`), and capture/ingest thresholds |
+| General | The names the owner goes by in sources (so extraction marks owner statements `stated-by-owner`), custom instructions (`assistant`, `capture`), and capture thresholds |
 
 Every request is validated into checked newtypes and tagged enums with `deny_unknown_fields`, and every admin change is validated before a new revision is written and swapped into the live runtime without a restart.
 
@@ -107,7 +105,7 @@ mnemosyne-cli admin apply '{"action": "set_owner_names", "names": ["Alice"]}'
 mnemosyne-web --listen 127.0.0.1:8081 --upstream http://127.0.0.1:8080
 ```
 
-Views: **Search**, **Tables** (filter/sort/inline-edit/totals/CSV), **Graph**, **ChangeSets** (grouped review, inline clarifications, 1-click Undo), **Briefing**, **Ask**, **Assistant**, **Capture**, **Ingest**, **Reminders**, **Settings**, **Admin**, and **Entity Dossier** pages.
+Views: **Today** (Quick Capture, ChangeSets, Briefing & Triggers), **Ask** (Ask, Analyze & Chat), **Knowledge** (Search, List/Graph & Entity Dossiers), **Tables** (Typed SQL Tables & Queries), and **Settings** (Models & Routes, Triggers & Notifications, Entry Types, Export & Capture Jobs, General & History).
 
 ## NixOS
 
@@ -140,10 +138,9 @@ All endpoints except `/healthz` require `Authorization: Bearer <owner token>`.
 | Entries & entities | `POST /v1/entries`, `GET/PATCH/DELETE /v1/entries/{entry_id}`, `GET /v1/entities/resolve`, `POST /v1/entities/merge`, `GET /v1/entities/{entry_id}/history`, `GET /v1/entities/{entry_id}/dossier` |
 | Relational tables | `GET/POST /v1/tables`, `GET/PATCH/DELETE /v1/tables/{slug}`, `POST /v1/tables/{slug}/rows`, `GET/PATCH/DELETE /v1/tables/{slug}/rows/{row_id}`, `POST /v1/tables/query` |
 | Attachments | `POST /v1/attachments`, `GET /v1/attachments/{sha256}` |
-| Capture & ChangeSets | `POST /v1/capture`, `GET /v1/changesets`, `GET /v1/changesets/{changeset_id}`, `POST /v1/changesets/{changeset_id}/{resolve,commit,reject,revert}` |
+| Capture & ChangeSets | `POST /v1/capture`, `POST /v1/capture/batch`, `POST /v1/capture/file`, `POST /v1/transcribe`, `GET /v1/capture/jobs`, `GET/DELETE /v1/capture/jobs/{job_id}`, `POST /v1/capture/jobs/{job_id}/retry`, `GET /v1/changesets`, `GET /v1/changesets/{changeset_id}`, `POST /v1/changesets/{changeset_id}/{resolve,commit,reject,revert}` |
 | Search, graph & Q&A | `POST /v1/search`, `GET /v1/graph`, `POST /v1/ask`, `POST /v1/analyze`, `POST /v1/converse` |
-| Triggers, briefing & reminders | `GET/POST /v1/triggers`, `GET /v1/triggers/{trigger_id}`, `POST /v1/triggers/{trigger_id}/{done,snooze,dismiss}`, `GET /v1/briefing`, `GET/PUT /v1/notifications/preferences`, `GET/POST /v1/reminders`, `GET /v1/reminders/upcoming`, `POST /v1/reminders/upcoming/{id}/done`, `DELETE /v1/reminders/upcoming/{id}`, `POST /v1/reminders/{event_id}/{snooze,done}` |
-| Ingest & transcribe | `POST /v1/ingest`, `POST /v1/ingest/file`, `POST /v1/transcribe`, `GET /v1/ingest/jobs`, `GET/DELETE /v1/ingest/jobs/{job_id}` |
+| Triggers, briefing & attention | `GET/POST /v1/triggers`, `GET /v1/triggers/{trigger_id}`, `POST /v1/triggers/{trigger_id}/{done,snooze,dismiss}`, `GET /v1/briefing`, `GET/PUT /v1/notifications/preferences`, `GET /v1/attention/events` |
 | Export | `POST /v1/export/obsidian`, `POST /v1/export/json` |
 | Admin | `GET /v1/admin`, `POST /v1/admin/actions`, `GET /v1/admin/history`, `GET /v1/admin/providers/{provider}/models` |
 
@@ -158,13 +155,13 @@ Every REST operation (except `/healthz`) has a matching MCP tool on `POST /mcp`,
 | `crates/mnemosyne-okf` | OKF Markdown + YAML frontmatter serializer/parser and `[[wikilink]]` parser/rewriter for interchange & Obsidian export |
 | `crates/mnemosyne-store` | Turso-canonical `MemoryStore` (`memory.turso`), `AttachmentStore` (`attachments/`), `RawArchive` (`raw/`), BM25 + vector search, dynamic `tbl_<slug>` tables, `ChangeSet` undo log, triggers & briefing |
 | `crates/mnemosyne-llm` | Explicit 8-route ordered model router (`capture`, `plan`, `ask`, `analyze`, `agent`, `vision`, `transcribe`, `embed`) with `allow_sensitive` filtering, adapters (`openai-compatible`, `anthropic`), capture/query/synthesis prompts, shared assistant loop, test doubles |
-| `crates/mnemosyne-ingest` | `CapturePipeline` (`ChangeSet` extraction, quote verification, entity disambiguation), file/PDF/DOCX/audio handling, secret scan, background ingest queue |
+| `crates/mnemosyne-capture` | `CapturePipeline` (`ChangeSet` extraction, quote verification, entity disambiguation), file/PDF/DOCX/audio handling, secret scan, background `capture_jobs` queue in `memory.turso` |
 | `crates/mnemosyne-config` | Append-only configuration revisions and AES-256-GCM sealed secrets (`config.turso` + `master.key`) |
-| `crates/mnemosyne-notify` | Unified `Trigger` evaluation & briefing math, `DeliveryChannel` (`log`, `webhook`), reminder planner & Turso log |
+| `crates/mnemosyne-notify` | Pure unified `Trigger` evaluation & briefing math, `NotificationPreference` model, `DeliveryChannel` (`log`, `webhook`) |
 | `crates/mnemosyne-server` | `mnemosyne-server`: REST, MCP, owner token, admin API, live reconfiguration, scheduler, ask/analyze, Obsidian & JSON export |
 | `crates/mnemosyne-cli` | `mnemosyne-cli` |
 | `crates/mnemosyne-web` | `mnemosyne-web`: static SPA (`assets/`, no build step) and `/api/*` pass-through |
-| `crates/mnemosyne-telegram` | `mnemosyne-telegram`: thin Telegram bot client with its own setup page/state and reminder push endpoint |
+| `crates/mnemosyne-telegram` | `mnemosyne-telegram`: thin Telegram bot client with its own setup page/state and `/attention` push endpoint |
 | `migrations/` | SQL migrations (`0001_memory_v2.sql`, `0005_configuration.sql`) |
 | `deploy/` | Nix package, NixOS module (`mnemosyne.nix`), VM test (`vm-test.nix`), hermetic workspace check |
 | `docs/` | Architecture, implementation plan, world-model plan, passive connector contract, user guide |
