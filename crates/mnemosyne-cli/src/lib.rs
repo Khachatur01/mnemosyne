@@ -47,8 +47,8 @@ pub struct CliSearchRequest {
     pub query: String,
     #[serde(default)]
     pub entry_types: Vec<String>,
-    #[serde(default)]
-    pub include_inbox: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_entity: Option<bool>,
     #[serde(default)]
     pub include_archived: bool,
     #[serde(default)]
@@ -61,9 +61,13 @@ pub struct CliSearchRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliSearchHit {
-    pub path: String,
+    pub entry_id: String,
+    #[serde(default)]
+    pub slug: Option<String>,
     pub entry_type: String,
-    pub title: Option<String>,
+    #[serde(default)]
+    pub is_entity: bool,
+    pub title: String,
     pub status: String,
     pub stale_after: Option<NaiveDate>,
     pub snippet: String,
@@ -77,155 +81,141 @@ pub struct CliSearchResponse {
     pub page: Option<CliPageInfo>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliLinkView {
+    pub target: String,
+    #[serde(default)]
+    pub resolved_id: Option<String>,
+    #[serde(default)]
+    pub target_title: Option<String>,
+    pub link_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliBacklinkView {
+    pub source_id: String,
+    pub source_title: String,
+    pub source_type: String,
+    pub link_kind: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliEntryView {
-    pub path: String,
+    pub entry_id: String,
+    #[serde(default)]
+    pub slug: Option<String>,
     pub entry_type: String,
-    pub title: Option<String>,
+    pub is_entity: bool,
+    pub title: String,
     pub status: String,
-    pub stale_after: Option<NaiveDate>,
+    pub sensitive: bool,
+    pub attribution: ClaimAttribution,
     pub author: Option<String>,
-    pub attribution: Option<ClaimAttribution>,
+    pub stale_after: Option<NaiveDate>,
+    pub fields: BTreeMap<String, Value>,
     pub sources: Vec<String>,
-    pub extra: BTreeMap<String, Value>,
+    pub aliases: Vec<String>,
     pub body: String,
-    pub outgoing_links: Vec<String>,
-    pub backlinks: Vec<String>,
+    pub outgoing_links: Vec<CliLinkView>,
+    pub backlinks: Vec<CliBacklinkView>,
+    #[serde(default)]
+    pub merged_into: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CliWriteInboxRequest {
+pub struct CliCreateEntryRequest {
     pub entry_type: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default)]
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<ClaimAttribution>,
-    #[serde(default)]
-    pub sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stale_after: Option<NaiveDate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub due: Option<NaiveDate>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CliProposalOutcome {
-    Proposed,
-    Duplicate,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliWriteInboxResponse {
-    pub outcome: CliProposalOutcome,
-    pub inbox_path: Option<String>,
-    pub target_path: Option<String>,
-    pub attribution: ClaimAttribution,
-    pub sources: Vec<String>,
-    #[serde(default)]
-    pub duplicate_of: Option<String>,
-    #[serde(default)]
-    pub duplicate_reason: Option<String>,
-    #[serde(default)]
-    pub conflicts_with: Vec<String>,
-    #[serde(default)]
-    pub refines: Option<String>,
-    /// The conflict judge looks at it shortly; the inbox shows what it finds.
-    #[serde(default)]
-    pub conflict_check_pending: bool,
-    #[serde(default)]
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CliInboxItem {
-    pub path: String,
-    pub target_path: Option<String>,
-    pub entry_type: String,
-    pub title: Option<String>,
-    pub attribution: Option<ClaimAttribution>,
     pub author: Option<String>,
-    pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_after: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<NaiveDate>,
+}
+
+/// What `DELETE /v1/entries/{entry_id}` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliDeleteEntryResponse {
+    pub entry_id: String,
+    pub mode: String,
     #[serde(default)]
-    pub due: Option<NaiveDate>,
-    #[serde(default)]
-    pub quotes: Vec<String>,
-    #[serde(default)]
-    pub speaker: Option<String>,
-    #[serde(default)]
-    pub confidence: Option<f64>,
-    #[serde(default)]
-    pub extracted_by: Option<String>,
-    #[serde(default)]
-    pub conflicts_with: Vec<String>,
-    #[serde(default)]
-    pub refines: Option<String>,
-    #[serde(default)]
-    pub conflict_check_pending: bool,
-    pub body: String,
+    pub dangling_links_from: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CliListInboxResponse {
-    pub items: Vec<CliInboxItem>,
+pub struct CliEntityCandidate {
+    pub entry_id: String,
     #[serde(default)]
-    pub page: Option<CliPageInfo>,
+    pub slug: Option<String>,
+    pub entry_type: String,
+    pub title: String,
+    pub status: String,
+    pub sensitive: bool,
+    pub fields: BTreeMap<String, Value>,
+    pub aliases: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CliReviewDecision {
-    Accept,
-    Reject,
-    Edit,
-    Merge,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "resolution", rename_all = "snake_case")]
+pub enum CliResolveEntityResponse {
+    Exact { entity: CliEntityCandidate },
+    Ambiguous { candidates: Vec<CliEntityCandidate> },
+    NotFound,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CliReviewInboxRequest {
-    pub inbox_path: String,
-    pub decision: CliReviewDecision,
+pub struct CliMergeEntitiesRequest {
+    pub source_id: String,
+    pub target_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stale_after: Option<NaiveDate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge_into: Option<String>,
+    pub merged_body: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliReviewInboxResponse {
-    pub previous_path: String,
-    pub final_path: String,
-    pub status: String,
-    pub reviewed_by: String,
-    #[serde(default)]
-    pub updated_paths: Vec<String>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliMergeEntitiesResponse {
+    pub source_id: String,
+    pub target_id: String,
+    pub target: CliEntryView,
+    pub merged_aliases: Vec<String>,
+    pub updated_entries: Vec<String>,
+    pub links_rewritten: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliMergeDraftRequest {
-    pub inbox_path: String,
-    pub merge_into: String,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliFieldHistoryRecord {
+    pub history_id: i64,
+    pub entry_id: String,
+    pub field_name: String,
+    pub value: Value,
+    pub valid_from: Option<NaiveDate>,
+    pub valid_to: Option<NaiveDate>,
+    pub source: Option<String>,
+    pub recorded_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliMergeDraftResponse {
-    pub inbox_path: String,
-    pub merge_into: String,
-    pub body: String,
-    pub drafted_by: String,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliEntityHistoryResponse {
+    pub entry_id: String,
+    pub records: Vec<CliFieldHistoryRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
@@ -499,9 +489,24 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    pub async fn read_entry(&self, path: &str) -> Result<CliEntryView, CliError> {
-        let clean_path = path.trim_start_matches('/');
-        let endpoint = format!("{}/v1/entries/{clean_path}", self.base_url);
+    pub async fn create_entry(
+        &self,
+        request: &CliCreateEntryRequest,
+    ) -> Result<CliEntryView, CliError> {
+        let endpoint = format!("{}/v1/entries", self.base_url);
+        let response = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn get_entry(&self, entry_id: &str) -> Result<CliEntryView, CliError> {
+        let clean_id = entry_id.trim();
+        let endpoint = format!("{}/v1/entries/{clean_id}", self.base_url);
         let response = self
             .http
             .get(endpoint)
@@ -511,16 +516,96 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    pub async fn write_inbox(
+    /// Changes an entry's metadata, fields, aliases, status, or body.
+    pub async fn update_entry(
         &self,
-        request: &CliWriteInboxRequest,
-    ) -> Result<CliWriteInboxResponse, CliError> {
-        let endpoint = format!("{}/v1/inbox", self.base_url);
+        entry_id: &str,
+        changes: &Value,
+    ) -> Result<CliEntryView, CliError> {
+        let clean_id = entry_id.trim();
         let response = self
             .http
-            .post(endpoint)
+            .patch(format!("{}/v1/entries/{clean_id}", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(changes)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    /// Archives an entry (default) or hard-forgets it (`hard: true`).
+    pub async fn delete_entry(
+        &self,
+        entry_id: &str,
+        hard: bool,
+    ) -> Result<CliDeleteEntryResponse, CliError> {
+        let clean_id = entry_id.trim();
+        let mut query = Vec::new();
+        if hard {
+            query.push(("hard", "true"));
+        }
+        let response = self
+            .http
+            .delete(format!("{}/v1/entries/{clean_id}", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .query(&query)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn resolve_entity(
+        &self,
+        query_text: &str,
+        entry_type: Option<&str>,
+    ) -> Result<CliResolveEntityResponse, CliError> {
+        let mut query = vec![("query", query_text.to_owned())];
+        if let Some(entry_type) = entry_type {
+            query.push(("entry_type", entry_type.to_owned()));
+        }
+        let response = self
+            .http
+            .get(format!("{}/v1/entities/resolve", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .query(&query)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn merge_entities(
+        &self,
+        request: &CliMergeEntitiesRequest,
+    ) -> Result<CliMergeEntitiesResponse, CliError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/entities/merge", self.base_url))
             .bearer_auth(&self.bearer_token)
             .json(request)
+            .send()
+            .await?;
+        decode_json_response(response).await
+    }
+
+    pub async fn entity_history(
+        &self,
+        entry_id: &str,
+        field: Option<&str>,
+        as_of: Option<NaiveDate>,
+    ) -> Result<CliEntityHistoryResponse, CliError> {
+        let clean_id = entry_id.trim();
+        let mut query = Vec::new();
+        if let Some(field) = field {
+            query.push(("field", field.to_owned()));
+        }
+        if let Some(as_of) = as_of {
+            query.push(("as_of", as_of.to_string()));
+        }
+        let response = self
+            .http
+            .get(format!("{}/v1/entities/{clean_id}/history", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .query(&query)
             .send()
             .await?;
         decode_json_response(response).await
@@ -529,51 +614,6 @@ impl MnemosyneRestClient {
     /// Queues a source for extraction; returns the job at once.
     pub async fn ingest(&self, request: &CliIngestRequest) -> Result<CliIngestJob, CliError> {
         let endpoint = format!("{}/v1/ingest", self.base_url);
-        let response = self
-            .http
-            .post(endpoint)
-            .bearer_auth(&self.bearer_token)
-            .json(request)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    pub async fn list_inbox(&self, page: CliPage) -> Result<CliListInboxResponse, CliError> {
-        let endpoint = format!("{}/v1/inbox", self.base_url);
-        let mut query_pairs = Vec::new();
-        page.add_to(&mut query_pairs);
-        let response = self
-            .http
-            .get(endpoint)
-            .bearer_auth(&self.bearer_token)
-            .query(&query_pairs)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    pub async fn review_inbox(
-        &self,
-        request: &CliReviewInboxRequest,
-    ) -> Result<CliReviewInboxResponse, CliError> {
-        let endpoint = format!("{}/v1/inbox/review", self.base_url);
-        let response = self
-            .http
-            .post(endpoint)
-            .bearer_auth(&self.bearer_token)
-            .json(request)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    /// Asks the chat model for a merged body; changes nothing.
-    pub async fn draft_merge(
-        &self,
-        request: &CliMergeDraftRequest,
-    ) -> Result<CliMergeDraftResponse, CliError> {
-        let endpoint = format!("{}/v1/inbox/merge-draft", self.base_url);
         let response = self
             .http
             .post(endpoint)
@@ -641,16 +681,9 @@ impl MnemosyneRestClient {
     }
 
     /// The knowledge graph: entries and the wikilinks between them.
-    pub async fn graph(
-        &self,
-        include_inbox: bool,
-        include_archived: bool,
-    ) -> Result<serde_json::Value, CliError> {
+    pub async fn graph(&self, include_archived: bool) -> Result<Value, CliError> {
         let endpoint = format!("{}/v1/graph", self.base_url);
         let mut query_pairs: Vec<(&str, String)> = Vec::new();
-        if include_inbox {
-            query_pairs.push(("include_inbox", "true".to_owned()));
-        }
         if include_archived {
             query_pairs.push(("include_archived", "true".to_owned()));
         }
@@ -665,10 +698,7 @@ impl MnemosyneRestClient {
     }
 
     /// Sets a reminder: `{"message", "in" | "at" | "cron" | "due", "timezone"?, "link"?, "channels"?}`.
-    pub async fn set_reminder(
-        &self,
-        request: &serde_json::Value,
-    ) -> Result<serde_json::Value, CliError> {
+    pub async fn set_reminder(&self, request: &Value) -> Result<Value, CliError> {
         let response = self
             .http
             .post(format!("{}/v1/reminders", self.base_url))
@@ -685,7 +715,7 @@ impl MnemosyneRestClient {
         &self,
         link: Option<&str>,
         page: CliPage,
-    ) -> Result<serde_json::Value, CliError> {
+    ) -> Result<Value, CliError> {
         let mut query_pairs = Vec::new();
         if let Some(link) = link {
             query_pairs.push(("link", link.to_owned()));
@@ -701,7 +731,7 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    pub async fn cancel_reminder(&self, reminder_id: &str) -> Result<serde_json::Value, CliError> {
+    pub async fn cancel_reminder(&self, reminder_id: &str) -> Result<Value, CliError> {
         let response = self
             .http
             .delete(format!(
@@ -715,7 +745,7 @@ impl MnemosyneRestClient {
     }
 
     /// Marks a reminder done for good: a deadline sends no more notices.
-    pub async fn finish_reminder(&self, reminder_id: &str) -> Result<serde_json::Value, CliError> {
+    pub async fn finish_reminder(&self, reminder_id: &str) -> Result<Value, CliError> {
         let response = self
             .http
             .post(format!(
@@ -734,7 +764,7 @@ impl MnemosyneRestClient {
         &self,
         event_id: &str,
         wait: Option<&str>,
-    ) -> Result<serde_json::Value, CliError> {
+    ) -> Result<Value, CliError> {
         let body = match wait {
             Some(wait) => serde_json::json!({ "in": wait }),
             None => serde_json::json!({}),
@@ -749,7 +779,7 @@ impl MnemosyneRestClient {
         decode_json_response(response).await
     }
 
-    pub async fn reminder_done(&self, event_id: &str) -> Result<serde_json::Value, CliError> {
+    pub async fn reminder_done(&self, event_id: &str) -> Result<Value, CliError> {
         let response = self
             .http
             .post(format!("{}/v1/reminders/{event_id}/done", self.base_url))
@@ -796,15 +826,12 @@ impl MnemosyneRestClient {
     }
 
     /// The configuration in force.
-    pub async fn admin_overview(&self) -> Result<serde_json::Value, CliError> {
+    pub async fn admin_overview(&self) -> Result<Value, CliError> {
         self.admin_get("/v1/admin", &[]).await
     }
 
     /// one change, as `{"action": "...", ...}` (see `POST /v1/admin/actions`).
-    pub async fn administer(
-        &self,
-        action: &serde_json::Value,
-    ) -> Result<serde_json::Value, CliError> {
+    pub async fn administer(&self, action: &Value) -> Result<Value, CliError> {
         let endpoint = format!("{}/v1/admin/actions", self.base_url);
         let response = self
             .http
@@ -817,23 +844,19 @@ impl MnemosyneRestClient {
     }
 
     /// the models a configured provider offers.
-    pub async fn provider_models(&self, provider: &str) -> Result<serde_json::Value, CliError> {
+    pub async fn provider_models(&self, provider: &str) -> Result<Value, CliError> {
         self.admin_get(&format!("/v1/admin/providers/{provider}/models"), &[])
             .await
     }
 
     /// configuration revisions, newest first.
-    pub async fn admin_history(&self, page: CliPage) -> Result<serde_json::Value, CliError> {
+    pub async fn admin_history(&self, page: CliPage) -> Result<Value, CliError> {
         let mut query = Vec::new();
         page.add_to(&mut query);
         self.admin_get("/v1/admin/history", &query).await
     }
 
-    async fn admin_get(
-        &self,
-        path: &str,
-        query: &[(&str, String)],
-    ) -> Result<serde_json::Value, CliError> {
+    async fn admin_get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, CliError> {
         let response = self
             .http
             .get(format!("{}{path}", self.base_url))
@@ -866,58 +889,6 @@ async fn decode_json_response<T: DeserializeOwned>(response: Response) -> Result
             code: "http_error".to_owned(),
             message: fallback_text,
         })
-    }
-}
-
-/// What `PATCH /v1/entries/{path}` answers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliUpdateEntryResponse {
-    pub previous_path: String,
-    pub path: String,
-    pub status: String,
-    #[serde(default)]
-    pub relinked: Vec<String>,
-    #[serde(default)]
-    pub reminders_moved: usize,
-}
-
-/// What `DELETE /v1/entries/{path}` answers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliDeleteEntryResponse {
-    pub path: String,
-    #[serde(default)]
-    pub dangling_links_from: Vec<String>,
-}
-
-impl MnemosyneRestClient {
-    /// Changes an entry's fields, status or path. `changes` is the request
-    /// body: fields left out stay, `null` removes an optional one.
-    pub async fn update_entry(
-        &self,
-        path: &str,
-        changes: &serde_json::Value,
-    ) -> Result<CliUpdateEntryResponse, CliError> {
-        let clean_path = path.trim_start_matches('/');
-        let response = self
-            .http
-            .patch(format!("{}/v1/entries/{clean_path}", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(changes)
-            .send()
-            .await?;
-        decode_json_response(response).await
-    }
-
-    /// Deletes an entry (git history keeps it).
-    pub async fn delete_entry(&self, path: &str) -> Result<CliDeleteEntryResponse, CliError> {
-        let clean_path = path.trim_start_matches('/');
-        let response = self
-            .http
-            .delete(format!("{}/v1/entries/{clean_path}", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .send()
-            .await?;
-        decode_json_response(response).await
     }
 }
 
@@ -984,11 +955,7 @@ impl MnemosyneRestClient {
 impl MnemosyneRestClient {
     /// One JSON-RPC call to the MCP endpoint: its `result`, or the error
     /// it answered with as `Ok(Err(message))`.
-    async fn mcp(
-        &self,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<Result<serde_json::Value, String>, CliError> {
+    async fn mcp(&self, method: &str, params: Value) -> Result<Result<Value, String>, CliError> {
         let endpoint = format!("{}/mcp", self.base_url);
         let response = self
             .http
@@ -1002,7 +969,7 @@ impl MnemosyneRestClient {
             }))
             .send()
             .await?;
-        let reply: serde_json::Value = decode_json_response(response).await?;
+        let reply: Value = decode_json_response(response).await?;
         if let Some(error) = reply.get("error") {
             let message = error["message"]
                 .as_str()
@@ -1014,7 +981,7 @@ impl MnemosyneRestClient {
     }
 
     /// The MCP tool definitions (`tools/list`).
-    pub async fn mcp_tools(&self) -> Result<serde_json::Value, CliError> {
+    pub async fn mcp_tools(&self) -> Result<Value, CliError> {
         match self.mcp("tools/list", serde_json::json!({})).await? {
             Ok(result) => Ok(result["tools"].clone()),
             Err(message) => Err(CliError::Config(format!("tools/list: {message}"))),
@@ -1025,8 +992,8 @@ impl MnemosyneRestClient {
     pub async fn mcp_call_tool(
         &self,
         name: &str,
-        arguments: serde_json::Value,
-    ) -> Result<Result<serde_json::Value, String>, CliError> {
+        arguments: Value,
+    ) -> Result<Result<Value, String>, CliError> {
         Ok(self
             .mcp(
                 "tools/call",

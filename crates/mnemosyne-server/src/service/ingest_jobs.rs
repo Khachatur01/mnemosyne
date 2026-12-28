@@ -186,10 +186,7 @@ impl MnemosyneService {
             force: job.force,
             progress: Some(progress_recorder(self.jobs.clone(), job.job_id.clone())),
         };
-        Ok(self
-            .pipeline
-            .ingest_source(&self.vault(), OWNER, source, &options)
-            .await?)
+        Ok(self.pipeline.ingest_source(OWNER, source, &options).await?)
     }
 
     /// Forgets finished jobs older than the history kept.

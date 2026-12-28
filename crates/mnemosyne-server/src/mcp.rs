@@ -7,23 +7,22 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use chrono::NaiveDate;
-use mnemosyne_core::{EntryTypeName, ProviderName};
+use mnemosyne_core::{EntryId, EntryTypeName, FieldName, ProviderName};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::admin::{AdminAction, HistoryQueryParams};
 use crate::api_types::{
-    ConverseRequest, IngestRequest, MergeDraftRequest, NotificationPreferenceUpdate, PageQuery,
-    RemindersQueryParams, ReviewInboxRequest, SearchRequest, SetReminderRequest, SnoozeRequest,
-    UpcomingQuery, UpdateEntryRequest, WriteInboxRequest,
+    ConverseRequest, CreateEntryRequest, DeleteEntryQuery, EntityHistoryQuery, IngestRequest,
+    MergeEntitiesRequest, NotificationPreferenceUpdate, RemindersQueryParams, ResolveEntityQuery,
+    SearchRequest, SetReminderRequest, SnoozeRequest, UpcomingQuery, UpdateEntryRequest,
 };
 use crate::error::ServerError;
 use crate::graph::GraphOptions;
 use crate::paging::{PageOffset, PageSize};
 use crate::rest::extract_bearer_token;
 use crate::service::MnemosyneService;
-use mnemosyne_store::EntryPath;
 
 const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_MCP_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -61,8 +60,6 @@ async fn handle_mcp_post(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let token = extract_bearer_token(&headers);
-    // Authenticate at the HTTP gateway boundary so a missing or wrong token
-    // always receives HTTP 401.
     service.authenticate(token)?;
 
     let payload: Value = match serde_json::from_slice(&body) {
@@ -174,7 +171,6 @@ async fn dispatch_single_message(
         .remove("params")
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
 
-    // JSON-RPC notifications omit `id` and expect no reply body.
     if !has_id {
         return None;
     }
@@ -274,7 +270,7 @@ struct McpSearchArgs {
     #[serde(default)]
     entry_types: Vec<EntryTypeName>,
     #[serde(default)]
-    include_inbox: bool,
+    is_entity: Option<bool>,
     #[serde(default)]
     include_archived: bool,
     #[serde(default)]
@@ -287,23 +283,38 @@ struct McpSearchArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct McpReadArgs {
-    path: String,
+struct McpEntryIdArgs {
+    entry_id: EntryId,
 }
 
-/// Parses a tool's arguments as the REST body type, so MCP and REST accept
-/// and refuse exactly the same requests.
-/// Takes the entry `path` out of a tool's arguments.
-fn take_path(tool: &str, arguments: &mut Value) -> Result<EntryPath, McpCallFailure> {
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpDeleteEntryArgs {
+    entry_id: EntryId,
+    #[serde(default)]
+    hard: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpEntityHistoryArgs {
+    entry_id: EntryId,
+    #[serde(default)]
+    field: Option<FieldName>,
+    #[serde(default)]
+    as_of: Option<NaiveDate>,
+}
+
+fn take_entry_id(tool: &str, arguments: &mut Value) -> Result<EntryId, McpCallFailure> {
     let raw = arguments
         .as_object_mut()
-        .and_then(|fields| fields.remove("path"))
-        .and_then(|path| path.as_str().map(str::to_owned))
-        .ok_or_else(|| McpCallFailure::InvalidParams(format!("`{tool}` needs a `path`")))?;
-    EntryPath::new(&raw).map_err(|error| McpCallFailure::InvalidParams(format!("`path`: {error}")))
+        .and_then(|fields| fields.remove("entry_id"))
+        .and_then(|id| id.as_str().map(str::to_owned))
+        .ok_or_else(|| McpCallFailure::InvalidParams(format!("`{tool}` needs an `entry_id`")))?;
+    EntryId::new(&raw)
+        .map_err(|error| McpCallFailure::InvalidParams(format!("`entry_id`: {error}")))
 }
 
-/// Runs one tool for the assistant; a failure is a message it can read.
 pub(crate) fn call_tool<'a>(
     service: &'a MnemosyneService,
     raw_token: Option<&'a str>,
@@ -339,17 +350,14 @@ async fn handle_tool_call(
 
     match parsed.name.as_str() {
         "search" => {
-            let args: McpSearchArgs =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!("invalid `search` arguments: {error}"))
-                })?;
+            let args: McpSearchArgs = body("search", parsed.arguments)?;
             let response = service
                 .search(
                     raw_token,
                     SearchRequest {
                         query: args.query,
                         entry_types: args.entry_types,
-                        include_inbox: args.include_inbox,
+                        is_entity: args.is_entity,
                         include_archived: args.include_archived,
                         as_of_date: args.as_of_date,
                         limit: args.limit,
@@ -359,44 +367,63 @@ async fn handle_tool_call(
                 .await?;
             Ok(serde_json::to_value(response).expect("serializable SearchResponse"))
         }
-        "read" => {
-            let args: McpReadArgs = serde_json::from_value(parsed.arguments).map_err(|error| {
-                McpCallFailure::InvalidParams(format!("invalid `read` arguments: {error}"))
-            })?;
-            let response = service.read_entry(raw_token, &args.path).await?;
-            Ok(serde_json::to_value(response).expect("serializable EntryView"))
-        }
-        "update_entry" => {
-            let mut arguments = parsed.arguments;
-            let path = take_path("update_entry", &mut arguments)?;
-            // The entry is `path`; where it moves to is `new_path`.
-            if let Some(fields) = arguments.as_object_mut()
-                && let Some(new_path) = fields.remove("new_path")
-            {
-                fields.insert("path".to_owned(), new_path);
-            }
-            let request: UpdateEntryRequest = body("update_entry", arguments)?;
-            let response = service.update_entry(raw_token, path, request).await?;
-            Ok(serde_json::to_value(response).expect("serializable UpdateEntryResponse"))
-        }
-        "delete_entry" => {
-            let args: McpReadArgs = body("delete_entry", parsed.arguments)?;
-            let path = EntryPath::new(&args.path)
-                .map_err(|error| McpCallFailure::InvalidParams(format!("`path`: {error}")))?;
-            let response = service.delete_entry(raw_token, path).await?;
-            Ok(serde_json::to_value(response).expect("serializable DeleteEntryResponse"))
-        }
-        "remember" => {
-            // What an agent writes is its inference unless it says otherwise.
+        "create_entry" => {
             let mut arguments = parsed.arguments;
             if let Some(fields) = arguments.as_object_mut() {
                 fields
                     .entry("attribution")
                     .or_insert_with(|| Value::String("ai-inferred".to_owned()));
             }
-            let request: WriteInboxRequest = body("remember", arguments)?;
-            let response = service.write_inbox(raw_token, request).await?;
-            Ok(serde_json::to_value(response).expect("serializable WriteInboxResponse"))
+            let request: CreateEntryRequest = body("create_entry", arguments)?;
+            let response = service.create_entry(raw_token, request).await?;
+            Ok(serde_json::to_value(response).expect("serializable EntryView"))
+        }
+        "get_entry" => {
+            let args: McpEntryIdArgs = body("get_entry", parsed.arguments)?;
+            let response = service.get_entry(raw_token, &args.entry_id).await?;
+            Ok(serde_json::to_value(response).expect("serializable EntryView"))
+        }
+        "update_entry" => {
+            let mut arguments = parsed.arguments;
+            let entry_id = take_entry_id("update_entry", &mut arguments)?;
+            let request: UpdateEntryRequest = body("update_entry", arguments)?;
+            let response = service.update_entry(raw_token, &entry_id, request).await?;
+            Ok(serde_json::to_value(response).expect("serializable EntryView"))
+        }
+        "delete_entry" => {
+            let args: McpDeleteEntryArgs = body("delete_entry", parsed.arguments)?;
+            let response = service
+                .delete_entry(
+                    raw_token,
+                    &args.entry_id,
+                    DeleteEntryQuery { hard: args.hard },
+                )
+                .await?;
+            Ok(serde_json::to_value(response).expect("serializable DeleteEntryResponse"))
+        }
+        "resolve_entity" => {
+            let query: ResolveEntityQuery = body("resolve_entity", parsed.arguments)?;
+            let response = service.resolve_entity(raw_token, query).await?;
+            Ok(serde_json::to_value(response).expect("serializable ResolveEntityOutcome"))
+        }
+        "merge_entities" => {
+            let request: MergeEntitiesRequest = body("merge_entities", parsed.arguments)?;
+            let response = service.merge_entities(raw_token, request).await?;
+            Ok(serde_json::to_value(response).expect("serializable MergeEntitiesResponse"))
+        }
+        "entity_history" => {
+            let args: McpEntityHistoryArgs = body("entity_history", parsed.arguments)?;
+            let response = service
+                .entity_history(
+                    raw_token,
+                    &args.entry_id,
+                    EntityHistoryQuery {
+                        field: args.field,
+                        as_of: args.as_of,
+                    },
+                )
+                .await?;
+            Ok(serde_json::to_value(response).expect("serializable EntityHistoryResponse"))
         }
         "ingest" => {
             let mut arguments = parsed.arguments;
@@ -462,12 +489,7 @@ async fn handle_tool_call(
             Ok(serde_json::to_value(response).expect("serializable file response"))
         }
         "ingest_jobs" => {
-            let query: crate::api_types::IngestJobsQuery = serde_json::from_value(parsed.arguments)
-                .map_err(|error| {
-                    McpCallFailure::InvalidParams(format!(
-                        "invalid `ingest_jobs` arguments: {error}"
-                    ))
-                })?;
+            let query: crate::api_types::IngestJobsQuery = body("ingest_jobs", parsed.arguments)?;
             let jobs = service.ingest_jobs(raw_token, query).await?;
             Ok(serde_json::to_value(jobs).expect("serializable IngestJobsResponse"))
         }
@@ -477,12 +499,7 @@ async fn handle_tool_call(
             struct JobArguments {
                 job_id: String,
             }
-            let args: JobArguments = serde_json::from_value(parsed.arguments).map_err(|error| {
-                McpCallFailure::InvalidParams(format!(
-                    "invalid `{}` arguments: {error}",
-                    parsed.name
-                ))
-            })?;
+            let args: JobArguments = body(&parsed.name, parsed.arguments)?;
             let job = if parsed.name == "ingest_job" {
                 service.ingest_job(raw_token, &args.job_id).await?
             } else {
@@ -491,56 +508,9 @@ async fn handle_tool_call(
             Ok(serde_json::to_value(job).expect("serializable IngestJobView"))
         }
         "graph" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct GraphArguments {
-                #[serde(default)]
-                include_inbox: bool,
-                #[serde(default)]
-                include_archived: bool,
-            }
-            let args: GraphArguments =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!("invalid `graph` arguments: {error}"))
-                })?;
-            let graph = service
-                .knowledge_graph(
-                    raw_token,
-                    GraphOptions {
-                        include_inbox: args.include_inbox,
-                        include_archived: args.include_archived,
-                    },
-                )
-                .await?;
+            let options: GraphOptions = body("graph", parsed.arguments)?;
+            let graph = service.knowledge_graph(raw_token, options).await?;
             Ok(serde_json::to_value(graph).expect("serializable GraphView"))
-        }
-        "review_inbox" => {
-            // `action: list` lists; any other action is a review decision,
-            // parsed exactly as REST parses it.
-            let mut arguments = parsed.arguments;
-            let action = arguments
-                .as_object_mut()
-                .and_then(|fields| fields.remove("action"))
-                .and_then(|action| action.as_str().map(str::to_owned))
-                .ok_or_else(|| {
-                    McpCallFailure::InvalidParams("`review_inbox` needs an `action`".to_owned())
-                })?;
-            if action == "list" {
-                let page: PageQuery = body("review_inbox", arguments)?;
-                let response = service.list_inbox(raw_token, page).await?;
-                return Ok(serde_json::to_value(response).expect("serializable ListInboxResponse"));
-            }
-            if action == "draft_merge" {
-                let request: MergeDraftRequest = body("review_inbox", arguments)?;
-                let response = service.draft_merge(raw_token, request).await?;
-                return Ok(serde_json::to_value(response).expect("serializable MergeDraftResponse"));
-            }
-            if let Some(fields) = arguments.as_object_mut() {
-                fields.insert("decision".to_owned(), Value::String(action));
-            }
-            let request: ReviewInboxRequest = body("review_inbox", arguments)?;
-            let response = service.review_inbox(raw_token, request).await?;
-            Ok(serde_json::to_value(response).expect("serializable ReviewInboxResponse"))
         }
         "converse" => {
             let request: ConverseRequest = body("converse", parsed.arguments)?;
@@ -557,12 +527,8 @@ async fn handle_tool_call(
                 .as_object()
                 .is_some_and(|fields| !fields.is_empty());
             let view = if changes_requested {
-                let update: NotificationPreferenceUpdate = serde_json::from_value(parsed.arguments)
-                    .map_err(|error| {
-                        McpCallFailure::InvalidParams(format!(
-                            "invalid `reminder_settings` arguments: {error}"
-                        ))
-                    })?;
+                let update: NotificationPreferenceUpdate =
+                    body("reminder_settings", parsed.arguments)?;
                 service
                     .update_notification_preferences(raw_token, update)
                     .await?
@@ -572,32 +538,17 @@ async fn handle_tool_call(
             Ok(serde_json::to_value(view).expect("serializable NotificationPreferenceView"))
         }
         "list_reminders" => {
-            let args: RemindersQueryParams =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!(
-                        "invalid `list_reminders` arguments: {error}"
-                    ))
-                })?;
+            let args: RemindersQueryParams = body("list_reminders", parsed.arguments)?;
             let response = service.list_reminders(raw_token, args).await?;
             Ok(serde_json::to_value(response).expect("serializable ListRemindersResponse"))
         }
         "set_reminder" => {
-            let request: SetReminderRequest =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!(
-                        "invalid `set_reminder` arguments: {error}"
-                    ))
-                })?;
+            let request: SetReminderRequest = body("set_reminder", parsed.arguments)?;
             let view = service.set_reminder(raw_token, request).await?;
             Ok(serde_json::to_value(view).expect("serializable SetReminderView"))
         }
         "upcoming_reminders" => {
-            let query: UpcomingQuery =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!(
-                        "invalid `upcoming_reminders` arguments: {error}"
-                    ))
-                })?;
+            let query: UpcomingQuery = body("upcoming_reminders", parsed.arguments)?;
             let response = service.upcoming_reminders(raw_token, query).await?;
             Ok(serde_json::to_value(response).expect("serializable UpcomingRemindersResponse"))
         }
@@ -607,13 +558,7 @@ async fn handle_tool_call(
             struct ReminderArguments {
                 reminder_id: String,
             }
-            let args: ReminderArguments =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!(
-                        "invalid `{}` arguments: {error}",
-                        parsed.name
-                    ))
-                })?;
+            let args: ReminderArguments = body(&parsed.name, parsed.arguments)?;
             let view = if parsed.name == "cancel_reminder" {
                 service
                     .cancel_reminder(raw_token, &args.reminder_id)
@@ -633,12 +578,7 @@ async fn handle_tool_call(
                 #[serde(default, rename = "in")]
                 in_: Option<crate::api_types::WaitFor>,
             }
-            let args: SnoozeArguments =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!(
-                        "invalid `snooze_reminder` arguments: {error}"
-                    ))
-                })?;
+            let args: SnoozeArguments = body("snooze_reminder", parsed.arguments)?;
             let view = service
                 .snooze_reminder(raw_token, &args.event_id, SnoozeRequest { in_: args.in_ })
                 .await?;
@@ -650,12 +590,7 @@ async fn handle_tool_call(
             struct DoneArguments {
                 event_id: String,
             }
-            let args: DoneArguments =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!(
-                        "invalid `reminder_done` arguments: {error}"
-                    ))
-                })?;
+            let args: DoneArguments = body("reminder_done", parsed.arguments)?;
             let done_at = service.reminder_done(raw_token, &args.event_id).await?;
             Ok(json!({ "event_id": args.event_id, "done_at": done_at }))
         }
@@ -664,12 +599,7 @@ async fn handle_tool_call(
             Ok(serde_json::to_value(overview).expect("serializable AdminOverview"))
         }
         "administer" => {
-            let action: AdminAction =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!(
-                        "invalid `administer` arguments: {error}"
-                    ))
-                })?;
+            let action: AdminAction = body("administer", parsed.arguments)?;
             let outcome = service.administer(raw_token, action).await?;
             Ok(serde_json::to_value(outcome).expect("serializable AdminOutcome"))
         }
@@ -679,22 +609,12 @@ async fn handle_tool_call(
             struct ProviderModelsArguments {
                 provider: ProviderName,
             }
-            let args: ProviderModelsArguments =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!(
-                        "invalid `provider_models` arguments: {error}"
-                    ))
-                })?;
+            let args: ProviderModelsArguments = body("provider_models", parsed.arguments)?;
             let models = service.provider_models(raw_token, &args.provider).await?;
             Ok(serde_json::to_value(models).expect("serializable ProviderModels"))
         }
         "admin_history" => {
-            let args: HistoryQueryParams =
-                serde_json::from_value(parsed.arguments).map_err(|error| {
-                    McpCallFailure::InvalidParams(format!(
-                        "invalid `admin_history` arguments: {error}"
-                    ))
-                })?;
+            let args: HistoryQueryParams = body("admin_history", parsed.arguments)?;
             let history = service.admin_history(raw_token, args).await?;
             Ok(serde_json::to_value(history).expect("serializable HistoryPage"))
         }
@@ -703,93 +623,135 @@ async fn handle_tool_call(
 }
 
 pub(crate) fn tool_definitions() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "search",
-            "description": "Search reviewed knowledge entries with BM25, semantic, lifecycle, and staleness ranking.",
+            "description": "Search knowledge entries and entities with BM25, semantic, lifecycle, and staleness ranking.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search text (empty string lists by type filter)." },
-                    "entry_types": { "type": "array", "items": { "type": "string" }, "description": "Filter by OKF entry `type` values." },
-                    "include_inbox": { "type": "boolean", "default": false },
+                    "query": { "type": "string", "description": "Search text (empty string lists by filters)." },
+                    "entry_types": { "type": "array", "items": { "type": "string" } },
+                    "is_entity": { "type": "boolean" },
                     "include_archived": { "type": "boolean", "default": false },
-                    "as_of_date": { "type": "string", "format": "date", "description": "Rank staleness as of this `YYYY-MM-DD` (default: today)." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
-                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." }
+                    "as_of_date": { "type": "string", "format": "date" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
                 },
                 "required": ["query"]
             }
-        },
-        {
-            "name": "read",
-            "description": "Read an OKF entry (or `index.md`) and its outgoing wikilinks and incoming backlinks.",
+        }),
+        json!({
+            "name": "create_entry",
+            "description": "Create an entity or knowledge note in memory.turso with flexible JSON fields, aliases, and wikilinks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Markdown entry path in the vault (e.g. `entries/people/sam.md` or `index.md`)." }
+                    "entry_type": { "type": "string" },
+                    "title": { "type": "string" },
+                    "slug": { "type": "string" },
+                    "body": { "type": "string" },
+                    "status": { "type": "string", "enum": ["active", "contested", "stale"] },
+                    "sensitive": { "type": "boolean", "default": false },
+                    "attribution": { "type": "string", "enum": ["stated-by-owner", "stated-by-other", "ai-inferred"] },
+                    "author": { "type": "string" },
+                    "stale_after": { "type": "string", "format": "date" },
+                    "fields": { "type": "object" },
+                    "sources": { "type": "array", "items": { "type": "string" } },
+                    "aliases": { "type": "array", "items": { "type": "string" } },
+                    "valid_from": { "type": "string", "format": "date" }
                 },
-                "required": ["path"]
+                "required": ["entry_type", "title"]
             }
-        },
-        {
+        }),
+        json!({
+            "name": "get_entry",
+            "description": "Read an entry by its immutable `ent_<ulid>` id, including outgoing links and backlinks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string", "description": "Entry ID (`ent_<26-char-ulid>`)." }
+                },
+                "required": ["entry_id"]
+            }
+        }),
+        json!({
             "name": "update_entry",
-            "description": "Change an existing entry (not an inbox proposal; review those): any field, its status, or its path. Fields left out stay; `null` removes an optional one. A new `path` renames or moves the entry, rewriting every link and path reference to it, and its reminders follow. Status `archived` moves it under `archive/`; `active` brings it back. One commit.",
+            "description": "Update an entry's metadata, fields_json (recording field history for tracked fields), aliases, status, or body.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "The entry to change, e.g. `entries/people/sam.md`." },
-                    "new_path": { "type": "string", "description": "Rename or move the entry to this path (e.g. `entries/people/sam-smith.md`)." },
-                    "title": { "type": ["string", "null"] },
-                    "entry_type": { "type": "string", "description": "An entry type the server offers (`whoami`)." },
-                    "body": { "type": "string", "description": "The whole new Markdown body (supports `[[wikilinks]]`)." },
+                    "entry_id": { "type": "string" },
+                    "slug": { "type": ["string", "null"] },
+                    "entry_type": { "type": "string" },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
                     "status": { "type": "string", "enum": ["active", "contested", "stale", "archived"] },
-                    "stale_after": { "type": ["string", "null"], "format": "date" },
-                    "attribution": { "type": ["string", "null"], "enum": ["stated-by-owner", "stated-by-other", "ai-inferred", null] },
+                    "sensitive": { "type": "boolean" },
+                    "attribution": { "type": "string", "enum": ["stated-by-owner", "stated-by-other", "ai-inferred"] },
                     "author": { "type": ["string", "null"] },
-                    "sources": { "type": "array", "items": { "type": "string" }, "description": "Replaces the sources." },
-                    "extra": { "type": "object", "description": "Fields of your own (lowercase names): a value sets one, `null` removes it." }
+                    "stale_after": { "type": ["string", "null"], "format": "date" },
+                    "fields": { "type": "object" },
+                    "sources": { "type": "array", "items": { "type": "string" } },
+                    "aliases": { "type": "array", "items": { "type": "string" } },
+                    "valid_from": { "type": "string", "format": "date" }
                 },
-                "required": ["path"]
+                "required": ["entry_id"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "delete_entry",
-            "description": "Delete an entry in one commit (git history keeps it). Links to it are left as they are and now lead nowhere; the answer lists the entries that have them.",
+            "description": "Archive an entry (default) or permanently hard-forget it (`hard: true`) with VACUUM.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "The entry to delete, e.g. `entries/people/sam.md`." }
+                    "entry_id": { "type": "string" },
+                    "hard": { "type": "boolean", "default": false }
                 },
-                "required": ["path"]
+                "required": ["entry_id"]
             }
-        },
-        {
-            "name": "remember",
-            "description": "Propose a new memory entry into the review inbox with provenance and claim attribution. Exact and near-duplicates of existing entries are reported instead of saved (`outcome: duplicate`); the entry is saved at once, and the chat model then compares it with related entries in the background, marking contradictions and refinements for the reviewer (`conflict_check_pending`).",
+        }),
+        json!({
+            "name": "resolve_entity",
+            "description": "Resolve an entity mention or name against identifiable entities (`exact`, `ambiguous`, or `not_found`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "entry_type": { "type": "string", "description": "An entry type the server offers; `whoami` lists them (entry_types)." },
-                    "title": { "type": "string", "description": "Short entry title." },
-                    "body": { "type": "string", "description": "Markdown body (supports `[[wikilinks]]`)." },
-                    "attribution": {
-                        "type": "string",
-                        "enum": ["stated-by-owner", "stated-by-other", "ai-inferred"],
-                        "description": "How the claim originated."
-                    },
-                    "sources": { "type": "array", "items": { "type": "string" }, "description": "Source identifiers or quotes." },
-                    "target_path": { "type": "string", "description": "Optional destination once accepted, inside `entries/` (such as `entries/people/sam.md`); default: the type's folder there and the title." },
-                    "stale_after": { "type": "string", "format": "date", "description": "Optional `YYYY-MM-DD` review date." },
-                    "due": { "type": "string", "format": "date", "description": "Optional `YYYY-MM-DD` deadline: accepting the proposal sets a deadline reminder linked to the entry." },
-                    "extra": { "type": "object", "description": "Fields of your own (lowercase names); fields the service sets, such as status or due, cannot be set here." }
+                    "query": { "type": "string" },
+                    "entry_type": { "type": "string" }
                 },
-                "required": ["entry_type", "title", "body"]
+                "required": ["query"]
             }
-        },
-        {
+        }),
+        json!({
+            "name": "merge_entities",
+            "description": "Atomically merge source entity into target entity: aliases, fields, links, bodies, and history.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_id": { "type": "string" },
+                    "target_id": { "type": "string" },
+                    "merged_body": { "type": "string" }
+                },
+                "required": ["source_id", "target_id"]
+            }
+        }),
+        json!({
+            "name": "entity_history",
+            "description": "Read temporal field history for an entry, optionally filtered by `field` and `as_of` date.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" },
+                    "field": { "type": "string" },
+                    "as_of": { "type": "string", "format": "date" }
+                },
+                "required": ["entry_id"]
+            }
+        }),
+        json!({
             "name": "ingest_jobs",
-            "description": "Your ingest jobs, newest first: state (queued, running, done, failed, cancelled), progress in parts, and, when done, the report.",
+            "description": "List ingest jobs, newest first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -797,106 +759,85 @@ pub(crate) fn tool_definitions() -> Value {
                     "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "ingest_job",
-            "description": "One ingest job by `job_id`: its state, progress, and the report or error.",
+            "description": "Read one ingest job by `job_id`.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "job_id": { "type": "string" } },
                 "required": ["job_id"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "cancel_ingest_job",
-            "description": "Cancel a queued ingest job, or stop a running one after its current part.",
+            "description": "Cancel a queued ingest job.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "job_id": { "type": "string" } },
                 "required": ["job_id"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "ingest",
-            "description": "Queue raw material (notes, a document, a chat transcript) for extraction into the review inbox, and return at once with a job (`job_id`, `state`). A worker extracts it in the background: proposals carry verbatim source quotes; duplicates and contradictions are detected; nothing is accepted automatically. Follow it with `ingest_job`.",
+            "description": "Queue raw material for extraction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "content": { "type": "string", "description": "The raw text, or a JSON transcript `{\"messages\": [{\"speaker\", \"text\", \"sent_at\"}]}` when `format` is `chat-json`." },
-                    "source_reference": { "type": "string", "description": "Stable locator for the material, such as a conversation id or file name; recorded as provenance." },
-                    "source_kind": { "type": "string", "description": "Kind of source (default `mcp`)." },
+                    "content": { "type": "string" },
+                    "source_reference": { "type": "string" },
+                    "source_kind": { "type": "string" },
                     "format": { "type": "string", "enum": ["text", "markdown", "chat-json"], "default": "text" },
-                    "captured_at": { "type": "string", "format": "date-time", "description": "When the material was written; relative dates are resolved against it." },
-                    "owner_names": { "type": "array", "items": { "type": "string" }, "description": "Names the owner goes by in the material (default: those configured)." },
-                    "force": { "type": "boolean", "default": false, "description": "Extract again even if this exact material was ingested before." }
+                    "captured_at": { "type": "string", "format": "date-time" },
+                    "owner_names": { "type": "array", "items": { "type": "string" } },
+                    "force": { "type": "boolean", "default": false }
                 },
                 "required": ["content", "source_reference"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "ingest_file",
-            "description": "Queue any file for extraction into the review inbox, like `ingest`: text, Markdown and chat JSON are read as they are, PDF and DOCX for their text, and audio (voice notes, recordings) is transcribed first with the `transcribe` model route; other files are refused with the reason. At most 25 MiB. Answers with what the file was read as, the transcript for audio, and the job; follow it with `ingest_job`.",
+            "description": "Queue a file for extraction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "file_name": { "type": "string", "description": "The file's name; its extension says what it is." },
-                    "content_base64": { "type": "string", "description": "The file, base64-encoded." },
-                    "media_type": { "type": "string", "description": "Its media type, if known (such as `audio/ogg`)." },
-                    "source_kind": { "type": "string", "description": "Kind of source (default `mcp`)." },
-                    "source_reference": { "type": "string", "description": "Stable locator (default: the file name)." },
+                    "file_name": { "type": "string" },
+                    "content_base64": { "type": "string" },
+                    "media_type": { "type": "string" },
+                    "source_kind": { "type": "string" },
+                    "source_reference": { "type": "string" },
                     "captured_at": { "type": "string", "format": "date-time" },
                     "force": { "type": "boolean", "default": false }
                 },
                 "required": ["file_name", "content_base64"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "transcribe",
-            "description": "What is said in an audio file, with the `transcribe` model route. Nothing is stored.",
+            "description": "Transcribe an audio file using the `transcribe` model route.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file_name": { "type": "string" },
-                    "content_base64": { "type": "string", "description": "The audio, base64-encoded (at most 25 MiB)." },
+                    "content_base64": { "type": "string" },
                     "media_type": { "type": "string" }
                 },
                 "required": ["file_name", "content_base64"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "graph",
-            "description": "The knowledge graph: entries (nodes, their paths as ids) and the wikilinks between them (edges). Links resolve by path or, when unique, by file name; a link to nothing is a `missing` node. Inbox and archived entries are left out unless asked for.",
+            "description": "The knowledge graph: entries and their wikilinks directly from `memory.turso`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "include_inbox": { "type": "boolean" },
-                    "include_archived": { "type": "boolean" }
+                    "include_archived": { "type": "boolean", "default": false }
                 }
             }
-        },
-        {
-            "name": "review_inbox",
-            "description": "List pending inbox items (`action: \"list\"`), or review one: `accept` (promote, with optional edits), `edit` (change it and keep it in the inbox), `merge` (fold it into the existing entry `merge_into`), or `reject` (archive it). `draft_merge` changes nothing: the chat model writes a combined body for `merge_into`, to check and pass as `body` to `merge`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["list", "accept", "edit", "merge", "draft_merge", "reject"] },
-                    "inbox_path": { "type": "string", "description": "Path under `inbox/` (required for every action except `list`)." },
-                    "merge_into": { "type": "string", "description": "Existing entry path to merge into (`merge` and `draft_merge`)." },
-                    "destination_path": { "type": "string", "description": "Optional destination path when accepting." },
-                    "title": { "type": "string", "description": "Optional edited title when accepting." },
-                    "body": { "type": "string", "description": "Optional edited Markdown body; for `merge`, the full merged body (default: appended)." },
-                    "entry_type": { "type": "string", "description": "Optional edited OKF entry type when accepting." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size (`list` only)." },
-                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts (`list` only)." },
-                    "stale_after": { "type": "string", "format": "date", "description": "Optional edited `YYYY-MM-DD` staleness date." }
-                },
-                "required": ["action"]
-            }
-        },
-        {
+        }),
+        json!({
             "name": "converse",
-            "description": "Talk with Mnemosyne's own assistant, which answers from the vault, proposes new knowledge to the inbox, sets reminders and reviews the inbox when asked. It keeps no memory between calls: send the conversation so far, ending with the owner's message.",
+            "description": "Talk with Mnemosyne's own assistant.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -909,98 +850,97 @@ pub(crate) fn tool_definitions() -> Value {
                                 "text": { "type": "string" }
                             },
                             "required": ["role", "text"]
-                        },
-                        "description": "Oldest first; the last is the owner's (`user`)."
+                        }
                     }
                 },
                 "required": ["messages"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "whoami",
-            "description": "Check the token, and what the server offers: whether reminders are available and the entry types `remember` takes.",
+            "description": "Check the token and what entry types and reminder channels the server offers.",
             "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "reminder_settings",
-            "description": "With no arguments, show the reminder settings (how deadlines are announced) and the channels the server offers; with any of the fields, change them (fields left out keep their value; saving turns reminders on unless `enabled` is false).",
+            "description": "Read or update reminder delivery settings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "enabled": { "type": "boolean" },
-                    "channels": { "type": "array", "items": { "type": "string" }, "description": "Delivery channel names; empty for none (reminders are only listed)." },
-                    "lead_days": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Days before the due date, such as [7, 1]." },
+                    "channels": { "type": "array", "items": { "type": "string" } },
+                    "lead_days": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
                     "remind_on_due_date": { "type": "boolean" },
-                    "overdue_repeat_days": { "type": "integer", "minimum": 0, "description": "Repeat overdue reminders every N days; 0 reminds once." },
-                    "overdue_horizon_days": { "type": "integer", "minimum": 0, "description": "Stop overdue reminders N days after the due date." },
-                    "deliver_at": { "type": "string", "description": "Local time `HH:MM`." },
-                    "timezone": { "type": "string", "description": "IANA time zone, such as `Asia/Yerevan`." },
+                    "overdue_repeat_days": { "type": "integer", "minimum": 0 },
+                    "overdue_horizon_days": { "type": "integer", "minimum": 0 },
+                    "deliver_at": { "type": "string" },
+                    "timezone": { "type": "string" }
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_reminders",
-            "description": "Sent reminders, newest first, with how each channel delivered them.",
+            "description": "List sent reminders, newest first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
-                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." }
-                }
-            }
-        },
-        {
-            "name": "set_reminder",
-            "description": "Set a reminder. Exactly one of `in` (`10m`, `2h30m`, `3d`), `at` (`2026-12-16T18:30`, read in `timezone` or the owner's; or with an offset), `cron` (five fields, such as `45 9 * * MON-FRI`, read in `timezone` or the owner's) or `due` (a deadline `2026-12-18`: notices at the owner's lead days, on the day, and while overdue, until it is marked done with `finish_reminder` or a notice's `reminder_done`). It is delivered on `channels` or the owner's reminder channels. `link` names an entry by path.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "message": { "type": "string", "description": "What to be reminded of; one line." },
-                    "in": { "type": "string", "description": "A wait: `10m`, `2h30m`, `3d`, `1w` (one minute to a year)." },
-                    "at": { "type": "string", "description": "A time to come: `2026-12-16T18:30`, or RFC 3339 with an offset." },
-                    "cron": { "type": "string", "description": "A repeating schedule: minute hour day-of-month month day-of-week." },
-                    "due": { "type": "string", "format": "date", "description": "A deadline, `YYYY-MM-DD`, today or later." },
-                    "timezone": { "type": "string", "description": "IANA time zone for `at` or `cron`, such as `Asia/Yerevan`." },
-                    "link": { "type": "string", "description": "An entry it is about, by path (`entries/people/sam` or `entries/people/sam.md`)." },
-                    "channels": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["message"]
-            }
-        },
-        {
-            "name": "upcoming_reminders",
-            "description": "Reminders to come and open deadlines, soonest first (overdue deadlines first), each with `reminder_id` to cancel or finish it. `link` lists only those about one entry.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "link": { "type": "string", "description": "An entry's path, such as `entries/projects/garden.md`." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
                     "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
                 }
             }
-        },
-        {
+        }),
+        json!({
+            "name": "set_reminder",
+            "description": "Set a reminder (`in`, `at`, `cron`, or `due`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string" },
+                    "in": { "type": "string" },
+                    "at": { "type": "string" },
+                    "cron": { "type": "string" },
+                    "due": { "type": "string", "format": "date" },
+                    "timezone": { "type": "string" },
+                    "link": { "type": "string" },
+                    "channels": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["message"]
+            }
+        }),
+        json!({
+            "name": "upcoming_reminders",
+            "description": "Upcoming reminders and open deadlines.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "link": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
+                }
+            }
+        }),
+        json!({
             "name": "cancel_reminder",
-            "description": "Cancel a reminder by its `reminder_id` (from `upcoming_reminders`).",
+            "description": "Cancel a reminder by `reminder_id`.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "reminder_id": { "type": "string" } },
                 "required": ["reminder_id"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "finish_reminder",
-            "description": "Mark a reminder done for good by its `reminder_id` (from `upcoming_reminders`): a deadline that is met sends no more notices; a schedule stops.",
+            "description": "Mark a reminder done for good by `reminder_id`.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "reminder_id": { "type": "string" } },
                 "required": ["reminder_id"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "snooze_reminder",
-            "description": "Bring a sent reminder (by `event_id`, from `list_reminders`) back after a wait (`in`, default `10m`); it is marked done.",
+            "description": "Snooze a sent reminder by `event_id`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1009,56 +949,55 @@ pub(crate) fn tool_definitions() -> Value {
                 },
                 "required": ["event_id"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "reminder_done",
-            "description": "Mark a sent reminder (by `event_id`) done; deliveries not yet made are dropped.",
+            "description": "Mark a sent reminder done by `event_id`.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "event_id": { "type": "string" } },
                 "required": ["event_id"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "admin_overview",
-
-            "description": "The configuration in force (model providers and task routes, reminder channels and schedule, ingest thresholds, git identity, owner names, entry types), stored secret names (never secrets) and the vocabularies the `administer` tool accepts.",
+            "description": "The configuration in force, stored secret names, and admin catalog.",
             "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "administer",
-            "description": "Make one change; it takes effect at once, without a restart. `action` picks the change and the other fields are its arguments:\n- put_model_provider {name, adapter, base_url?, timeout_seconds? | no_timeout?: true (wait as long as the model needs), max_retries?, api_key?: {\"set\": \"...\"} | \"clear\", options?: {key: bool}}: `admin_overview` lists the adapters (catalog.adapters) and what each takes; settings an adapter does not take are refused. remove_model_provider {name}.\n- route_task {task: chat|agent|embed|transcribe, routes: [{provider, model, max_output_tokens?, reasoning_effort?: low|medium|high|max, dimensions?}, ...]}: models in the order to try them; later ones answer when earlier ones fail. `embed` takes at most one; `transcribe` (speech to text) takes models of adapters that transcribe; an empty list unroutes. Options the provider's adapter does not support are refused.\n- put_channel {name, kind: log|webhook, url?, timeout_seconds?, bearer_token?: {\"set\": \"...\"} | \"clear\"}; remove_channel {name}.\n- set_reminder_schedule {tick_seconds?, max_attempts?, max_delivery_age_hours?}.\n- set_ingest_settings {settings: {max_part_chars, max_parts, max_source_bytes, duplicate_similarity, related_similarity, max_neighbors, min_confidence}}.\n- set_committer {name, email}.\n- set_owner_names {names[]}: the names the owner goes by, so extraction knows who \"I\" is.\n- set_instructions {task: assistant|extraction, text?}: the owner's own instructions (at most 8000 characters), added after the built-in prompt (admin_overview's catalog.builtin_prompts); without `text` they are cleared.\n- put_entry_type {name, folder, description, extractable?}; remove_entry_type {name}: entry types, all editable and removable (not the last one). `extractable` (default true) lets extraction propose the type.",
+            "description": "Update server configuration dynamically.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["put_model_provider", "remove_model_provider", "route_task", "put_channel", "remove_channel", "set_reminder_schedule", "set_ingest_settings", "set_committer", "set_owner_names", "set_instructions", "put_entry_type", "remove_entry_type"]
+                        "enum": ["put_model_provider", "remove_model_provider", "route_task", "put_channel", "remove_channel", "set_reminder_schedule", "set_ingest_settings", "set_owner_names", "set_instructions", "put_entry_type", "remove_entry_type"]
                     }
                 },
                 "required": ["action"],
                 "additionalProperties": true
             }
-        },
-        {
+        }),
+        json!({
             "name": "provider_models",
-            "description": "The models a configured provider offers, asked of the provider itself, to pick a model for `route_task`. A route may still name a model the list lacks.",
+            "description": "List models offered by a configured provider.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "provider": { "type": "string", "description": "A provider name from admin_overview (settings.llm.providers)." } },
+                "properties": { "provider": { "type": "string" } },
                 "required": ["provider"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "admin_history",
-            "description": "Configuration revisions, newest first, with why each was made.",
+            "description": "Configuration revisions, newest first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Page size." },
-                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Where the page starts; answers carry `page.next_offset` while more follow." }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 10000 }
                 }
             }
-        }
+        }),
     ])
 }

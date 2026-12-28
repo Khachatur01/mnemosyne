@@ -7,7 +7,6 @@ version.workspace = true
 [dependencies]
 chrono.workspace = true
 mnemosyne-core.workspace = true
-mnemosyne-index.workspace = true
 mnemosyne-llm.workspace = true
 mnemosyne-okf.workspace = true
 mnemosyne-store.workspace = true

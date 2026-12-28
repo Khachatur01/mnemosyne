@@ -27,6 +27,16 @@ pub enum CheckedValueError {
     InvalidUrl(String),
     #[error("`{0}` is not an email address")]
     InvalidEmail(String),
+    #[error("`{0}` is not a valid entry id (`ent_<26-char-ulid>`)")]
+    InvalidEntryId(String),
+    #[error("`{0}` is not a valid entry slug")]
+    InvalidEntrySlug(String),
+    #[error(
+        "`{0}` is not a valid field name (use 1-64 lowercase letters, digits, `-` or `_`, starting with a letter or digit)"
+    )]
+    InvalidFieldName(String),
+    #[error("`{0}` is not a valid attachment reference (`attachment:<64-hex-sha256>`)")]
+    InvalidAttachmentRef(String),
 }
 
 fn is_valid_name(text: &str) -> bool {
@@ -342,6 +352,372 @@ impl fmt::Display for Fraction {
     }
 }
 
+const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+const ENTRY_ID_PREFIX: &str = "ent_";
+const ULID_LEN: usize = 26;
+const MAX_SLUG_LENGTH: usize = 200;
+const ATTACHMENT_PREFIX: &str = "attachment:";
+
+fn crockford_value(byte: u8) -> Option<u8> {
+    let lower = byte.to_ascii_lowercase();
+    CROCKFORD_ALPHABET
+        .iter()
+        .position(|&candidate| candidate == lower)
+        .map(|pos| pos as u8)
+}
+
+/// Stable immutable identifier for every entry (`ent_<26-char-ulid>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EntryId(String);
+
+impl EntryId {
+    pub fn new(raw: &str) -> Result<Self, CheckedValueError> {
+        let trimmed = raw.trim();
+        let Some(ulid_part) = trimmed.strip_prefix(ENTRY_ID_PREFIX) else {
+            return Err(CheckedValueError::InvalidEntryId(raw.to_owned()));
+        };
+        if ulid_part.len() != ULID_LEN {
+            return Err(CheckedValueError::InvalidEntryId(raw.to_owned()));
+        }
+        let mut normalized = String::with_capacity(ENTRY_ID_PREFIX.len() + ULID_LEN);
+        normalized.push_str(ENTRY_ID_PREFIX);
+        for (index, byte) in ulid_part.bytes().enumerate() {
+            let Some(value) = crockford_value(byte) else {
+                return Err(CheckedValueError::InvalidEntryId(raw.to_owned()));
+            };
+            if index == 0 && value > 7 {
+                return Err(CheckedValueError::InvalidEntryId(raw.to_owned()));
+            }
+            normalized.push(CROCKFORD_ALPHABET[value as usize] as char);
+        }
+        Ok(Self(normalized))
+    }
+
+    /// Encodes a 48-bit millisecond timestamp and 80 bits of randomness into
+    /// a canonical lowercase `ent_<26-char-ulid>`.
+    pub fn from_parts(timestamp_ms: u64, random: [u8; 10]) -> Self {
+        let ts = timestamp_ms & ((1u64 << 48) - 1);
+        let mut bytes = [0u8; 16];
+        bytes[0..6].copy_from_slice(&ts.to_be_bytes()[2..8]);
+        bytes[6..16].copy_from_slice(&random);
+        let combined = u128::from_be_bytes(bytes);
+
+        let mut encoded = [b'0'; ULID_LEN];
+        let mut remaining = combined;
+        for slot in encoded.iter_mut().rev() {
+            *slot = CROCKFORD_ALPHABET[(remaining & 0x1f) as usize];
+            remaining >>= 5;
+        }
+
+        let mut full = String::with_capacity(ENTRY_ID_PREFIX.len() + ULID_LEN);
+        full.push_str(ENTRY_ID_PREFIX);
+        full.push_str(std::str::from_utf8(&encoded).expect("ASCII Crockford Base32"));
+        Self(full)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for EntryId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for EntryId {
+    type Err = CheckedValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for EntryId {
+    type Error = CheckedValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<EntryId> for String {
+    fn from(entry_id: EntryId) -> Self {
+        entry_id.0
+    }
+}
+
+impl AsRef<str> for EntryId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+fn is_valid_slug_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= MAX_NAME_LENGTH
+        && segment
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && segment.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '-' | '_')
+        })
+}
+
+/// Optional human-readable slug for an entry (e.g. `people/aram-petrosyan`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EntrySlug(String);
+
+impl EntrySlug {
+    pub fn new(raw: &str) -> Result<Self, CheckedValueError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_SLUG_LENGTH
+            || !trimmed.split('/').all(is_valid_slug_segment)
+        {
+            return Err(CheckedValueError::InvalidEntrySlug(raw.to_owned()));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for EntrySlug {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for EntrySlug {
+    type Err = CheckedValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for EntrySlug {
+    type Error = CheckedValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<EntrySlug> for String {
+    fn from(slug: EntrySlug) -> Self {
+        slug.0
+    }
+}
+
+impl AsRef<str> for EntrySlug {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Normalizes an alias or title for entity lookup: lowercased, trimmed, with
+/// internal whitespace runs collapsed to a single space.
+pub fn normalize_alias(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An entity alias (non-blank, single line, up to 300 characters).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EntityAlias(String);
+
+impl EntityAlias {
+    pub fn new(raw: &str) -> Result<Self, CheckedValueError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CheckedValueError::Empty("entity alias"));
+        }
+        if trimmed.contains(['\n', '\r']) {
+            return Err(CheckedValueError::MultiLine("entity alias"));
+        }
+        if trimmed.chars().count() > MAX_LINE_LENGTH {
+            return Err(CheckedValueError::TooLong {
+                kind: "entity alias",
+                limit: MAX_LINE_LENGTH,
+            });
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn normalized(&self) -> String {
+        normalize_alias(&self.0)
+    }
+}
+
+impl fmt::Display for EntityAlias {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for EntityAlias {
+    type Err = CheckedValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for EntityAlias {
+    type Error = CheckedValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<EntityAlias> for String {
+    fn from(alias: EntityAlias) -> Self {
+        alias.0
+    }
+}
+
+impl AsRef<str> for EntityAlias {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A field key inside `entries.fields_json` or `TrackedFieldSpec`
+/// (`1-64` lowercase letters, digits, `-`, `_`, starting with a letter or digit).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct FieldName(String);
+
+impl FieldName {
+    pub fn new(raw: &str) -> Result<Self, CheckedValueError> {
+        if is_valid_slug_segment(raw) {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err(CheckedValueError::InvalidFieldName(raw.to_owned()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for FieldName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for FieldName {
+    type Err = CheckedValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for FieldName {
+    type Error = CheckedValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<FieldName> for String {
+    fn from(name: FieldName) -> Self {
+        name.0
+    }
+}
+
+impl AsRef<str> for FieldName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A content-addressed binary attachment reference (`attachment:<64-hex-sha256>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct AttachmentRef(String);
+
+impl AttachmentRef {
+    pub fn new(raw: &str) -> Result<Self, CheckedValueError> {
+        let trimmed = raw.trim();
+        let Some(hex) = trimmed.strip_prefix(ATTACHMENT_PREFIX) else {
+            return Err(CheckedValueError::InvalidAttachmentRef(raw.to_owned()));
+        };
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(CheckedValueError::InvalidAttachmentRef(raw.to_owned()));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn sha256_hex(&self) -> &str {
+        &self.0[ATTACHMENT_PREFIX.len()..]
+    }
+}
+
+impl fmt::Display for AttachmentRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for AttachmentRef {
+    type Err = CheckedValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for AttachmentRef {
+    type Error = CheckedValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<AttachmentRef> for String {
+    fn from(reference: AttachmentRef) -> Self {
+        reference.0
+    }
+}
+
+impl AsRef<str> for AttachmentRef {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +763,77 @@ mod tests {
         assert!(EmailAddress::new("mnemosyne@rogstrix").is_ok());
         for bad in ["memory", "@x", "a@", "a b@c", "<a@b>", "a@b@c"] {
             assert!(EmailAddress::new(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn v2_checked_types_validate_strictly() {
+        let generated = EntryId::from_parts(1_735_000_000_000, [0x42; 10]);
+        assert!(generated.as_str().starts_with("ent_"));
+        assert_eq!(generated.as_str().len(), 30);
+        assert_eq!(EntryId::new(generated.as_str()).unwrap(), generated);
+        let upper = format!(
+            "ent_{}",
+            generated
+                .as_str()
+                .strip_prefix("ent_")
+                .unwrap()
+                .to_uppercase()
+        );
+        assert_eq!(EntryId::new(&upper).unwrap(), generated);
+
+        for bad in [
+            "",
+            "01arz3ndektsv4rrffq69g5fav",
+            "ent_short",
+            "ent_80000000000000000000000000", // top bits overflow 128-bit ULID
+            "ent_01arz3ndektsv4rrffq69g5fai", // 'i' is not Crockford Base32
+            "ent_01arz3ndektsv4rrffq69g5fal", // 'l' is not Crockford Base32
+            "ent_01arz3ndektsv4rrffq69g5fao", // 'o' is not Crockford Base32
+            "ent_01arz3ndektsv4rrffq69g5fau", // 'u' is not Crockford Base32
+        ] {
+            assert!(EntryId::new(bad).is_err(), "{bad}");
+        }
+
+        assert_eq!(
+            EntrySlug::new("people/aram-petrosyan").unwrap().as_str(),
+            "people/aram-petrosyan"
+        );
+        for bad in [
+            "",
+            "/people/sam",
+            "people/sam/",
+            "people//sam",
+            "../sam",
+            "People/Sam",
+        ] {
+            assert!(EntrySlug::new(bad).is_err(), "{bad}");
+        }
+
+        let alias = EntityAlias::new("  Aram   (ATG)  ").unwrap();
+        assert_eq!(alias.as_str(), "Aram   (ATG)");
+        assert_eq!(alias.normalized(), "aram (atg)");
+        assert!(EntityAlias::new("   ").is_err());
+        assert!(EntityAlias::new("line1\nline2").is_err());
+
+        assert_eq!(
+            FieldName::new("phone_number").unwrap().as_str(),
+            "phone_number"
+        );
+        for bad in ["", "Phone", "_phone", "a.b", "a b"] {
+            assert!(FieldName::new(bad).is_err(), "{bad}");
+        }
+
+        let hex = "a".repeat(64);
+        let attachment = AttachmentRef::new(&format!("attachment:{hex}")).unwrap();
+        assert_eq!(attachment.sha256_hex(), hex);
+        for bad in [
+            "attachment:",
+            &format!("attachment:{}", "A".repeat(64)),
+            &format!("attachment:{}", "a".repeat(63)),
+            &format!("sha256:{}", "a".repeat(64)),
+        ] {
+            assert!(AttachmentRef::new(bad).is_err(), "{bad}");
         }
     }
 }

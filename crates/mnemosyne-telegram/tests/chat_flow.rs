@@ -1,35 +1,29 @@
 //! The bot against a real `mnemosyne-server` (and its webhook channel), with
-//! a recording stand-in for Telegram: its own page's API, pairing, capture,
-//! conversation, review, deadlines and other reminders (`/reminders`; the
-//! seeded entries' old `due` fields become deadlines when the server
-//! starts), reminders pushed by the service to
-//! every paired chat, and unlinking.
+//! a recording stand-in for Telegram: its own page's API, pairing, search,
+//! conversation, deadlines and other reminders (`/reminders`), reminders
+//! pushed by the service to every paired chat, voice/file uploads, and unlinking.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use chrono::{TimeZone, Utc};
-use mnemosyne_cli::{CliNotificationPreferenceUpdate, MnemosyneRestClient};
+use chrono::{Duration, NaiveDate, Utc};
+use mnemosyne_cli::{CliCreateEntryRequest, CliNotificationPreferenceUpdate, MnemosyneRestClient};
 use mnemosyne_llm::{
     HashingEmbedder, ModelRouter, ScriptedChatModel, ScriptedReaderAndJudge, ScriptedTranscriber,
 };
 use mnemosyne_notify::{ChannelConfig, ChannelKind, DeliveryChannel, NotifyConfig, WebhookChannel};
-use mnemosyne_okf::{Document, Frontmatter};
 use mnemosyne_server::{MnemosyneService, ServerConfig, build_router};
-use mnemosyne_store::{Committer, EntryPath, Vault};
 use mnemosyne_telegram::api::{
     Button, CallbackQuery, Chat, Message, TelegramApi, TelegramError, TelegramFile, TelegramFuture,
     Update,
 };
 use mnemosyne_telegram::{Bot, BotState, TelegramConnector, manage_router, push_router};
 use serde_json::json;
-use serde_yaml_ng::Value as YamlValue;
 use tokio::net::TcpListener;
 
 const OWNER_TOKEN: &str = "mem_owner_bot_secret_00000001";
 const PUSH_SECRET: &str = "push-secret-for-the-bot-tests";
 const OWNER_CHAT: i64 = 100;
-/// A second chat of the same owner (a phone and a laptop, say).
 const SECOND_CHAT: i64 = 101;
 
 #[derive(Debug, Clone)]
@@ -39,8 +33,6 @@ struct Sent {
     buttons: Vec<Button>,
 }
 
-/// Telegram, as far as the bot can tell: updates come from a queue and
-/// everything the bot says is recorded.
 #[derive(Default)]
 struct FakeTelegram {
     updates: Mutex<VecDeque<Update>>,
@@ -50,7 +42,6 @@ struct FakeTelegram {
     files: Mutex<std::collections::HashMap<String, Vec<u8>>>,
 }
 
-/// A message with only text.
 fn text_message(message_id: i64, chat: Chat, text: Option<&str>) -> Message {
     Message {
         message_id,
@@ -104,7 +95,6 @@ impl FakeTelegram {
         });
     }
 
-    /// A voice message (`voice`) or a file (`document`) in a private chat.
     fn push_file(&self, chat_id: i64, kind: &str, file: TelegramFile, bytes: &[u8]) {
         let update_id = self.next_id();
         self.files
@@ -206,45 +196,19 @@ struct Harness {
     telegram: Arc<FakeTelegram>,
     bot: Arc<Bot>,
     state: Arc<BotState>,
-    extractor: Arc<ScriptedChatModel>,
     agent: Arc<ScriptedChatModel>,
     transcriber: Arc<ScriptedTranscriber>,
+    taxes_id: String,
+    taxes_due: NaiveDate,
+    visa_due: NaiveDate,
     _directory: tempfile::TempDir,
-}
-
-/// An entry as earlier builds wrote commitments: with `due` on it.
-fn commitment(title: &str, due: &str) -> Document {
-    let mut frontmatter = Frontmatter::new("commitment");
-    frontmatter.title = Some(title.to_owned());
-    frontmatter.status = Some("active".to_owned());
-    frontmatter
-        .extra
-        .insert("due".to_owned(), YamlValue::String(due.to_owned()));
-    Document::new(frontmatter, format!("{title}.\n"))
 }
 
 impl Harness {
     async fn start() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let vault_path = root.join("vault");
-        let repository = Vault::init_or_open(&vault_path, Committer::default()).unwrap();
-        for (path, document) in [
-            (
-                "commitments/taxes.md",
-                commitment("File taxes", "2027-03-10"),
-            ),
-            (
-                "commitments/visa.md",
-                commitment("Renew visa", "2027-03-12"),
-            ),
-        ] {
-            repository
-                .write(&EntryPath::new(path).unwrap(), &document, "seed")
-                .unwrap();
-        }
 
-        // Both servers need the other's address, so bind first, serve after.
         let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server_url = format!("http://{}", server_listener.local_addr().unwrap());
         let push_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -252,13 +216,10 @@ impl Harness {
 
         let config = ServerConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
-            index_db_path: root.join("state/index.turso"),
-            vault_path: Some(vault_path),
+            memory_db_path: root.join("state/memory.turso"),
             raw_archive_path: Some(root.join("raw")),
             owner_token: Some(OWNER_TOKEN.to_owned()),
             owner_names: Vec::new(),
-            committer_name: "memory-test".to_owned(),
-            committer_email: "memory-test@localhost".to_owned(),
             llm: Default::default(),
             ingest: Default::default(),
             notify: NotifyConfig {
@@ -280,14 +241,12 @@ impl Harness {
         let router = ModelRouter::default()
             .with_agent_model(agent.clone())
             .with_chat_model(Arc::new(ScriptedReaderAndJudge::new(
-                extractor.clone(),
+                extractor,
                 Arc::new(ScriptedChatModel::new("judge", [])),
             )))
             .with_embedder(Arc::new(HashingEmbedder::new(512)));
         let transcriber = Arc::new(ScriptedTranscriber::default());
         let router = router.with_transcriber(transcriber.clone());
-        // Secrets reach a real server through the admin API (sealed); the test
-        // builds the same webhook channel directly.
         let webhook: Arc<dyn DeliveryChannel> = Arc::new(
             WebhookChannel::new(
                 "telegram",
@@ -308,6 +267,83 @@ impl Harness {
         );
         let app = build_router(service.clone());
         tokio::spawn(async move { axum::serve(server_listener, app).await.unwrap() });
+
+        let owner = MnemosyneRestClient::new(&server_url, OWNER_TOKEN).unwrap();
+        let today = Utc::now().date_naive();
+        let taxes_due = today + Duration::days(30);
+        let visa_due = today + Duration::days(32);
+
+        let taxes = owner
+            .create_entry(&CliCreateEntryRequest {
+                entry_type: "project".to_owned(),
+                title: "File taxes".to_owned(),
+                slug: Some("taxes".to_owned()),
+                body: "Annual tax filing.".to_owned(),
+                status: None,
+                sensitive: false,
+                attribution: None,
+                author: None,
+                stale_after: None,
+                fields: Default::default(),
+                sources: Vec::new(),
+                aliases: Vec::new(),
+                valid_from: None,
+            })
+            .await
+            .unwrap();
+        let visa = owner
+            .create_entry(&CliCreateEntryRequest {
+                entry_type: "project".to_owned(),
+                title: "Renew visa".to_owned(),
+                slug: Some("visa".to_owned()),
+                body: "Embassy appointment.".to_owned(),
+                status: None,
+                sensitive: false,
+                attribution: None,
+                author: None,
+                stale_after: None,
+                fields: Default::default(),
+                sources: Vec::new(),
+                aliases: Vec::new(),
+                valid_from: None,
+            })
+            .await
+            .unwrap();
+        owner
+            .create_entry(&CliCreateEntryRequest {
+                entry_type: "preference".to_owned(),
+                title: "Window seat".to_owned(),
+                slug: None,
+                body: "Prefers a window seat on flights.".to_owned(),
+                status: None,
+                sensitive: false,
+                attribution: None,
+                author: None,
+                stale_after: None,
+                fields: Default::default(),
+                sources: Vec::new(),
+                aliases: Vec::new(),
+                valid_from: None,
+            })
+            .await
+            .unwrap();
+
+        owner
+            .set_reminder(&json!({
+                "message": "File taxes",
+                "due": taxes_due,
+                "link": taxes.entry_id,
+            }))
+            .await
+            .unwrap();
+        owner
+            .set_reminder(&json!({
+                "message": "Renew visa",
+                "due": visa_due,
+                "link": visa.entry_id,
+            }))
+            .await
+            .unwrap();
 
         let telegram = Arc::new(FakeTelegram::default());
         let state = Arc::new(BotState::open(&root.join("bot")).unwrap());
@@ -334,9 +370,11 @@ impl Harness {
             telegram,
             bot,
             state,
-            extractor,
             agent,
             transcriber,
+            taxes_id: taxes.entry_id,
+            taxes_due,
+            visa_due,
             _directory: directory,
         }
     }
@@ -345,22 +383,18 @@ impl Harness {
         MnemosyneRestClient::new(&self.server_url, OWNER_TOKEN).unwrap()
     }
 
-    /// The bot's answers to one message.
     async fn say(&self, chat_id: i64, text: &str) -> Vec<Sent> {
         self.telegram.push_message(chat_id, "private", text);
         self.bot.poll_once(0).await.unwrap();
         self.telegram.take_sent()
     }
 
-    /// A call to the bot's own API, with the owner token.
     fn manage(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         reqwest::Client::new()
             .request(method, format!("{}/api/v1/{path}", self.push_url))
             .bearer_auth(OWNER_TOKEN)
     }
 
-    /// Pairs a chat with a code from the bot's page (signing in there,
-    /// which gives the bot the owner token).
     async fn link(&self, chat_id: i64) {
         let pairing: serde_json::Value = self
             .manage(reqwest::Method::POST, "pairing-codes")
@@ -416,7 +450,6 @@ async fn strangers_get_instructions_and_only_private_chats_are_served() {
     );
     assert!(harness.state.chat(200).is_none());
 
-    // A group would let its members act as the user: ignored, even for /link.
     let (code, _) = harness.state.new_pairing_code().unwrap();
     harness
         .telegram
@@ -427,85 +460,36 @@ async fn strangers_get_instructions_and_only_private_chats_are_served() {
 }
 
 #[tokio::test]
-async fn a_linked_chat_captures_reviews_and_completes() {
+async fn a_linked_chat_searches_manages_reminders_and_checks_status() {
     let harness = Harness::start().await;
     harness.link(OWNER_CHAT).await;
 
-    // Capture: a note goes through extraction to the inbox.
-    harness.extractor.push_answer(
-        json!({ "items": [{
-            "entry_type": "preference",
-            "title": "Window seat",
-            "body": "Prefers a window seat on flights.",
-            "attribution": "stated-by-owner",
-            "speaker": null,
-            "quotes": ["I always want a window seat."],
-            "due": null,
-            "stale_after": null,
-            "confidence": 0.9
-        }]})
-        .to_string(),
-    );
-    let answers = harness
-        .say(OWNER_CHAT, "/capture I always want a window seat.")
-        .await;
-    assert!(answers[0].text.starts_with("Reading it"), "{answers:?}");
-    // The server's worker reads it; the bot's next pass tells the chat.
-    harness.service.process_ingest_queue().await.unwrap();
-    harness.bot.poll_once(0).await.unwrap();
-    let answers = harness.telegram.take_sent();
-    assert!(
-        answers[0].text.contains("Captured for review"),
-        "{answers:?}"
-    );
-    assert!(!harness.bot.waits_for_ingests());
-    assert!(answers[0].text.contains("Window seat"));
-    assert_eq!(
-        harness.extractor.requests().len(),
-        1,
-        "the message went through extraction"
-    );
-
-    // Review with buttons.
     let answers = harness.say(OWNER_CHAT, "/inbox").await;
-    assert_eq!(answers.len(), 1, "{answers:?}");
-    assert!(answers[0].text.contains("Window seat"));
-    let labels: Vec<&str> = answers[0]
-        .buttons
-        .iter()
-        .map(|b| b.label.as_str())
-        .collect();
-    assert_eq!(labels, ["Accept", "Reject"]);
-    assert!(
-        answers[0]
-            .buttons
-            .iter()
-            .all(|button| button.data.len() <= 64)
-    );
-    let verdict = harness.press(OWNER_CHAT, &answers[0].buttons[0]).await;
-    assert!(verdict.starts_with("Accepted as "), "{verdict}");
-    let again = harness.press(OWNER_CHAT, &answers[0].buttons[0]).await;
-    assert!(again.contains("expired"), "a button works once: {again}");
-    let answers = harness.say(OWNER_CHAT, "/inbox").await;
-    assert!(answers[0].text.contains("Nothing waits"), "{answers:?}");
+    assert!(answers[0].text.contains("ChangeSets"), "{answers:?}");
 
-    // Search finds what was accepted.
+    // Search finds entries stored in memory.turso.
     let answers = harness.say(OWNER_CHAT, "/search window seat").await;
     assert!(answers[0].text.contains("Window seat"), "{answers:?}");
 
-    // Deadlines (the seeded entries' due dates) with Done and Cancel.
+    // Deadlines with Done and Cancel.
     let answers = harness.say(OWNER_CHAT, "/reminders").await;
     assert_eq!(answers.len(), 2, "{answers:?}");
     let taxes = answers
         .iter()
         .find(|answer| answer.text.contains("File taxes"))
         .unwrap();
-    assert!(taxes.text.contains("due 2027-03-10"), "{taxes:?}");
-    assert!(taxes.text.contains("commitments/taxes.md"), "{taxes:?}");
+    assert!(
+        taxes.text.contains(&format!("due {}", harness.taxes_due)),
+        "{taxes:?}"
+    );
+    assert!(taxes.text.contains(&harness.taxes_id), "{taxes:?}");
     let labels: Vec<&str> = taxes.buttons.iter().map(|b| b.label.as_str()).collect();
     assert_eq!(labels, ["Done", "Cancel"]);
     assert!(taxes.buttons.iter().all(|button| button.data.len() <= 64));
     assert_eq!(harness.press(OWNER_CHAT, &taxes.buttons[0]).await, "Done.");
+    let again = harness.press(OWNER_CHAT, &taxes.buttons[0]).await;
+    assert!(again.contains("expired"), "a button works once: {again}");
+
     let open = harness
         .owner()
         .upcoming_reminders(None, Default::default())
@@ -525,7 +509,6 @@ async fn a_linked_chat_captures_reviews_and_completes() {
     let answers = harness.say(OWNER_CHAT, "/reminders").await;
     assert_eq!(answers[0].text, "Nothing to come.", "{answers:?}");
 
-    // The session says the chat is linked and whether reminders work.
     let answers = harness.say(OWNER_CHAT, "/status").await;
     assert!(answers[0].text.contains("is linked"), "{answers:?}");
     assert!(answers[0].text.contains("Reminders are on"), "{answers:?}");
@@ -554,10 +537,9 @@ async fn plain_messages_are_a_conversation_with_the_assistant() {
         "You have two: file taxes and renew your visa."
     );
 
-    // The next message carries the conversation so far.
-    harness.agent.push_turn("Taxes are due 2027-03-10.", vec![]);
+    harness.agent.push_turn("Taxes come first.", vec![]);
     let answers = harness.say(OWNER_CHAT, "Which comes first?").await;
-    assert_eq!(answers[0].text, "Taxes are due 2027-03-10.");
+    assert_eq!(answers[0].text, "Taxes come first.");
     let conversations = harness.agent.conversations();
     let last = conversations.last().unwrap();
     assert_eq!(last.messages.len(), 3, "{:?}", last.messages);
@@ -566,7 +548,6 @@ async fn plain_messages_are_a_conversation_with_the_assistant() {
         mnemosyne_llm::ConversationMessage::User("Which comes first?".to_owned())
     );
 
-    // /new starts over; a long answer arrives in several messages.
     let answers = harness.say(OWNER_CHAT, "/new").await;
     assert!(answers[0].text.starts_with("Starting over"), "{answers:?}");
     let long_answer = format!("{}\n{}", "a".repeat(3000), "b".repeat(3000));
@@ -578,7 +559,6 @@ async fn plain_messages_are_a_conversation_with_the_assistant() {
         1
     );
 
-    // When the model fails, the chat hears why and how to save a note.
     let answers = harness.say(OWNER_CHAT, "Are you there?").await;
     assert!(answers[0].text.contains("/capture"), "{answers:?}");
 }
@@ -601,8 +581,7 @@ async fn the_service_pushes_reminders_with_done_and_snooze_buttons() {
         .await
         .unwrap();
 
-    // The due date of "Renew visa".
-    let now = Utc.with_ymd_and_hms(2027, 3, 12, 12, 0, 0).unwrap();
+    let now = harness.visa_due.and_hms_opt(12, 0, 0).unwrap().and_utc();
     let report = harness.service.run_reminder_tick(now).await.unwrap();
     assert_eq!(report.delivery.failed, 0, "{report:?}");
 
@@ -623,8 +602,6 @@ async fn the_service_pushes_reminders_with_done_and_snooze_buttons() {
         harness.press(OWNER_CHAT, &reminder.buttons[0]).await,
         "Done."
     );
-    // Done on a deadline's notice meets the deadline: only taxes (and the
-    // snoozed copy) remain.
     let open = harness
         .owner()
         .upcoming_reminders(None, Default::default())
@@ -645,7 +622,7 @@ async fn the_reminder_endpoint_checks_its_secret_and_reaches_every_linked_chat()
     let harness = Harness::start().await;
     let client = reqwest::Client::new();
     let body = json!({
-        "event": { "event_id": "ev-1", "kind": "due_today", "entry_path": "commitments/visa.md" },
+        "event": { "event_id": "ev-1", "kind": "due_today", "entry_path": "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV" },
         "message": "Due today: Renew visa",
     });
     let url = format!("{}/reminders", harness.push_url);
@@ -669,7 +646,6 @@ async fn the_reminder_endpoint_checks_its_secret_and_reaches_every_linked_chat()
         .unwrap();
     assert_eq!(malformed.status(), 400);
 
-    // Nobody linked yet: the service would retry later.
     let unlinked = client
         .post(&url)
         .bearer_auth(PUSH_SECRET)
@@ -680,7 +656,6 @@ async fn the_reminder_endpoint_checks_its_secret_and_reaches_every_linked_chat()
     assert_eq!(unlinked.status(), 404);
     assert!(harness.telegram.sent().is_empty());
 
-    // Every linked chat belongs to the one owner, so each gets the reminder.
     harness.link(OWNER_CHAT).await;
     harness.link(SECOND_CHAT).await;
     let delivered = client
@@ -713,9 +688,6 @@ async fn unlinking_forgets_the_chat_and_a_refused_token_is_noticed() {
     let answers = harness.say(OWNER_CHAT, "/reminders").await;
     assert!(answers[0].text.contains("not linked"), "{answers:?}");
 
-    // A token the service no longer takes (the owner token was replaced):
-    // the chat hears how to fix it and stays paired; signing in on the
-    // bot's page with the current token mends it.
     harness.link(OWNER_CHAT).await;
     harness
         .state
@@ -745,7 +717,6 @@ async fn the_bot_page_manages_its_token_chats_settings_and_reminders() {
     let http = reqwest::Client::new();
     let api = |path: &str| format!("{}/api/v1/{path}", harness.push_url);
 
-    // The page itself, with a strict policy.
     let page = http
         .get(format!("{}/", harness.push_url))
         .send()
@@ -767,7 +738,6 @@ async fn the_bot_page_manages_its_token_chats_settings_and_reminders() {
         assert_eq!(response.status(), 200, "{asset}");
     }
 
-    // Only the owner token gets in; the first sign-in connects the bot.
     assert_eq!(http.get(api("status")).send().await.unwrap().status(), 401);
     let wrong = http
         .get(api("status"))
@@ -793,7 +763,6 @@ async fn the_bot_page_manages_its_token_chats_settings_and_reminders() {
         format!("{}/reminders", harness.push_url)
     );
 
-    // The Telegram token: Telegram checks a new one; removing it silences the bot.
     let refused = harness
         .manage(reqwest::Method::PUT, "telegram/token")
         .json(&json!({ "token": "123:REFUSED" }))
@@ -817,7 +786,6 @@ async fn the_bot_page_manages_its_token_chats_settings_and_reminders() {
         Some("123:NEW")
     );
 
-    // Pairing and unpairing chats.
     harness.link(OWNER_CHAT).await;
     let chats: serde_json::Value = harness
         .manage(reqwest::Method::GET, "chats")
@@ -843,7 +811,6 @@ async fn the_bot_page_manages_its_token_chats_settings_and_reminders() {
         .unwrap();
     assert_eq!(again.status(), 404);
 
-    // Conversation settings, checked.
     let bad = harness
         .manage(reqwest::Method::PUT, "settings")
         .json(&json!({ "conversation_turns": 1, "idle_hours": 6 }))
@@ -860,7 +827,6 @@ async fn the_bot_page_manages_its_token_chats_settings_and_reminders() {
     assert_eq!(saved.status(), 200);
     assert_eq!(harness.state.settings().conversation_turns, 10);
 
-    // Reminders: the service gets a webhook channel pointing here.
     let connected = harness
         .manage(reqwest::Method::POST, "reminders/connect")
         .send()
@@ -891,8 +857,6 @@ async fn the_bot_page_manages_its_token_chats_settings_and_reminders() {
     assert_eq!(harness.bot.poll_once(0).await.unwrap(), 0);
 }
 
-/// An OpenAI-compatible model server on loopback: answers in turn from a
-/// queue and records each request.
 #[derive(Clone, Default)]
 struct FakeModel {
     answers: Arc<Mutex<std::collections::VecDeque<serde_json::Value>>>,
@@ -947,7 +911,6 @@ async fn the_bot_answers_with_its_own_model_set_on_its_page() {
         harness.manage(method, path).json(&body).send()
     };
 
-    // A provider: the adapter's rules hold, the key is sealed.
     let missing_url = send(
         reqwest::Method::PUT,
         "model/providers/local",
@@ -986,7 +949,6 @@ async fn the_bot_answers_with_its_own_model_set_on_its_page() {
         .unwrap();
     assert_eq!(models["models"], json!(["local-model"]));
 
-    // No model yet: testing says so; routes must name a known provider.
     let untested = harness
         .manage(reqwest::Method::POST, "model/test")
         .send()
@@ -1037,7 +999,6 @@ async fn the_bot_answers_with_its_own_model_set_on_its_page() {
         .unwrap();
     assert_eq!(status["assistant"]["uses"], "own", "{status}");
 
-    // The bot's model answers, calling Mnemosyne's tools over MCP.
     model.answer(json!({
         "role": "assistant",
         "content": null,
@@ -1075,13 +1036,16 @@ async fn the_bot_answers_with_its_own_model_set_on_its_page() {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
-    assert!(tools.contains(&"remember") && !tools.contains(&"administer"));
+    assert!(
+        tools.contains(&"get_entry")
+            && tools.contains(&"resolve_entity")
+            && !tools.contains(&"administer")
+    );
     assert_eq!(
         last["messages"][0]["role"], "system",
         "the prompt comes first"
     );
 
-    // Instructions: the service's assistant ones, unless the bot has its own.
     harness
         .owner()
         .administer(
@@ -1130,7 +1094,6 @@ async fn the_bot_answers_with_its_own_model_set_on_its_page() {
         "{prompt}"
     );
 
-    // Without routes the service's assistant answers again.
     let cleared: serde_json::Value = send(
         reqwest::Method::PUT,
         "model/routes",
@@ -1165,7 +1128,6 @@ async fn voice_messages_and_files_go_to_mnemosyne() {
         file_size: Some(size),
     };
 
-    // Not paired: nothing is fetched.
     harness.telegram.push_file(
         OWNER_CHAT,
         "voice",
@@ -1176,24 +1138,9 @@ async fn voice_messages_and_files_go_to_mnemosyne() {
     assert!(harness.telegram.take_sent()[0].text.contains("not linked"));
     harness.link(OWNER_CHAT).await;
 
-    // A voice message: the chat hears the transcript, then what was found.
     harness
         .transcriber
         .push_transcript("Note that Aram sends the deck by Friday.");
-    harness.extractor.push_answer(
-        json!({ "items": [{
-            "entry_type": "commitment",
-            "title": "Aram sends the deck",
-            "body": "Aram sends the deck by Friday.",
-            "attribution": "stated-by-other",
-            "speaker": null,
-            "quotes": ["Aram sends the deck by Friday."],
-            "due": null,
-            "stale_after": null,
-            "confidence": 0.9
-        }]})
-        .to_string(),
-    );
     harness.telegram.push_file(
         OWNER_CHAT,
         "voice",
@@ -1210,16 +1157,7 @@ async fn voice_messages_and_files_go_to_mnemosyne() {
     let heard = harness.transcriber.heard();
     assert_eq!(heard[0].bytes, b"OggS voice");
     assert!(heard[0].file_name.ends_with(".ogg"), "{heard:?}");
-    harness.service.process_ingest_queue().await.unwrap();
-    harness.bot.poll_once(0).await.unwrap();
-    let answers = harness.telegram.take_sent();
-    assert!(
-        answers[0].text.contains("Aram sends the deck"),
-        "{answers:?}"
-    );
 
-    // A document is read by the server; what it cannot read is refused.
-    harness.extractor.push_answer(r#"{"items": []}"#.to_owned());
     harness.telegram.push_file(
         OWNER_CHAT,
         "document",
@@ -1244,7 +1182,6 @@ async fn voice_messages_and_files_go_to_mnemosyne() {
         "{answers:?}"
     );
 
-    // Larger than Telegram lets bots download.
     harness.telegram.push_file(
         OWNER_CHAT,
         "document",

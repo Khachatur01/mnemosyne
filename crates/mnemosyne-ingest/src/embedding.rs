@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use mnemosyne_index::{BoxFuture, IndexError, TextEmbedder};
 use mnemosyne_llm::EmbeddingModel;
+use mnemosyne_store::{BoxFuture, StoreError, TextEmbedder};
 
-/// Lets the index embed documents and queries with the routed `embed` model.
+/// Lets the store embed documents and queries with the routed `embed` model.
 pub struct IndexEmbedder {
     model: Arc<dyn EmbeddingModel>,
 }
@@ -21,10 +21,10 @@ impl TextEmbedder for IndexEmbedder {
                 .model
                 .embed_batch(&[text.to_owned()])
                 .await
-                .map_err(|error| IndexError::Embedding(error.to_string()))?;
+                .map_err(|error| StoreError::Embedding(error.to_string()))?;
             vectors
                 .pop()
-                .ok_or_else(|| IndexError::Embedding("embedder returned no vector".to_owned()))
+                .ok_or_else(|| StoreError::Embedding("embedder returned no vector".to_owned()))
         })
     }
 }

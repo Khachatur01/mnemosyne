@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use mnemosyne_cli::{
-    CliConverseTurn, CliError, CliFile, CliIngestRequest, CliPage, CliReviewDecision,
-    CliReviewInboxRequest, CliSearchRequest, CliSourceFormat, MnemosyneRestClient,
+    CliConverseTurn, CliError, CliFile, CliIngestRequest, CliPage, CliSearchRequest,
+    CliSourceFormat, MnemosyneRestClient,
 };
 
 use mnemosyne_llm::agent::{
@@ -26,7 +26,6 @@ use crate::state::{BotState, LinkedChat, PendingAction, PendingIngest, StateErro
 
 /// Telegram refuses messages over 4096 characters.
 const MAX_MESSAGE_CHARS: usize = 3500;
-const EXCERPT_CHARS: usize = 600;
 const ITEMS_PER_LIST: usize = 5;
 const CALLBACK_PREFIX: &str = "a:";
 /// Wrong pairing codes a chat may send in a window before it must wait.
@@ -774,62 +773,14 @@ impl Bot {
     }
 
     async fn inbox(&self, chat_id: i64) {
-        let Some(chat) = self.state.chat(chat_id) else {
+        if self.state.chat(chat_id).is_none() {
             return self.reply_not_linked(chat_id).await;
-        };
-        let client = match self.client_of(&chat) {
-            Ok(client) => client,
-            Err(error) => return self.report_failure(chat_id, &error).await,
-        };
-        let page = CliPage {
-            limit: Some(ITEMS_PER_LIST),
-            offset: None,
-        };
-        let listing = match client.list_inbox(page).await {
-            Ok(listing) => listing,
-            Err(error) => return self.report_failure(chat_id, &error).await,
-        };
-        if listing.items.is_empty() {
-            return self.reply(chat_id, "Nothing waits for review.").await;
         }
-        for item in &listing.items {
-            let accept = self.remember(
-                chat_id,
-                PendingAction::Accept {
-                    inbox_path: item.path.clone(),
-                },
-            );
-            let reject = self.remember(
-                chat_id,
-                PendingAction::Reject {
-                    inbox_path: item.path.clone(),
-                },
-            );
-            let (Some(accept), Some(reject)) = (accept, reject) else {
-                return self.reply(chat_id, "I could not save the buttons.").await;
-            };
-            let title = item.title.as_deref().unwrap_or(&item.path);
-            let text = format!(
-                "{title} ({})\n\n{}",
-                item.entry_type,
-                clip(&item.body, EXCERPT_CHARS)
-            );
-            self.reply_with(
-                chat_id,
-                &text,
-                &[
-                    Button {
-                        label: "Accept".to_owned(),
-                        data: format!("{CALLBACK_PREFIX}{accept}"),
-                    },
-                    Button {
-                        label: "Reject".to_owned(),
-                        data: format!("{CALLBACK_PREFIX}{reject}"),
-                    },
-                ],
-            )
-            .await;
-        }
+        self.reply(
+            chat_id,
+            "Inbox review is being replaced by ChangeSets in Milestone M3.",
+        )
+        .await;
     }
 
     /// `/reminders`: what is coming and open deadlines, overdue ones first,
@@ -919,7 +870,7 @@ impl Bot {
         let request = CliSearchRequest {
             query: query.to_owned(),
             entry_types: Vec::new(),
-            include_inbox: false,
+            is_entity: None,
             include_archived: false,
             as_of_date: None,
             limit: Some(ITEMS_PER_LIST),
@@ -936,7 +887,7 @@ impl Bot {
                     .map(|hit| {
                         format!(
                             "• {} ({})\n  {}",
-                            hit.title.as_deref().unwrap_or(&hit.path),
+                            hit.title,
                             hit.entry_type,
                             clip(&hit.snippet.replace('\n', " "), 160)
                         )
@@ -988,15 +939,8 @@ impl Bot {
             Err(error) => return answer(explain(&error)).await,
         };
         let outcome = match &action {
-            PendingAction::Accept { inbox_path } => {
-                review(&client, inbox_path, CliReviewDecision::Accept)
-                    .await
-                    .map(|path| format!("Accepted as {path}."))
-            }
-            PendingAction::Reject { inbox_path } => {
-                review(&client, inbox_path, CliReviewDecision::Reject)
-                    .await
-                    .map(|_| "Rejected.".to_owned())
+            PendingAction::Accept { .. } | PendingAction::Reject { .. } => {
+                Ok("Inbox review moves to ChangeSets in M3.".to_owned())
             }
             PendingAction::Complete { .. } => {
                 Ok("Commitments are reminders now: send /reminders.".to_owned())
@@ -1186,24 +1130,6 @@ pub enum SetTokenError {
 
     #[error("{0}")]
     State(#[from] StateError),
-}
-
-async fn review(
-    client: &MnemosyneRestClient,
-    inbox_path: &str,
-    decision: CliReviewDecision,
-) -> Result<String, CliError> {
-    let request = CliReviewInboxRequest {
-        inbox_path: inbox_path.to_owned(),
-        decision,
-        destination_path: None,
-        title: None,
-        body: None,
-        entry_type: None,
-        stale_after: None,
-        merge_into: None,
-    };
-    Ok(client.review_inbox(&request).await?.final_path)
 }
 
 /// `/command@botname rest` becomes (`command`, `rest`); plain text has no command.

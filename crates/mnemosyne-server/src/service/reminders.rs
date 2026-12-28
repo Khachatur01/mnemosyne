@@ -9,12 +9,9 @@ use chrono::{DateTime, Duration, LocalResult, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use mnemosyne_notify::{ManualReminder, ManualReminderState, ReminderSchedule};
 
-use mnemosyne_core::LifecycleStatus;
-use mnemosyne_ingest::inbox::keys;
-use mnemosyne_notify::CronSchedule;
-use mnemosyne_store::BatchOperation;
+use mnemosyne_core::{EntryId, EntrySlug};
 
-use super::{MnemosyneService, extra_text, extract_date};
+use super::MnemosyneService;
 use crate::api_types::{
     DEFAULT_PAGE_SIZE, ReminderTime, SetReminderRequest, SetReminderView, SnoozeRequest,
     UpcomingQuery, UpcomingReminder, UpcomingRemindersResponse,
@@ -56,7 +53,7 @@ impl MnemosyneService {
         }
         let owner_timezone = self.reminder_timezone().await?;
         let entry_path = match request.link {
-            Some(link) => Some(self.resolve_reminder_link(&link)?),
+            Some(link) => Some(self.resolve_reminder_link(&link).await?),
             None => None,
         };
         self.require_known_channels(&request.channels)?;
@@ -165,103 +162,19 @@ impl MnemosyneService {
         Ok(reminder)
     }
 
-    /// Earlier builds kept deadlines (`due`) and schedules (`remind`,
-    /// `remind_until`) on entries. Each live entry that still has them gets
-    /// the matching reminder, linked to it, and loses the fields, in one
-    /// commit. Proposals in the inbox keep `due` until they are accepted;
-    /// archived entries are left as they are. Returns the entries changed.
-    pub(crate) async fn move_dates_into_reminders(&self) -> Result<usize, ServerError> {
-        if self.notify_store.is_none() {
-            return Ok(0);
+    /// A link a reminder may carry: an `EntryId` (`ent_...`) or `EntrySlug`
+    /// naming an entry that exists in `memory.turso`.
+    async fn resolve_reminder_link(&self, link: &str) -> Result<String, ServerError> {
+        let trimmed = link.trim();
+        if let Ok(entry_id) = EntryId::new(trimmed) {
+            let record = self.memory.get_entry(&entry_id).await?;
+            return Ok(record.entry_id.to_string());
         }
-        let now = Utc::now();
-        let timezone = self.reminder_timezone().await?;
-        let today = now.with_timezone(&timezone).date_naive();
-        let vault = self.vault();
-        let mut changed = Vec::new();
-        let mut deadlines = Vec::new();
-        let mut schedules = Vec::new();
-        for (path, mut document) in vault.read_all_entries()? {
-            let frontmatter = &document.frontmatter;
-            let status = frontmatter
-                .status
-                .as_deref()
-                .unwrap_or(LifecycleStatus::Active.as_str());
-            if status == LifecycleStatus::Inbox.as_str()
-                || status == LifecycleStatus::Archived.as_str()
-                || ![keys::DUE, keys::REMIND, keys::REMIND_UNTIL]
-                    .iter()
-                    .any(|key| frontmatter.extra.contains_key(*key))
-            {
-                continue;
-            }
-            let title = frontmatter
-                .title
-                .clone()
-                .unwrap_or_else(|| path.to_string());
-            if let Some(due) = extract_date(frontmatter, keys::DUE)
-                && extract_date(frontmatter, keys::COMPLETED).is_none()
-            {
-                deadlines.push((title.clone(), path.to_string(), due));
-            }
-            let until = extract_date(frontmatter, keys::REMIND_UNTIL);
-            if let Some(cron) = extra_text(&frontmatter.extra, keys::REMIND)
-                .and_then(|text| text.parse::<CronSchedule>().ok())
-                && until.is_none_or(|until| until >= today)
-            {
-                schedules.push((title, path.to_string(), cron));
-            }
-            for key in [keys::DUE, keys::REMIND, keys::REMIND_UNTIL] {
-                document.frontmatter.extra.remove(key);
-            }
-            changed.push((path, document));
+        if let Ok(slug) = EntrySlug::new(trimmed) {
+            let record = self.memory.get_entry_by_slug(&slug).await?;
+            return Ok(record.entry_id.to_string());
         }
-        if changed.is_empty() {
-            return Ok(0);
-        }
-        let operations: Vec<BatchOperation> = changed
-            .iter()
-            .map(|(path, document)| BatchOperation::Write {
-                path: path.clone(),
-                document: document.clone(),
-            })
-            .collect();
-        let embeddings = self.embed_documents(&changed).await;
-        vault.apply_batch(
-            &operations,
-            "Move due dates and schedules from entries into reminders",
-        )?;
-        self.reindex(&changed, &embeddings).await?;
-        for (title, path, due) in deadlines {
-            self.new_deadline(title, Some(path), due, now).await?;
-        }
-        let store = self.notify_runtime()?.store;
-        for (title, path, cron) in schedules {
-            let schedule = ReminderSchedule::Cron { cron, timezone };
-            let reminder = ManualReminder {
-                reminder_id: new_reminder_id()?,
-                message: title,
-                entry_path: Some(path),
-                next_fire_at: schedule.next_after(now),
-                schedule,
-                channels: BTreeSet::new(),
-                state: ManualReminderState::Active,
-                created_at: now,
-            };
-            store.put_set_reminder(&reminder).await?;
-        }
-        Ok(changed.len())
-    }
-
-    /// A link a reminder may carry: the path of an entry that exists, with
-    /// or without `.md`, or a link to it as written in an entry.
-    fn resolve_reminder_link(&self, link: &str) -> Result<String, ServerError> {
-        let vault = self.vault();
-        let targets = crate::restructure::LinkTargets::of(&vault.list()?);
-        let stem = targets
-            .resolve(link)
-            .ok_or_else(|| ServerError::NotFound(format!("`{link}` names no entry")))?;
-        Ok(format!("{stem}.md"))
+        Err(ServerError::NotFound(format!("`{link}` names no entry")))
     }
 
     fn require_known_channels(

@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 
+use serde_json::Value;
+
 const TITLE_WEIGHT: f64 = 2.5;
+const ALIAS_WEIGHT: f64 = 2.0;
 const TYPE_WEIGHT: f64 = 1.5;
+const FIELD_WEIGHT: f64 = 1.5;
 const BODY_WEIGHT: f64 = 1.0;
 
 const STOPWORDS: &[&str] = &[
@@ -41,23 +45,32 @@ fn push_if_meaningful(tokens: &mut Vec<String>, candidate: &mut String) {
 }
 
 /// Computes the document's token length and weighted per-term frequencies across
-/// title, entry type, and body.
+/// title, aliases, entry type, custom fields, and body.
 pub fn weighted_term_frequencies(
-    title: Option<&str>,
+    title: &str,
     entry_type: &str,
+    aliases: &[String],
+    fields: &BTreeMap<String, Value>,
     body: &str,
 ) -> (usize, BTreeMap<String, f64>) {
     let mut frequencies = BTreeMap::new();
     let mut token_count = 0usize;
 
-    if let Some(title_text) = title {
-        for term in tokenize(title_text) {
-            *frequencies.entry(term).or_insert(0.0) += TITLE_WEIGHT;
+    for term in tokenize(title) {
+        *frequencies.entry(term).or_insert(0.0) += TITLE_WEIGHT;
+        token_count += 1;
+    }
+    for alias in aliases {
+        for term in tokenize(alias) {
+            *frequencies.entry(term).or_insert(0.0) += ALIAS_WEIGHT;
             token_count += 1;
         }
     }
     for term in tokenize(entry_type) {
         *frequencies.entry(term).or_insert(0.0) += TYPE_WEIGHT;
+    }
+    for value in fields.values() {
+        add_json_value_terms(value, &mut frequencies, &mut token_count);
     }
     for term in tokenize(body) {
         *frequencies.entry(term).or_insert(0.0) += BODY_WEIGHT;
@@ -67,14 +80,36 @@ pub fn weighted_term_frequencies(
     (token_count.max(1), frequencies)
 }
 
-/// Canonicalizes a wikilink target so `[[people/sam]]`, `[[./people/sam.md]]`,
-/// and `EntryPath("people/sam.md")` resolve to the same graph key `"people/sam"`.
-pub fn normalize_link_target(raw_target: &str) -> String {
-    let trimmed = raw_target
-        .trim()
-        .trim_start_matches("./")
-        .trim_start_matches('/');
-    trimmed.strip_suffix(".md").unwrap_or(trimmed).to_owned()
+fn add_json_value_terms(
+    value: &Value,
+    frequencies: &mut BTreeMap<String, f64>,
+    token_count: &mut usize,
+) {
+    match value {
+        Value::String(text) => {
+            for term in tokenize(text) {
+                *frequencies.entry(term).or_insert(0.0) += FIELD_WEIGHT;
+                *token_count += 1;
+            }
+        }
+        Value::Number(number) => {
+            for term in tokenize(&number.to_string()) {
+                *frequencies.entry(term).or_insert(0.0) += FIELD_WEIGHT;
+                *token_count += 1;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                add_json_value_terms(item, frequencies, token_count);
+            }
+        }
+        Value::Object(map) => {
+            for nested in map.values() {
+                add_json_value_terms(nested, frequencies, token_count);
+            }
+        }
+        Value::Null | Value::Bool(_) => {}
+    }
 }
 
 /// Builds a compact single-line preview snippet from an entry body.
@@ -107,17 +142,20 @@ mod tests {
 
     #[test]
     fn tokenizes_and_filters_noise() {
-        let tokens = tokenize("Send the Q4 report to [[people/sam]] by 2027-01-15!");
+        let tokens =
+            tokenize("Send the Q4 report to [[ent_01arz3ndektsv4rrffq69g5fav]] by 2027-01-15!");
         assert_eq!(
             tokens,
-            ["send", "q4", "report", "people", "sam", "2027", "01", "15"]
+            [
+                "send",
+                "q4",
+                "report",
+                "ent",
+                "01arz3ndektsv4rrffq69g5fav",
+                "2027",
+                "01",
+                "15"
+            ]
         );
-    }
-
-    #[test]
-    fn normalizes_wikilinks_and_markdown_paths() {
-        assert_eq!(normalize_link_target("people/sam"), "people/sam");
-        assert_eq!(normalize_link_target("people/sam.md"), "people/sam");
-        assert_eq!(normalize_link_target("./people/sam.md"), "people/sam");
     }
 }

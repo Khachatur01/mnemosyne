@@ -1,4 +1,3 @@
-use mnemosyne_index::IndexError;
 use mnemosyne_llm::LlmError;
 use mnemosyne_okf::OkfError;
 use mnemosyne_store::StoreError;
@@ -9,7 +8,7 @@ pub enum IngestError {
     #[error("{0}")]
     InvalidSource(String),
 
-    /// A proposal broke a rule (empty title, unknown path, a secret in the text).
+    /// A proposal broke a rule (empty title, unknown field, a secret in the text).
     #[error("{0}")]
     InvalidProposal(String),
 
@@ -25,9 +24,6 @@ pub enum IngestError {
 
     #[error("{0}")]
     Store(#[from] StoreError),
-
-    #[error("{0}")]
-    Index(#[from] IndexError),
 
     #[error("{0}")]
     Okf(#[from] OkfError),

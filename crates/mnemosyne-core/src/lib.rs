@@ -6,11 +6,13 @@ mod entry_types;
 mod lifecycle;
 
 pub use checked::{
-    ChannelName, CheckedValueError, EmailAddress, EntryTypeName, FolderName, Fraction, HttpUrl,
-    Line, ProviderName, Text,
+    AttachmentRef, ChannelName, CheckedValueError, EmailAddress, EntityAlias, EntryId, EntrySlug,
+    EntryTypeName, FieldName, FolderName, Fraction, HttpUrl, Line, ProviderName, Text,
+    normalize_alias,
 };
 pub use claim::{ClaimAttribution, UnknownClaimAttribution};
 pub use entry_types::{
-    EntryType, EntryTypeCatalog, RESERVED_TYPE_NAMES, StoredEntryType, seed_types,
+    EntryType, EntryTypeCatalog, EntryTypeDefinition, RESERVED_TYPE_NAMES, StoredEntryType,
+    TrackedFieldSpec, seed_types,
 };
 pub use lifecycle::{LifecycleError, LifecycleStatus};

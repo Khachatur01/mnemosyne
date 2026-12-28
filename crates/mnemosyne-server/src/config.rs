@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use mnemosyne_ingest::IngestSettings;
 use mnemosyne_llm::LlmConfig;
 use mnemosyne_notify::NotifyConfig;
-use mnemosyne_store::Committer;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ServerError;
@@ -17,14 +16,6 @@ fn default_listen_addr() -> SocketAddr {
         .expect("valid loopback socket address")
 }
 
-fn default_committer_name() -> String {
-    "mnemosyne".to_owned()
-}
-
-fn default_committer_email() -> String {
-    "mnemosyne@localhost".to_owned()
-}
-
 /// A whole service described in one TOML document: a seed for tests and
 /// embedding. A running server keeps its configuration in the database and
 /// changes it only through the admin API.
@@ -33,13 +24,9 @@ fn default_committer_email() -> String {
 pub struct ServerConfig {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: SocketAddr,
-    /// The index database; the rest of the state lives next to it.
-    pub index_db_path: PathBuf,
-    /// The vault repository; `<state>/vault` when not given.
-    #[serde(default)]
-    pub vault_path: Option<PathBuf>,
-    /// Content-addressed archive of raw sources, outside the vault.
-    /// Required for `ingest`.
+    /// The canonical memory database (`memory.turso`); the rest of the state lives next to it.
+    pub memory_db_path: PathBuf,
+    /// Content-addressed archive of raw sources.
     #[serde(default)]
     pub raw_archive_path: Option<PathBuf>,
     /// The owner token, written to `admin.token` (tests and embedding);
@@ -49,10 +36,6 @@ pub struct ServerConfig {
     /// Names the owner goes by in sources, used to attribute statements.
     #[serde(default)]
     pub owner_names: Vec<String>,
-    #[serde(default = "default_committer_name")]
-    pub committer_name: String,
-    #[serde(default = "default_committer_email")]
-    pub committer_email: String,
     #[serde(default)]
     pub llm: LlmConfig,
     #[serde(default)]
@@ -79,18 +62,14 @@ impl ServerConfig {
         Ok(config)
     }
 
-    /// The directory the rest of the state lives in: the index's.
     /// A configuration with every default, keeping its state in `state_dir`.
     pub fn in_state_dir(state_dir: &Path) -> Self {
         Self {
             listen_addr: default_listen_addr(),
-            index_db_path: state_dir.join("index.turso"),
-            vault_path: None,
+            memory_db_path: state_dir.join("memory.turso"),
             raw_archive_path: None,
             owner_token: None,
             owner_names: Vec::new(),
-            committer_name: default_committer_name(),
-            committer_email: default_committer_email(),
             llm: LlmConfig::default(),
             ingest: IngestSettings::default(),
             notify: NotifyConfig::default(),
@@ -98,24 +77,18 @@ impl ServerConfig {
     }
 
     pub fn state_dir(&self) -> PathBuf {
-        self.index_db_path
+        self.memory_db_path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default()
     }
 
-    pub fn vault(&self) -> PathBuf {
-        self.vault_path
-            .clone()
-            .unwrap_or_else(|| self.state_dir().join("vault"))
-    }
-
     pub fn validate(&self) -> Result<(), ServerError> {
         if let Some(notify_db_path) = &self.notify.db_path
-            && notify_db_path == &self.index_db_path
+            && notify_db_path == &self.memory_db_path
         {
             return Err(ServerError::Config(
-                "`notify.db_path` must be its own file, apart from the index".to_owned(),
+                "`notify.db_path` must be its own file, apart from `memory.turso`".to_owned(),
             ));
         }
         if self.notify.tick_seconds == 0 {
@@ -139,30 +112,7 @@ impl ServerConfig {
                 "the notification preference names unknown channel `{unknown}`"
             )));
         }
-        let vault = self.vault();
-        if let Some(notify_db_path) = &self.notify.db_path
-            && notify_db_path.starts_with(&vault)
-        {
-            return Err(ServerError::Config(
-                "`notify.db_path` must be outside the vault".to_owned(),
-            ));
-        }
-        if let Some(raw_archive_path) = &self.raw_archive_path
-            && raw_archive_path.starts_with(&vault)
-        {
-            return Err(ServerError::Config(
-                "`raw_archive_path` must be outside the vault, or raw sources would be committed"
-                    .to_owned(),
-            ));
-        }
         Ok(())
-    }
-
-    pub fn committer(&self) -> Committer {
-        Committer {
-            name: self.committer_name.clone(),
-            email: self.committer_email.clone(),
-        }
     }
 }
 
@@ -171,7 +121,7 @@ mod tests {
     use super::*;
 
     const INGESTION_TOML: &str = r#"
-index_db_path = "/var/lib/mnemosyne/index.turso"
+memory_db_path = "/var/lib/mnemosyne/memory.turso"
 raw_archive_path = "/var/lib/mnemosyne/raw"
 owner_names = ["Khachatur", "Khach"]
 
@@ -197,11 +147,9 @@ duplicate_similarity = 0.93
 "#;
 
     #[test]
-    fn parses_ingestion_settings_and_keeps_raw_archive_out_of_the_vault() {
+    fn parses_ingestion_settings() {
         let parsed = ServerConfig::parse_toml(INGESTION_TOML).unwrap();
         assert_eq!(parsed.owner_names, ["Khachatur", "Khach"]);
-        assert_eq!(parsed.vault(), Path::new("/var/lib/mnemosyne/vault"));
-        // Saved under an old name: `extract` is `chat`.
         let chat = &parsed.llm.tasks.chat[0];
         assert_eq!(chat.model, "claude-opus-5-5");
         assert_eq!(
@@ -213,16 +161,11 @@ duplicate_similarity = 0.93
         assert_eq!(parsed.ingest.duplicate_similarity.get(), 0.93);
         assert_eq!(parsed.ingest.max_part_chars.get(), 12_000);
 
-        let inside_vault = INGESTION_TOML.replace(
-            "raw_archive_path = \"/var/lib/mnemosyne/raw\"",
-            "raw_archive_path = \"/var/lib/mnemosyne/vault/raw\"",
-        );
-        assert!(ServerConfig::parse_toml(&inside_vault).is_err());
         assert!(ServerConfig::parse_toml(&format!("{INGESTION_TOML}\n[[spaces]]\n")).is_err());
     }
 
     const NOTIFY_TOML: &str = r#"
-index_db_path = "/var/lib/mnemosyne/index.turso"
+memory_db_path = "/var/lib/mnemosyne/memory.turso"
 
 [notify]
 db_path = "/var/lib/mnemosyne/notify.turso"
@@ -251,13 +194,8 @@ timezone = "Asia/Yerevan"
         let unknown_channel =
             NOTIFY_TOML.replace("channels = [\"journal\"]", "channels = [\"pager\"]");
         assert!(ServerConfig::parse_toml(&unknown_channel).is_err());
-        let shared_file = NOTIFY_TOML.replace("notify.turso", "index.turso");
+        let shared_file = NOTIFY_TOML.replace("notify.turso", "memory.turso");
         assert!(ServerConfig::parse_toml(&shared_file).is_err());
-        let inside_vault = NOTIFY_TOML.replace(
-            "/var/lib/mnemosyne/notify.turso",
-            "/var/lib/mnemosyne/vault/notify.turso",
-        );
-        assert!(ServerConfig::parse_toml(&inside_vault).is_err());
         assert!(
             ServerConfig::parse_toml(
                 &NOTIFY_TOML.replace("tick_seconds = 120", "tick_seconds = 0")

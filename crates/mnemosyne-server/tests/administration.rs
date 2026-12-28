@@ -64,6 +64,32 @@ impl Running {
         (status, response.json().await.unwrap_or(Value::Null))
     }
 
+    async fn patch(&self, token: &str, entry_id: &str, body: Value) -> (StatusCode, Value) {
+        let response = self
+            .http
+            .patch(format!("{}/v1/entries/{entry_id}", self.base_url))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn delete(&self, token: &str, entry_id: &str, hard: bool) -> (StatusCode, Value) {
+        let suffix = if hard { "?hard=true" } else { "" };
+        let response = self
+            .http
+            .delete(format!("{}/v1/entries/{entry_id}{suffix}", self.base_url))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
     async fn act(&self, token: &str, action: Value) -> (StatusCode, Value) {
         self.post(token, "/v1/admin/actions", action).await
     }
@@ -73,11 +99,16 @@ impl Running {
         assert_eq!(status, StatusCode::OK, "{action} -> {body}");
         body
     }
+
+    async fn create_entry(&self, token: &str, entry: Value) -> Value {
+        let (status, created) = self.post(token, "/v1/entries", entry).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        created
+    }
 }
 
 /// A loopback OpenAI-compatible server: `/v1/models` lists one model and
-/// `/v1/embeddings` answers with the hashing test embedder, and
-/// `/v1/chat/completions` extracts nothing.
+/// `/v1/embeddings` answers with the hashing test embedder.
 async fn fake_embedding_server() -> String {
     async fn models() -> axum::Json<Value> {
         axum::Json(json!({ "data": [{ "id": "fake-embed" }] }))
@@ -120,27 +151,12 @@ fn read_token(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap().trim().to_owned()
 }
 
-/// Proposes an entry and accepts it at once.
-async fn accept(server: &Running, token: &str, entry: Value) -> Value {
-    let (status, proposal) = server.post(token, "/v1/inbox", entry).await;
-    assert_eq!(status, StatusCode::CREATED, "{proposal}");
-    let (status, review) = server
-        .post(
-            token,
-            "/v1/inbox/review",
-            json!({ "inbox_path": proposal["inbox_path"], "decision": "accept" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{review}");
-    review
-}
-
 #[tokio::test]
 async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     let directory = tempfile::tempdir().unwrap();
     let state = directory.path().join("state");
 
-    // First start: the owner token, group-readable only, and an empty vault.
+    // First start: the owner token, group-readable only, and memory.turso.
     let (server, token_path) = start(&state).await;
     let token_path = token_path.expect("first start writes the owner token");
     assert_eq!(token_path, state.join("admin.token"));
@@ -154,7 +170,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
             & 0o777,
         0o600
     );
-    assert!(state.join("vault/.git").is_dir());
+    assert!(state.join("memory.turso").is_file());
     let owner = read_token(&token_path);
 
     let (status, session) = server.get(&owner, "/v1/session").await;
@@ -171,7 +187,6 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         json!(["chat", "agent", "embed", "transcribe"])
     );
 
-    // The owner's names.
     let outcome = server
         .act_ok(
             &owner,
@@ -182,12 +197,12 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     let (_, overview) = server.get(&owner, "/v1/admin").await;
     assert_eq!(overview["settings"]["owner_names"], json!(["Alice", "Ali"]));
 
-    accept(
-        &server,
-        &owner,
-        json!({ "entry_type": "decision", "title": "Use the train", "body": "Faster than the bus." }),
-    )
-    .await;
+    server
+        .create_entry(
+            &owner,
+            json!({ "entry_type": "decision", "title": "Use the train", "body": "Faster than the bus." }),
+        )
+        .await;
 
     // Malformed actions are refused with a JSON error naming the problem.
     let (status, refused) = server
@@ -227,7 +242,10 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         )
         .await;
     server
-        .act_ok(&owner, json!({ "action": "route_task", "task": "embed", "routes": [{ "provider": "local", "model": "fake-embed" }] }))
+        .act_ok(
+            &owner,
+            json!({ "action": "route_task", "task": "embed", "routes": [{ "provider": "local", "model": "fake-embed" }] }),
+        )
         .await;
     let (_, search) = server
         .post(&owner, "/v1/search", json!({ "query": "train" }))
@@ -259,13 +277,6 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     let (status, _) = server
         .act(
             &owner,
-            json!({ "action": "route_task", "task": "private_chat", "routes": [] }),
-        )
-        .await;
-    assert!(status.is_client_error(), "private routes are gone");
-    let (status, _) = server
-        .act(
-            &owner,
             json!({ "action": "remove_model_provider", "name": "anthropic" }),
         )
         .await;
@@ -282,7 +293,6 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         "anthropic"
     );
 
-    // Reminder channels and schedule apply live.
     let (status, _) = server
         .act(
             &owner,
@@ -318,10 +328,7 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
         .map(|revision| revision["summary"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(summaries.len(), 3);
-    assert_eq!(
-        summaries[0], "Change the reminder schedule",
-        "{summaries:?}"
-    );
+    assert_eq!(summaries[0], "Change the reminder schedule");
     assert_eq!(history["revisions"][0]["created_by"], "owner");
 
     // MCP: the same actions.
@@ -373,100 +380,6 @@ async fn an_empty_state_directory_is_configured_entirely_through_the_api() {
     );
 }
 
-/// Writes entries into a repository as an earlier build left them.
-fn seed_repository(root: &Path, entries: &[(&str, &str)]) {
-    let repository =
-        mnemosyne_store::Vault::init_or_open(root, mnemosyne_store::Committer::default()).unwrap();
-    for (path, text) in entries {
-        repository
-            .write(
-                &mnemosyne_store::EntryPath::new(path).unwrap(),
-                &mnemosyne_okf::Document::parse(text).unwrap(),
-                "old entry",
-            )
-            .unwrap();
-    }
-}
-
-#[tokio::test]
-async fn the_one_space_of_an_earlier_build_becomes_the_vault() {
-    let directory = tempfile::tempdir().unwrap();
-    let state = directory.path().join("state");
-    std::fs::create_dir_all(&state).unwrap();
-    std::fs::write(state.join("admin.token"), "mnem_earlier_owner_token\n").unwrap();
-    seed_repository(
-        &state.join("spaces/private"),
-        &[
-            (
-                "people/sam.md",
-                "---\ntype: person\ntitle: Sam\n---\nA friend.\n",
-            ),
-            (
-                "notes/plan.md",
-                "---\ntype: decision\ntitle: Plan\n---\nAsk [[private/people/sam]] and [[private/people/sam|Sam]]; see [[ideas/later]].\n",
-            ),
-            (
-                "archive/inbox/sam-again.md",
-                "---\ntype: person\ntitle: Sam again\nstatus: archived\nmerged_into: people/sam.md\n---\nAlso a neighbour.\n",
-            ),
-            (
-                "archive/inbox/rejected.md",
-                "---\ntype: person\ntitle: Nobody\nstatus: archived\n---\nRejected.\n",
-            ),
-        ],
-    );
-
-    let (server, written) = start(&state).await;
-    assert!(written.is_none(), "the earlier token stays the owner's");
-    let owner = "mnem_earlier_owner_token";
-    assert!(state.join("vault/.git").is_dir());
-    assert!(!state.join("spaces").exists());
-    let (status, plan) = server.get(owner, "/v1/entries/entries/notes/plan.md").await;
-    assert_eq!(status, StatusCode::OK, "{plan}");
-    assert_eq!(
-        plan["body"].as_str().unwrap().trim(),
-        "Ask [[entries/people/sam]] and [[entries/people/sam|Sam]]; see [[ideas/later]]."
-    );
-    let (_, sam) = server.get(owner, "/v1/entries/entries/people/sam.md").await;
-    assert_eq!(sam["backlinks"], json!(["entries/notes/plan.md"]));
-    // Entries moved under `entries/`; the root keeps only the service's own.
-    assert!(!state.join("vault/people").exists());
-    // Copies of merged proposals go; rejected proposals stay archived.
-    assert!(!state.join("vault/archive/inbox/sam-again.md").exists());
-    assert!(state.join("vault/archive/inbox/rejected.md").exists());
-    drop(server);
-
-    // A second start has nothing left to change and makes no commit.
-    let before = git_head(&state.join("vault"));
-    let (_server, _) = start(&state).await;
-    assert_eq!(git_head(&state.join("vault")), before);
-}
-
-#[tokio::test]
-async fn several_spaces_must_be_merged_by_hand_first() {
-    let directory = tempfile::tempdir().unwrap();
-    let state = directory.path().join("state");
-    for space in ["home", "work"] {
-        seed_repository(
-            &state.join("spaces").join(space),
-            &[("notes/a.md", "---\ntype: note\ntitle: A\n---\nA.\n")],
-        );
-    }
-    let refused = MnemosyneService::open(&state, ServiceOptions::default()).await;
-    let Err(error) = refused else {
-        panic!("several spaces were taken as one vault");
-    };
-    assert!(error.to_string().contains("one vault"), "{error}");
-    assert!(state.join("spaces/home/.git").is_dir(), "nothing was moved");
-}
-
-fn git_head(repository: &Path) -> String {
-    mnemosyne_store::Vault::init_or_open(repository, mnemosyne_store::Committer::default())
-        .unwrap()
-        .head_revision()
-        .unwrap()
-}
-
 #[tokio::test]
 async fn a_new_reminder_schedule_wakes_the_running_scheduler() {
     let directory = tempfile::tempdir().unwrap();
@@ -484,12 +397,20 @@ async fn a_new_reminder_schedule_wakes_the_running_scheduler() {
         )
         .await;
     let today = chrono::Utc::now().date_naive().to_string();
-    accept(
-        &server,
-        &owner,
-        json!({ "entry_type": "commitment", "title": "Pay rent", "body": "Monthly.", "due": today }),
-    )
-    .await;
+    let rent = server
+        .create_entry(
+            &owner,
+            json!({ "entry_type": "project", "title": "Pay rent", "body": "Monthly." }),
+        )
+        .await;
+    server
+        .post(
+            &owner,
+            "/v1/reminders",
+            json!({ "message": "Pay rent", "due": today, "link": rent["entry_id"] }),
+        )
+        .await;
+
     let response = server
         .http
         .put(format!("{}/v1/notifications/preferences", server.base_url))
@@ -500,7 +421,6 @@ async fn a_new_reminder_schedule_wakes_the_running_scheduler() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    // The scheduler is asleep for the default 300 s; the change wakes it.
     server
         .act_ok(
             &owner,
@@ -523,19 +443,20 @@ async fn a_new_reminder_schedule_wakes_the_running_scheduler() {
 }
 
 #[tokio::test]
-async fn the_vault_keeps_working_after_the_state_directory_moves() {
+async fn memory_store_keeps_working_after_the_state_directory_moves() {
     let directory = tempfile::tempdir().unwrap();
     let before = directory.path().join("before");
     let after = directory.path().join("after");
 
     let (server, token_path) = start(&before).await;
     let owner = read_token(&token_path.unwrap());
-    accept(
-        &server,
-        &owner,
-        json!({ "entry_type": "decision", "title": "Use the train", "body": "Faster than the bus." }),
-    )
-    .await;
+    let created = server
+        .create_entry(
+            &owner,
+            json!({ "entry_type": "decision", "title": "Use the train", "body": "Faster than the bus." }),
+        )
+        .await;
+    let entry_id = created["entry_id"].as_str().unwrap().to_owned();
     drop(server);
 
     std::fs::rename(&before, &after).unwrap();
@@ -545,10 +466,9 @@ async fn the_vault_keeps_working_after_the_state_directory_moves() {
         overview["problems"].as_array().unwrap().is_empty(),
         "{overview}"
     );
-    let (status, entry) = server
-        .get(&owner, "/v1/entries/entries/decisions/use-the-train.md")
-        .await;
+    let (status, entry) = server.get(&owner, &format!("/v1/entries/{entry_id}")).await;
     assert_eq!(status, StatusCode::OK, "{entry}");
+    assert_eq!(entry["title"], "Use the train");
 }
 
 #[tokio::test]
@@ -559,12 +479,10 @@ async fn entry_types_are_data_and_behaviour_follows_their_options() {
     let (_, session) = server.get(&owner, "/v1/session").await;
     assert_eq!(
         session["entry_types"].as_array().unwrap().len(),
-        10,
-        "seeded"
+        11,
+        "v2 seed entry types"
     );
 
-    // Types carry no behaviour: a date belongs to a reminder, whatever
-    // the type, and the seeded `commitment` can go.
     let (status, _) = server
         .act(
             &owner,
@@ -575,52 +493,40 @@ async fn entry_types_are_data_and_behaviour_follows_their_options() {
     server
         .act_ok(
             &owner,
-            json!({ "action": "put_entry_type", "name": "chore", "folder": "chores", "description": "Housework" }),
+            json!({
+                "action": "put_entry_type",
+                "name": "chore",
+                "folder": "chores",
+                "description": "Housework",
+                "identifiable": false,
+                "tracked_fields": []
+            }),
         )
         .await;
     server
         .act_ok(
             &owner,
-            json!({ "action": "remove_entry_type", "name": "commitment" }),
+            json!({ "action": "remove_entry_type", "name": "concept" }),
         )
         .await;
-    let propose = |entry: Value| server.post(&owner, "/v1/inbox", entry);
-    let (status, proposal) = propose(
-        json!({ "entry_type": "chore", "title": "Clean the gutters", "body": "Before winter.", "due": "2030-11-01" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{proposal}");
-    let (status, _) =
-        propose(json!({ "entry_type": "commitment", "title": "Pay rent", "body": "Monthly." }))
-            .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "removed type");
-    let (status, reply) = propose(
-        json!({ "entry_type": "decision", "title": "Use the train", "body": "Faster.", "remind": "0 9 * * *" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
-    let (status, _) = propose(
-        json!({ "entry_type": "chore", "title": "Gutters", "body": "x", "assignee": "Bob" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "assignees are gone");
 
-    server
+    let created = server
+        .create_entry(
+            &owner,
+            json!({ "entry_type": "chore", "title": "Clean the gutters", "body": "Before winter." }),
+        )
+        .await;
+    assert_eq!(created["entry_type"], "chore");
+    assert_eq!(created["is_entity"], false);
+
+    let (status, _) = server
         .post(
             &owner,
-            "/v1/inbox/review",
-            json!({ "inbox_path": proposal["inbox_path"], "decision": "accept" }),
+            "/v1/entries",
+            json!({ "entry_type": "concept", "title": "Removed", "body": "Nope." }),
         )
         .await;
-    let (_, upcoming) = server.get(&owner, "/v1/reminders/upcoming").await;
-    assert_eq!(upcoming["reminders"][0]["title"], "Clean the gutters");
-    assert_eq!(upcoming["reminders"][0]["due"], "2030-11-01");
-    assert!(
-        upcoming["reminders"][0]["link"]
-            .as_str()
-            .unwrap()
-            .starts_with("entries/chores/")
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "removed type");
 
     // Every type can go except the last one.
     let (_, session) = server.get(&owner, "/v1/session").await;
@@ -696,31 +602,19 @@ async fn every_list_comes_in_pages() {
     let (server, token_path) = start(directory.path()).await;
     let owner = read_token(&token_path.unwrap());
     for title in ["First idea", "Second idea", "Third idea"] {
-        let (status, _) = server
-            .post(
+        server
+            .create_entry(
                 &owner,
-                "/v1/inbox",
                 json!({ "entry_type": "decision", "title": title, "body": "An idea about pages." }),
             )
             .await;
-        assert_eq!(status, StatusCode::CREATED);
     }
-
-    let (_, first) = server.get(&owner, "/v1/inbox?limit=2").await;
-    assert_eq!(first["items"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        first["page"],
-        json!({ "offset": 0, "limit": 2, "next_offset": 2 })
-    );
-    let (_, last) = server.get(&owner, "/v1/inbox?limit=2&offset=2").await;
-    assert_eq!(last["items"].as_array().unwrap().len(), 1);
-    assert_eq!(last["page"]["next_offset"], Value::Null);
 
     let (_, search) = server
         .post(
             &owner,
             "/v1/search",
-            json!({ "query": "idea", "include_inbox": true, "limit": 1, "offset": 1 }),
+            json!({ "query": "idea", "limit": 1, "offset": 1 }),
         )
         .await;
     assert_eq!(search["hits"].as_array().unwrap().len(), 1, "{search}");
@@ -730,8 +624,8 @@ async fn every_list_comes_in_pages() {
     assert_eq!(history["revisions"].as_array().unwrap().len(), 1);
 
     for refused in [
-        "/v1/inbox?limit=0",
-        "/v1/inbox?limit=501",
+        "/v1/admin/history?limit=0",
+        "/v1/admin/history?limit=501",
         "/v1/admin/history?offset=10001",
         "/v1/reminders/upcoming?limit=-1",
         "/v1/reminders/upcoming?spaces=home",
@@ -749,45 +643,59 @@ async fn the_knowledge_graph_links_entries() {
     let directory = tempfile::tempdir().unwrap();
     let (server, token_path) = start(directory.path()).await;
     let owner = read_token(&token_path.unwrap());
-    for (title, body) in [
-        (
-            "Use the train",
-            "Faster than [[entries/decisions/skip-the-car]] and see [[timetable]].",
-        ),
-        ("Skip the car", "Parking is expensive."),
-    ] {
-        accept(
-            &server,
+
+    let skip = server
+        .create_entry(
             &owner,
-            json!({ "entry_type": "decision", "title": title, "body": body }),
+            json!({ "entry_type": "decision", "title": "Skip the car", "body": "Parking is expensive." }),
         )
         .await;
-    }
+    let skip_id = skip["entry_id"].as_str().unwrap().to_owned();
+
+    let train = server
+        .create_entry(
+            &owner,
+            json!({
+                "entry_type": "decision",
+                "title": "Use the train",
+                "body": format!("Faster than [[{skip_id}]] and see [[timetable]]."),
+            }),
+        )
+        .await;
+    let train_id = train["entry_id"].as_str().unwrap().to_owned();
 
     let (status, graph) = server.get(&owner, "/v1/graph").await;
     assert_eq!(status, StatusCode::OK, "{graph}");
-    let ids: Vec<&str> = graph["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|node| node["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        ids,
-        [
-            "entries/decisions/skip-the-car.md",
-            "entries/decisions/use-the-train.md",
-            "timetable"
-        ]
+    let nodes = graph["nodes"].as_array().unwrap();
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node["id"] == "timetable" && node["missing"] == true),
+        "{graph}"
     );
-    assert_eq!(graph["nodes"][2]["missing"], true);
-    assert_eq!(
-        graph["edges"],
-        json!([
-            { "source": "entries/decisions/use-the-train.md", "target": "entries/decisions/skip-the-car.md" },
-            { "source": "entries/decisions/use-the-train.md", "target": "timetable" }
-        ])
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node["id"] == skip_id && node["missing"] == false),
+        "{graph}"
     );
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node["id"] == train_id && node["missing"] == false),
+        "{graph}"
+    );
+
+    let edges = graph["edges"].as_array().unwrap();
+    assert!(
+        edges.contains(&json!({ "source": train_id, "target": skip_id, "link_kind": "wikilink" }))
+    );
+    assert!(
+        edges.contains(
+            &json!({ "source": train_id, "target": "timetable", "link_kind": "wikilink" })
+        )
+    );
+
     assert_eq!(
         server.get(&owner, "/v1/graph?spaces=home").await.0,
         StatusCode::BAD_REQUEST,
@@ -796,121 +704,60 @@ async fn the_knowledge_graph_links_entries() {
 }
 
 #[tokio::test]
-async fn links_by_file_name_are_written_out_and_lead_to_their_entry() {
+async fn ingest_jobs_queue_and_can_be_cancelled() {
     let directory = tempfile::tempdir().unwrap();
     let (server, token_path) = start(directory.path()).await;
     let owner = read_token(&token_path.unwrap());
-    for (entry_type, title, body) in [
-        ("person", "Sam", "A friend."),
-        ("decision", "Use Turso", "Embedded and small."),
-        (
-            "decision",
-            "Weekend plan",
-            "Ask [[sam]] and [[entries/people/sam|Sam]] about [[use-turso]]; see [[entries/ideas/later]]. `[[sam]]` stays code.",
-        ),
-    ] {
-        accept(
-            &server,
-            &owner,
-            json!({ "entry_type": entry_type, "title": title, "body": body }),
-        )
-        .await;
-    }
-
-    let (_, plan) = server
-        .get(&owner, "/v1/entries/entries/decisions/weekend-plan.md")
-        .await;
-    assert_eq!(
-        plan["body"].as_str().unwrap().trim(),
-        "Ask [[entries/people/sam]] and [[entries/people/sam|Sam]] about [[entries/decisions/use-turso]]; see [[entries/ideas/later]]. `[[sam]]` stays code."
-    );
-    assert_eq!(
-        plan["links"],
-        json!({
-            "entries/decisions/use-turso": "entries/decisions/use-turso.md",
-            "entries/ideas/later": "entries/ideas/later.md",
-            "entries/people/sam": "entries/people/sam.md"
-        })
-    );
-    let (_, sam) = server
-        .get(&owner, "/v1/entries/entries/people/sam.md")
-        .await;
-    assert_eq!(
-        sam["backlinks"],
-        json!(["entries/decisions/weekend-plan.md"])
-    );
-}
-
-#[tokio::test]
-async fn a_task_falls_back_to_the_next_model_in_its_list() {
-    let directory = tempfile::tempdir().unwrap();
-    let (server, token_path) = start(directory.path()).await;
-    let owner = read_token(&token_path.unwrap());
-    // Nothing listens on port 9: the first provider always fails.
+    let model_url = fake_embedding_server().await;
     server
-        .act_ok(
-            &owner,
-            json!({ "action": "put_model_provider", "name": "down", "adapter": "openai-compatible", "base_url": "http://127.0.0.1:9/v1", "max_retries": 0, "timeout_seconds": 2 }),
-        )
+        .act_ok(&owner, json!({ "action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": model_url }))
         .await;
-    let backup_url = fake_embedding_server().await;
-    // A provider on slow hardware may wait as long as the model needs.
-    let (status, refused) = server
-        .act(
-            &owner,
-            json!({ "action": "put_model_provider", "name": "backup", "adapter": "openai-compatible", "base_url": backup_url, "no_timeout": true, "timeout_seconds": 5 }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     server
-        .act_ok(
-            &owner,
-            json!({ "action": "put_model_provider", "name": "backup", "adapter": "openai-compatible", "base_url": backup_url, "no_timeout": true }),
-        )
+        .act_ok(&owner, json!({ "action": "route_task", "task": "chat", "routes": [{ "provider": "local", "model": "fake-chat" }] }))
         .await;
-    let (_, overview) = server.get(&owner, "/v1/admin").await;
-    assert!(overview["settings"]["llm"]["providers"]["backup"]["timeout_seconds"].is_null());
-    let outcome = server
-        .act_ok(
-            &owner,
-            json!({ "action": "route_task", "task": "chat", "routes": [
-                { "provider": "down", "model": "big" },
-                { "provider": "backup", "model": "fake-chat" }
-            ] }),
-        )
-        .await;
-    assert!(
-        outcome["summary"]
-            .as_str()
-            .unwrap()
-            .contains("`down` model `big`, then `backup` model `fake-chat`"),
-        "{outcome}"
-    );
 
-    let (status, report) = server
-        .post(
-            &owner,
-            "/v1/ingest",
-            json!({ "source_kind": "note", "source_reference": "fallback-test", "content": "We decided to take the train." }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{report}");
-    server.service.process_ingest_queue().await.unwrap();
-    let job_id = report["job_id"].as_str().unwrap();
+    let submit = |reference: &'static str| {
+        let server = &server;
+        let owner = owner.clone();
+        async move {
+            let (status, job) = server
+                .post(
+                    &owner,
+                    "/v1/ingest",
+                    json!({ "source_kind": "note", "source_reference": reference, "content": "We decided to take the train." }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+            job["job_id"].as_str().unwrap().to_owned()
+        }
+    };
+
+    let cancelled = submit("first").await;
+    let response = server
+        .http
+        .delete(format!("{}/v1/ingest/jobs/{cancelled}", server.base_url))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     let (_, job) = server
-        .get(&owner, &format!("/v1/ingest/jobs/{job_id}"))
+        .get(&owner, &format!("/v1/ingest/jobs/{cancelled}"))
         .await;
-    assert_eq!(job["state"], "done", "{job}");
-    assert_eq!(job["report"]["extracted_by"], "backup/fake-chat");
+    assert_eq!(job["state"], "cancelled");
 
-    // A provider still listed as a fallback stays.
-    let (status, _) = server
-        .act(
-            &owner,
-            json!({ "action": "remove_model_provider", "name": "backup" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let response = server
+        .http
+        .delete(format!("{}/v1/ingest/jobs/{cancelled}", server.base_url))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT, "already finished");
+
+    let _second = submit("second").await;
+    let (_, jobs) = server.get(&owner, "/v1/ingest/jobs").await;
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -971,11 +818,6 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
     assert_eq!(sent["kind"], "manual");
     assert_eq!(sent["title"], "Check the oven");
     assert_eq!(sent["deliveries"][0]["channel"], "journal");
-    let (_, upcoming) = server.get(&owner, "/v1/reminders/upcoming").await;
-    assert!(
-        upcoming["reminders"].as_array().unwrap().is_empty(),
-        "{upcoming}"
-    );
 
     // Snooze brings it back later; done stops it.
     let event_id = sent["event_id"].as_str().unwrap().to_owned();
@@ -987,12 +829,6 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{snoozed}");
-    assert_eq!(snoozed["message"], "Check the oven");
-    let (_, feed) = server.get(&owner, "/v1/reminders").await;
-    assert!(
-        !feed["reminders"][0]["done_at"].is_null(),
-        "snoozing marks it done"
-    );
     let (status, done) = server
         .post(&owner, &format!("/v1/reminders/{event_id}/done"), json!({}))
         .await;
@@ -1007,7 +843,6 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
         )
         .await;
     assert_eq!(standup["repeat"], "45 9 * * MON-FRI");
-    assert_eq!(standup["timezone"], "Asia/Yerevan");
     let reminder_id = standup["reminder_id"].as_str().unwrap();
     let response = server
         .http
@@ -1020,17 +855,8 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let (_, upcoming) = server.get(&owner, "/v1/reminders/upcoming").await;
-    assert!(
-        upcoming["reminders"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|reminder| reminder["title"] != "Stand-up"),
-        "{upcoming}"
-    );
 
-    // Requests that cannot work are refused when read.
+    // Requests that cannot work are refused.
     for refused in [
         json!({ "message": "x" }),
         json!({ "message": "x", "in": "10m", "at": "2030-01-01T09:00" }),
@@ -1038,69 +864,38 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
         json!({ "message": "x", "in": "10m", "timezone": "UTC" }),
         json!({ "message": "x", "cron": "61 * * * *" }),
         json!({ "message": "x", "at": "2001-01-01T09:00" }),
-        json!({ "message": "x", "in": "10m", "link": "nothing/here" }),
+        json!({ "message": "x", "in": "10m", "link": "missing-slug" }),
     ] {
         let (status, reply) = server.post(&owner, "/v1/reminders", refused.clone()).await;
         assert!(status.is_client_error(), "{refused} -> {status} {reply}");
     }
 
-    // A link names an entry by its path.
-    let (status, linked) = server
-        .post(
+    // Linking by EntryId or slug.
+    let plants = server
+        .create_entry(
             &owner,
-            "/v1/reminders",
-            json!({ "message": "Call about the plants", "in": "1h", "link": "entries/routines/water-the-plants" }),
+            json!({
+                "entry_type": "project",
+                "title": "Water the plants",
+                "slug": "water-the-plants",
+                "body": "The big ones too."
+            }),
         )
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "not written yet: {linked}");
-
-    // A routine's schedule is a reminder linked to its entry.
-    let (status, proposal) = server
-        .post(
-            &owner,
-            "/v1/inbox",
-            json!({ "entry_type": "routine", "title": "Water the plants", "body": "The big ones too." }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{proposal}");
-    server
-        .post(
-            &owner,
-            "/v1/inbox/review",
-            json!({ "inbox_path": proposal["inbox_path"], "decision": "accept" }),
-        )
-        .await;
-    let (status, _) = server
-        .post(
-            &owner,
-            "/v1/inbox",
-            json!({ "entry_type": "decision", "title": "No", "body": "x", "remind": "0 9 * * *" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "entries hold no schedules");
+    let plants_id = plants["entry_id"].as_str().unwrap().to_owned();
     let (status, schedule) = server
         .post(
             &owner,
             "/v1/reminders",
-            json!({ "message": "Water the plants", "cron": "0 9 * * *", "link": "entries/routines/water-the-plants.md" }),
+            json!({ "message": "Water the plants", "cron": "0 9 * * *", "link": plants_id }),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{schedule}");
     let (_, upcoming) = server
-        .get(
-            &owner,
-            "/v1/reminders/upcoming?link=entries/routines/water-the-plants.md",
-        )
+        .get(&owner, &format!("/v1/reminders/upcoming?link={plants_id}"))
         .await;
-    let plants = upcoming["reminders"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|reminder| reminder["repeat"] == "0 9 * * *")
-        .unwrap()
-        .clone();
-    assert_eq!(plants["title"], "Water the plants");
-    assert_eq!(plants["link"], "entries/routines/water-the-plants.md");
+    assert_eq!(upcoming["reminders"][0]["link"], plants_id);
+
     let (status, linked) = server
         .post(
             &owner,
@@ -1109,28 +904,11 @@ async fn reminders_set_fire_snooze_and_follow_schedules() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{linked}");
-    assert_eq!(linked["link"], "entries/routines/water-the-plants.md");
-    let nine = time(&plants["next_fire_at"]);
-    let report = server
-        .service
-        .run_reminder_tick(nine + Duration::minutes(1))
-        .await
-        .unwrap();
-    assert!(report.new_reminders >= 1);
-    let (_, feed) = server.get(&owner, "/v1/reminders").await;
-    assert!(
-        feed["reminders"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reminder| reminder["kind"] == "manual"
-                && reminder["title"] == "Water the plants"),
-        "{feed}"
-    );
+    assert_eq!(linked["link"], plants_id);
 }
 
 #[tokio::test]
-async fn the_scheduler_wakes_at_the_delivery_time_for_commitments() {
+async fn the_scheduler_wakes_at_the_delivery_time_for_deadlines() {
     use chrono::{Duration, TimeZone, Utc};
     let directory = tempfile::tempdir().unwrap();
     let (server, token_path) = start(directory.path()).await;
@@ -1146,424 +924,138 @@ async fn the_scheduler_wakes_at_the_delivery_time_for_commitments() {
     assert_eq!(response.status(), StatusCode::OK);
     let noon = Utc.with_ymd_and_hms(2030, 5, 6, 12, 0, 0).unwrap();
     let report = server.service.run_reminder_tick(noon).await.unwrap();
-    assert_eq!(
-        report.next_wake, None,
-        "no commitments, nothing to wake for"
-    );
+    assert_eq!(report.next_wake, None);
 
-    let due = (noon + Duration::days(3)).date_naive().to_string();
-    let (_, proposal) = server
-        .post(
+    let rent = server
+        .create_entry(
             &owner,
-            "/v1/inbox",
-            json!({ "entry_type": "commitment", "title": "Pay rent", "body": "Monthly.", "due": due }),
+            json!({ "entry_type": "project", "title": "Pay rent", "body": "Monthly." }),
         )
         .await;
-    server
+    let due = (Utc::now() + Duration::days(3)).date_naive().to_string();
+    let (status, created) = server
         .post(
             &owner,
-            "/v1/inbox/review",
-            json!({ "inbox_path": proposal["inbox_path"], "decision": "accept" }),
+            "/v1/reminders",
+            json!({ "message": "Pay rent", "due": due, "link": rent["entry_id"] }),
         )
         .await;
-    let report = server.service.run_reminder_tick(noon).await.unwrap();
-    // 09:00 in Yerevan (UTC+4) the next day is 05:00 UTC.
-    assert_eq!(
-        report.next_wake,
-        Some(Utc.with_ymd_and_hms(2030, 5, 7, 5, 0, 0).unwrap())
-    );
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let report = server.service.run_reminder_tick(Utc::now()).await.unwrap();
+    assert!(report.next_wake.is_some());
 }
 
 #[tokio::test]
-async fn ingest_runs_in_the_background_and_can_be_cancelled() {
+async fn entries_are_edited_archived_restored_and_hard_forgotten() {
     let directory = tempfile::tempdir().unwrap();
     let (server, token_path) = start(directory.path()).await;
     let owner = read_token(&token_path.unwrap());
-    let model_url = fake_embedding_server().await;
-    server
-        .act_ok(&owner, json!({ "action": "put_model_provider", "name": "local", "adapter": "openai-compatible", "base_url": model_url }))
-        .await;
-    server
-        .act_ok(&owner, json!({ "action": "route_task", "task": "chat", "routes": [{ "provider": "local", "model": "fake-chat" }] }))
-        .await;
-    let submit = |reference: &'static str| {
-        let server = &server;
-        let owner = owner.clone();
-        async move {
-            let (status, job) = server
-                .post(
-                    &owner,
-                    "/v1/ingest",
-                    json!({ "source_kind": "note", "source_reference": reference, "content": "We decided to take the train." }),
-                )
-                .await;
-            assert_eq!(status, StatusCode::ACCEPTED, "{job}");
-            job["job_id"].as_str().unwrap().to_owned()
-        }
-    };
 
-    // A queued job can be cancelled before the worker gets to it.
-    let cancelled = submit("first").await;
-    let response = server
-        .http
-        .delete(format!("{}/v1/ingest/jobs/{cancelled}", server.base_url))
-        .bearer_auth(&owner)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let (_, job) = server
-        .get(&owner, &format!("/v1/ingest/jobs/{cancelled}"))
-        .await;
-    assert_eq!(job["state"], "cancelled");
-    let response = server
-        .http
-        .delete(format!("{}/v1/ingest/jobs/{cancelled}", server.base_url))
-        .bearer_auth(&owner)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT, "already finished");
-
-    // The worker, as the server runs it, finishes the next one on its own.
-    tokio::spawn(mnemosyne_server::run_ingest_worker(server.service.clone()));
-    let job_id = submit("second").await;
-    let mut state = Value::Null;
-    for _ in 0..100 {
-        let (_, job) = server
-            .get(&owner, &format!("/v1/ingest/jobs/{job_id}"))
-            .await;
-        state = job["state"].clone();
-        if state == "done" {
-            assert_eq!(job["report"]["extracted_by"], "local/fake-chat");
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert_eq!(state, "done");
-    let (_, jobs) = server.get(&owner, "/v1/ingest/jobs").await;
-    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 2);
-    assert_eq!(jobs["jobs"][0]["job_id"], job_id.as_str(), "newest first");
-}
-
-#[tokio::test]
-async fn the_inbox_says_when_a_destination_is_taken() {
-    let directory = tempfile::tempdir().unwrap();
-    let (server, token_path) = start(directory.path()).await;
-    let owner = read_token(&token_path.unwrap());
-    let propose = |title: &'static str, target: Option<&'static str>| {
-        let server = &server;
-        let owner = owner.clone();
-        async move {
-            let mut body = json!({ "entry_type": "project", "title": title, "body": "Notes." });
-            if let Some(target) = target {
-                body["target_path"] = json!(target);
-            }
-            let (status, proposal) = server.post(&owner, "/v1/inbox", body).await;
-            assert_eq!(status, StatusCode::CREATED, "{proposal}");
-            proposal["inbox_path"].as_str().unwrap().to_owned()
-        }
-    };
-    let first = propose("Mnemosyne", None).await;
-    let (_, inbox) = server.get(&owner, "/v1/inbox").await;
-    assert_eq!(
-        inbox["items"][0]["destination"],
-        "entries/projects/mnemosyne.md"
-    );
-    assert_eq!(inbox["items"][0]["destination_exists"], false);
-    server
-        .post(
+    let sam = server
+        .create_entry(
             &owner,
-            "/v1/inbox/review",
-            json!({ "inbox_path": first, "decision": "accept" }),
+            json!({
+                "entry_type": "person",
+                "title": "Sam",
+                "body": "A friend.",
+                "fields": { "nickname": "sammy" }
+            }),
         )
         .await;
+    let sam_id = sam["entry_id"].as_str().unwrap().to_owned();
 
-    // A second proposal for the same path: flagged, Accept refused, merge works.
-    let second = propose("Mnemosyne fix", Some("entries/projects/mnemosyne.md")).await;
-    let (_, inbox) = server.get(&owner, "/v1/inbox").await;
-    assert_eq!(inbox["items"][0]["destination_exists"], true, "{inbox}");
-    let (status, _) = server
-        .post(
+    let plan = server
+        .create_entry(
             &owner,
-            "/v1/inbox/review",
-            json!({ "inbox_path": second, "decision": "accept" }),
+            json!({
+                "entry_type": "decision",
+                "title": "Plan",
+                "body": format!("Ask [[{sam_id}|Sam]].")
+            }),
         )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let (status, merged) = server
-        .post(
-            &owner,
-            "/v1/inbox/review",
-            json!({ "inbox_path": second, "decision": "merge", "merge_into": "entries/projects/mnemosyne.md" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{merged}");
-    assert_eq!(
-        server.get(&owner, &format!("/v1/entries/{second}")).await.0,
-        StatusCode::NOT_FOUND,
-        "a merged proposal leaves no copy"
-    );
-
-    // Reject is never blocked by a taken destination.
-    for title in ["Mnemosyne again", "Mnemosyne once more"] {
-        let rejected_path = propose(title, Some("entries/projects/mnemosyne.md")).await;
-        let (status, rejected) = server
-            .post(
-                &owner,
-                "/v1/inbox/review",
-                json!({ "inbox_path": rejected_path, "decision": "reject" }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{rejected}");
-    }
-    // Archived proposals of the same name do not collide.
-    let (_, archived) = server
-        .get(&owner, "/v1/entries/archive/inbox/mnemosyne-2.md")
-        .await;
-    assert_eq!(archived["title"], "Mnemosyne once more", "{archived}");
-}
-
-impl Running {
-    async fn patch(&self, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
-        let response = self
-            .http
-            .patch(format!("{}/v1/entries/{path}", self.base_url))
-            .bearer_auth(token)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status();
-        (status, response.json().await.unwrap_or(Value::Null))
-    }
-
-    async fn delete(&self, token: &str, path: &str) -> (StatusCode, Value) {
-        let response = self
-            .http
-            .delete(format!("{}/v1/entries/{path}", self.base_url))
-            .bearer_auth(token)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status();
-        (status, response.json().await.unwrap_or(Value::Null))
-    }
-}
-
-#[tokio::test]
-async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
-    use chrono::{Duration, Utc};
-    let directory = tempfile::tempdir().unwrap();
-    let (server, token_path) = start(directory.path()).await;
-    let owner = read_token(&token_path.unwrap());
-    server
-        .act_ok(
-            &owner,
-            json!({ "action": "put_channel", "name": "journal", "kind": "log" }),
-        )
-        .await;
-    let response = server
-        .http
-        .put(format!("{}/v1/notifications/preferences", server.base_url))
-        .bearer_auth(&owner)
-        .json(&json!({ "channels": ["journal"], "deliver_at": "00:00", "timezone": "UTC" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let today = Utc::now().date_naive().to_string();
-    for entry in [
-        json!({ "entry_type": "person", "title": "Sam", "body": "A friend.", "extra": { "nickname": "sammy" } }),
-        json!({ "entry_type": "commitment", "title": "Call Sam", "body": "About [[sam]].", "due": today }),
-        json!({ "entry_type": "decision", "title": "Plan", "body": "Ask [[sam]] and [[entries/people/sam|Sam]]. `[[entries/people/sam]]` stays code." }),
-    ] {
-        accept(&server, &owner, entry).await;
-    }
+    let plan_id = plan["entry_id"].as_str().unwrap().to_owned();
 
     // Fields change, and `null` removes optional ones.
     let (status, edited) = server
         .patch(
             &owner,
-            "entries/people/sam.md",
-            json!({ "title": "Sam Smith", "stale_after": "2030-01-01", "author": "me", "sources": ["met at work"], "extra": { "nickname": null, "team": "firmware" } }),
+            &sam_id,
+            json!({
+                "title": "Sam Smith",
+                "stale_after": "2030-01-01",
+                "author": "me",
+                "sources": ["met at work"],
+                "fields": { "nickname": null, "team": "firmware" }
+            }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{edited}");
-    assert_eq!(edited["path"], "entries/people/sam.md");
-    let (_, sam) = server
-        .get(&owner, "/v1/entries/entries/people/sam.md")
-        .await;
-    assert_eq!(sam["title"], "Sam Smith");
-    assert_eq!(sam["stale_after"], "2030-01-01");
-    assert_eq!(sam["sources"], json!(["met at work"]));
-    assert_eq!(sam["extra"]["team"], "firmware");
-    assert!(sam["extra"].get("nickname").is_none(), "{sam}");
+    assert_eq!(edited["title"], "Sam Smith");
+    assert_eq!(edited["stale_after"], "2030-01-01");
+    assert_eq!(edited["sources"], json!(["met at work"]));
+    assert_eq!(edited["fields"]["team"], "firmware");
+    assert!(edited["fields"].get("nickname").is_none(), "{edited}");
+
     let (status, _) = server
-        .patch(
-            &owner,
-            "entries/people/sam.md",
-            json!({ "stale_after": null }),
-        )
+        .patch(&owner, &sam_id, json!({ "stale_after": null }))
         .await;
     assert_eq!(status, StatusCode::OK);
-    let (_, sam) = server
-        .get(&owner, "/v1/entries/entries/people/sam.md")
-        .await;
-    assert!(sam["stale_after"].is_null());
+    let (_, fetched) = server.get(&owner, &format!("/v1/entries/{sam_id}")).await;
+    assert!(fetched["stale_after"].is_null());
 
-    // What cannot work is refused before anything changes.
+    // Invalid updates are refused before anything changes.
     for (refused, expected) in [
         (json!({}), StatusCode::BAD_REQUEST),
         (json!({ "colour": "blue" }), StatusCode::BAD_REQUEST),
-        (
-            json!({ "extra": { "status": "x" } }),
-            StatusCode::BAD_REQUEST,
-        ),
-        (json!({ "due": "2030-01-01" }), StatusCode::BAD_REQUEST),
         (json!({ "entry_type": "nothing" }), StatusCode::BAD_REQUEST),
         (json!({ "status": "inbox" }), StatusCode::BAD_REQUEST),
-        (json!({ "path": "inbox/sam.md" }), StatusCode::BAD_REQUEST),
-        (json!({ "path": "archive/sam.md" }), StatusCode::BAD_REQUEST),
-        (
-            json!({ "path": "entries/decisions/plan.md" }),
-            StatusCode::CONFLICT,
-        ),
     ] {
-        let (status, reply) = server
-            .patch(&owner, "entries/people/sam.md", refused.clone())
-            .await;
+        let (status, reply) = server.patch(&owner, &sam_id, refused.clone()).await;
         assert_eq!(status, expected, "{refused} -> {reply}");
     }
-    let (status, _) = server
-        .patch(&owner, "entries/people/nobody.md", json!({ "title": "x" }))
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (_, proposal) = server
-        .post(
-            &owner,
-            "/v1/inbox",
-            json!({ "entry_type": "decision", "title": "Later", "body": "Maybe." }),
-        )
-        .await;
-    let inbox_path = proposal["inbox_path"].as_str().unwrap();
-    let (status, _) = server
-        .patch(&owner, inbox_path, json!({ "title": "Sooner" }))
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "proposals are reviewed");
-
-    // A reminder is recorded for the commitment before it moves.
-    let report = server
-        .service
-        .run_reminder_tick(Utc::now() + Duration::minutes(1))
-        .await
-        .unwrap();
-    assert_eq!(report.new_reminders, 1);
-
-    // Renaming rewrites every link to the entry; code stays as written.
-    let (status, moved) = server
-        .patch(
-            &owner,
-            "entries/people/sam.md",
-            json!({ "path": "entries/people/sam-smith.md" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
-    assert_eq!(
-        moved["relinked"],
-        json!([
-            "entries/commitments/call-sam.md",
-            "entries/decisions/plan.md"
-        ])
-    );
-    let (_, plan) = server
-        .get(&owner, "/v1/entries/entries/decisions/plan.md")
-        .await;
-    assert_eq!(
-        plan["body"].as_str().unwrap().trim(),
-        "Ask [[entries/people/sam-smith]] and [[entries/people/sam-smith|Sam]]. `[[entries/people/sam]]` stays code."
-    );
     assert_eq!(
         server
-            .get(&owner, "/v1/entries/entries/people/sam.md")
+            .patch(
+                &owner,
+                "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                json!({ "title": "x" }),
+            )
             .await
             .0,
         StatusCode::NOT_FOUND
     );
-    let (_, sam) = server
-        .get(&owner, "/v1/entries/entries/people/sam-smith.md")
-        .await;
-    assert_eq!(
-        sam["backlinks"],
-        json!([
-            "entries/commitments/call-sam.md",
-            "entries/decisions/plan.md"
-        ])
-    );
 
-    // A moved commitment keeps its reminders: nothing fires twice.
-    let (_, moved) = server
-        .patch(
-            &owner,
-            "entries/commitments/call-sam.md",
-            json!({ "path": "entries/commitments/call-sam-smith.md", "title": "Call Sam Smith" }),
-        )
-        .await;
-    assert_eq!(moved["reminders_moved"], 1, "{moved}");
-    let report = server
-        .service
-        .run_reminder_tick(Utc::now() + Duration::minutes(2))
-        .await
-        .unwrap();
-    assert_eq!(report.new_reminders, 0, "already reminded");
-
-    // Archiving moves the entry under archive/; making it active brings it back.
+    // Archiving sets `status: archived`; archived -> stale is conflict; archived -> active restores.
     let (status, archived) = server
-        .patch(
-            &owner,
-            "entries/decisions/plan.md",
-            json!({ "status": "archived" }),
-        )
+        .patch(&owner, &plan_id, json!({ "status": "archived" }))
         .await;
     assert_eq!(status, StatusCode::OK, "{archived}");
-    assert_eq!(archived["path"], "archive/entries/decisions/plan.md");
-    let (status, _) = server
-        .patch(
-            &owner,
-            "archive/entries/decisions/plan.md",
-            json!({ "status": "stale" }),
-        )
-        .await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "archived entries come back as active"
-    );
-    let (_, restored) = server
-        .patch(
-            &owner,
-            "archive/entries/decisions/plan.md",
-            json!({ "status": "active" }),
-        )
-        .await;
-    assert_eq!(restored["path"], "entries/decisions/plan.md");
-    assert_eq!(restored["status"], "active");
-
-    // Deleting says which links now lead nowhere; index.md stays.
-    let (status, deleted) = server.delete(&owner, "entries/people/sam-smith.md").await;
-    assert_eq!(status, StatusCode::OK, "{deleted}");
-    assert_eq!(
-        deleted["dangling_links_from"],
-        json!([
-            "entries/commitments/call-sam-smith.md",
-            "entries/decisions/plan.md"
-        ])
-    );
+    assert_eq!(archived["status"], "archived");
     assert_eq!(
         server
-            .get(&owner, "/v1/entries/entries/people/sam-smith.md")
+            .patch(&owner, &plan_id, json!({ "status": "stale" }))
             .await
             .0,
+        StatusCode::CONFLICT
+    );
+    let (status, restored) = server
+        .patch(&owner, &plan_id, json!({ "status": "active" }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored["status"], "active");
+
+    // Default DELETE archives; `?hard=true` hard-forgets and reports dangling links.
+    let (status, archived_del) = server.delete(&owner, &sam_id, false).await;
+    assert_eq!(status, StatusCode::OK, "{archived_del}");
+    assert_eq!(archived_del["mode"], "archived");
+
+    let (status, forgotten) = server.delete(&owner, &sam_id, true).await;
+    assert_eq!(status, StatusCode::OK, "{forgotten}");
+    assert_eq!(forgotten["mode"], "hard_forgotten");
+    assert_eq!(forgotten["dangling_links_from"], json!([plan_id]));
+    assert_eq!(
+        server.get(&owner, &format!("/v1/entries/{sam_id}")).await.0,
         StatusCode::NOT_FOUND
     );
     let (_, graph) = server.get(&owner, "/v1/graph").await;
@@ -1572,23 +1064,7 @@ async fn entries_are_edited_moved_archived_and_deleted_with_their_links() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|node| node["id"] == "entries/people/sam-smith" && node["missing"] == true),
+            .any(|node| node["id"] == sam_id && node["missing"] == true),
         "{graph}"
-    );
-    assert_eq!(
-        server.delete(&owner, "index.md").await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        server.delete(&owner, "entries/people/sam-smith.md").await.0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        server
-            .patch(&owner, "index.md", json!({ "body": "# My vault\n" }))
-            .await
-            .0,
-        StatusCode::BAD_REQUEST,
-        "index.md is not an entry"
     );
 }

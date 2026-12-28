@@ -381,9 +381,9 @@ async fn reminders_of_several_users_become_the_owner_s() {
              INSERT INTO schema_migrations VALUES (3, 'then'), (7, 'then'), (8, 'then');",
         );
         for old in [
-            include_str!("../../../migrations/0003_reminders.sql"),
-            include_str!("../../../migrations/0007_link_codes.sql"),
-            include_str!("../../../migrations/0008_set_reminders.sql"),
+            mnemosyne_notify::SQL_0003_REMINDERS,
+            mnemosyne_notify::SQL_0007_LINK_CODES,
+            mnemosyne_notify::SQL_0008_SET_REMINDERS,
         ] {
             script.push_str(old);
         }

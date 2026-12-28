@@ -2,8 +2,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mnemosyne_config::ConfigError;
-use mnemosyne_core::LifecycleError;
-use mnemosyne_index::IndexError;
+use mnemosyne_core::{CheckedValueError, LifecycleError};
 use mnemosyne_ingest::IngestError;
 use mnemosyne_llm::LlmError;
 use mnemosyne_notify::NotifyError;
@@ -20,9 +19,6 @@ pub enum ServerError {
 
     #[error("{0}")]
     Store(#[from] StoreError),
-
-    #[error("{0}")]
-    Index(#[from] IndexError),
 
     #[error("{0}")]
     Okf(#[from] OkfError),
@@ -62,6 +58,12 @@ pub enum ServerError {
     Configuration(ConfigError),
 }
 
+impl From<CheckedValueError> for ServerError {
+    fn from(error: CheckedValueError) -> Self {
+        Self::BadRequest(error.to_string())
+    }
+}
+
 impl From<ConfigError> for ServerError {
     fn from(error: ConfigError) -> Self {
         match error {
@@ -99,7 +101,6 @@ impl From<IngestError> for ServerError {
             IngestError::NotConfigured(reason) => Self::NotConfigured(reason),
             IngestError::Llm(llm_error) => llm_error.into(),
             IngestError::Store(store_error) => Self::Store(store_error),
-            IngestError::Index(index_error) => Self::Index(index_error),
             IngestError::Okf(okf_error) => Self::Okf(okf_error),
             IngestError::Queue(reason) => Self::Config(format!("ingest queue: {reason}")),
         }
@@ -113,17 +114,17 @@ impl ServerError {
             Self::Store(StoreError::NotFound(_)) | Self::NotFound(_) => {
                 (StatusCode::NOT_FOUND, "not_found")
             }
-            Self::Store(StoreError::AlreadyExists(_)) | Self::Lifecycle(_) | Self::Conflict(_) => {
-                (StatusCode::CONFLICT, "conflict")
+            Self::Store(
+                StoreError::AlreadyExists(_) | StoreError::Conflict(_) | StoreError::Lifecycle(_),
+            )
+            | Self::Lifecycle(_)
+            | Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+            Self::Store(StoreError::InvalidInput(_) | StoreError::Core(_))
+            | Self::BadRequest(_)
+            | Self::Okf(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+            Self::Store(_) | Self::Config(_) | Self::Notify(_) | Self::Configuration(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
             }
-            Self::Store(StoreError::InvalidPath(..)) | Self::BadRequest(_) | Self::Okf(_) => {
-                (StatusCode::BAD_REQUEST, "bad_request")
-            }
-            Self::Store(_)
-            | Self::Index(_)
-            | Self::Config(_)
-            | Self::Notify(_)
-            | Self::Configuration(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
             Self::NotConfigured(_) => (StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
             Self::Llm(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
             Self::Unsupported(_) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported"),
@@ -135,10 +136,12 @@ impl ServerError {
         match self {
             Self::Unauthenticated(_) => -32001,
             Self::Store(StoreError::NotFound(_)) | Self::NotFound(_) => -32004,
-            Self::Store(StoreError::AlreadyExists(_)) | Self::Lifecycle(_) | Self::Conflict(_) => {
-                -32009
-            }
-            Self::Store(StoreError::InvalidPath(..))
+            Self::Store(
+                StoreError::AlreadyExists(_) | StoreError::Conflict(_) | StoreError::Lifecycle(_),
+            )
+            | Self::Lifecycle(_)
+            | Self::Conflict(_) => -32009,
+            Self::Store(StoreError::InvalidInput(_) | StoreError::Core(_))
             | Self::BadRequest(_)
             | Self::Okf(_)
             | Self::Unsupported(_)

@@ -1,16 +1,14 @@
 //! The assistant over HTTP and MCP, with a scripted agent model: it answers
-//! from the vault, proposes what it is told to the inbox, and cannot reach
-//! tools outside its set.
+//! from `memory.turso`, queries entities/history, and cannot reach tools
+//! outside `ASSISTANT_TOOLS`.
 
 use std::sync::Arc;
 
-use mnemosyne_cli::{CliConverseTurn, MnemosyneRestClient};
+use mnemosyne_cli::{CliConverseTurn, CliCreateEntryRequest, MnemosyneRestClient};
 use mnemosyne_llm::{
     ConversationMessage, HashingEmbedder, ModelRouter, ScriptedChatModel, ToolCall,
 };
-use mnemosyne_okf::{Document, Frontmatter};
 use mnemosyne_server::{MnemosyneService, ServerConfig, build_router};
-use mnemosyne_store::{Committer, EntryPath, Vault};
 use serde_json::json;
 use tokio::net::TcpListener;
 
@@ -25,28 +23,13 @@ fn call(id: &str, name: &str, input: serde_json::Value) -> ToolCall {
 }
 
 #[tokio::test]
-async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
+async fn the_assistant_answers_from_memory_and_is_restricted_to_safe_tools() {
     let directory = tempfile::tempdir().unwrap();
     let state = directory.path().join("state");
     let mut config = ServerConfig::in_state_dir(&state);
     config.owner_token = Some(OWNER_TOKEN.to_owned());
     config.owner_names = vec!["Khachatur".to_owned()];
-    {
-        let vault = Vault::init_or_open(&config.vault(), Committer::default()).unwrap();
-        let mut frontmatter = Frontmatter::new("person");
-        frontmatter.title = Some("Ruzanna".to_owned());
-        frontmatter.status = Some("active".to_owned());
-        vault
-            .write(
-                &EntryPath::new("entries/people/ruzanna.md").unwrap(),
-                &Document::new(
-                    frontmatter,
-                    "Junior firmware engineer on the radar project.\n",
-                ),
-                "seed",
-            )
-            .unwrap();
-    }
+
     let agent = Arc::new(ScriptedChatModel::new("agent", []));
     let router = ModelRouter::default()
         .with_agent_model(agent.clone())
@@ -62,6 +45,27 @@ async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let base_url = format!("http://{address}");
     let client = MnemosyneRestClient::new(&base_url, OWNER_TOKEN).unwrap();
+
+    let ruzanna = client
+        .create_entry(&CliCreateEntryRequest {
+            entry_type: "person".to_owned(),
+            title: "Ruzanna".to_owned(),
+            slug: Some("ruzanna".to_owned()),
+            body: "Junior firmware engineer on the radar project.".to_owned(),
+            status: None,
+            sensitive: false,
+            attribution: None,
+            author: None,
+            stale_after: None,
+            fields: [("role".to_owned(), json!("Junior firmware engineer"))]
+                .into_iter()
+                .collect(),
+            sources: Vec::new(),
+            aliases: Vec::new(),
+            valid_from: None,
+        })
+        .await
+        .unwrap();
 
     // A question: the model searches, then answers.
     agent.push_turn(
@@ -88,7 +92,13 @@ async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
         second_request
             .tools
             .iter()
-            .any(|tool| tool.name == "remember")
+            .any(|tool| tool.name == "get_entry")
+    );
+    assert!(
+        second_request
+            .tools
+            .iter()
+            .any(|tool| tool.name == "resolve_entity")
     );
     assert!(
         !second_request
@@ -96,49 +106,44 @@ async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
             .iter()
             .any(|tool| tool.name == "delete_entry"
                 || tool.name == "update_entry"
+                || tool.name == "merge_entities"
                 || tool.name == "administer"
                 || tool.name == "converse"),
-        "no direct edits, administration or itself"
+        "no direct edits, merges, administration or itself"
     );
     let ConversationMessage::ToolResults(results) = &second_request.messages[2] else {
         panic!("the search results follow the call");
     };
     assert!(!results[0].is_error);
-    assert!(results[0].content.contains("entries/people/ruzanna.md"));
+    assert!(results[0].content.contains(&ruzanna.entry_id));
 
-    // News: the model proposes it; a tool outside its set and bad
-    // arguments come back as errors it can read.
+    // Read + resolve work; tools outside the assistant set and bad arguments fail safely.
     agent.push_turn(
-        "Noting that.",
+        "Checked.",
         vec![
             call(
                 "c2",
-                "remember",
-                json!({
-                    "entry_type": "person",
-                    "title": "Ruzanna moved to the PoC team",
-                    "body": "[[entries/people/ruzanna]] now works in the PoC team.",
-                    "attribution": "stated-by-owner"
-                }),
+                "resolve_entity",
+                json!({ "query": "Ruzanna", "entry_type": "person" }),
             ),
             call(
                 "c3",
                 "delete_entry",
-                json!({ "path": "entries/people/ruzanna.md" }),
+                json!({ "entry_id": ruzanna.entry_id }),
             ),
-            call("c4", "read", json!("not an object")),
+            call("c4", "get_entry", json!("not an object")),
         ],
     );
-    agent.push_turn("I proposed it for your inbox.", vec![]);
+    agent.push_turn("I checked Ruzanna's profile.", vec![]);
     let answer = client
         .converse(&[
             CliConverseTurn::owner("What does Ruzanna do?"),
             CliConverseTurn::assistant("Ruzanna is a junior firmware engineer."),
-            CliConverseTurn::owner("She moved to the PoC team."),
+            CliConverseTurn::owner("Resolve her entity record."),
         ])
         .await
         .unwrap();
-    assert_eq!(answer.reply, "I proposed it for your inbox.");
+    assert_eq!(answer.reply, "I checked Ruzanna's profile.");
     let outcomes: Vec<_> = answer
         .actions
         .iter()
@@ -146,7 +151,11 @@ async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
         .collect();
     assert_eq!(
         outcomes,
-        [("remember", true), ("delete_entry", false), ("read", false)]
+        [
+            ("resolve_entity", true),
+            ("delete_entry", false),
+            ("get_entry", false)
+        ]
     );
     assert!(
         answer.actions[1]
@@ -155,23 +164,9 @@ async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
             .unwrap()
             .contains("no tool")
     );
-    let inbox = client
-        .list_inbox(mnemosyne_cli::CliPage {
-            limit: None,
-            offset: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(inbox.items.len(), 1);
     assert_eq!(
-        inbox.items[0].attribution,
-        Some(mnemosyne_core::ClaimAttribution::StatedByOwner)
-    );
-    assert!(
-        Vault::init_or_open(&config.vault(), Committer::default())
-            .unwrap()
-            .read(&EntryPath::new("entries/people/ruzanna.md").unwrap())
-            .is_ok(),
+        client.get_entry(&ruzanna.entry_id).await.unwrap().title,
+        "Ruzanna",
         "the entry is still there"
     );
 
@@ -214,8 +209,7 @@ async fn the_assistant_answers_from_the_vault_and_proposes_what_it_is_told() {
     assert!(answer.reply.contains("too many steps"));
     assert_eq!(answer.actions.len(), 12);
 
-    // The owner's instructions follow the built-in prompt, which the
-    // overview shows as it reads.
+    // The owner's instructions follow the built-in prompt.
     client
         .administer(&json!({
             "action": "set_instructions",

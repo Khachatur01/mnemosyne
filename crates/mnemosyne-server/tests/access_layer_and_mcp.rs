@@ -4,13 +4,11 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use mnemosyne_cli::{
-    CliPage, CliProposalOutcome, CliReviewDecision, CliReviewInboxRequest, CliSearchRequest,
-    CliWriteInboxRequest, MnemosyneRestClient,
+    CliCreateEntryRequest, CliMergeEntitiesRequest, CliPage, CliResolveEntityResponse,
+    CliSearchRequest, MnemosyneRestClient,
 };
 use mnemosyne_core::ClaimAttribution;
-use mnemosyne_okf::{Document, Frontmatter};
 use mnemosyne_server::{MnemosyneService, ServerConfig, build_router};
-use mnemosyne_store::{Committer, EntryPath, Vault};
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -24,31 +22,21 @@ struct RunningTestServer {
     _temp_dir: tempfile::TempDir,
 }
 
-fn seed_entry(entry_type: &str, title: &str, body: &str, due: Option<&str>) -> Document {
-    let mut frontmatter = Frontmatter::new(entry_type);
-    frontmatter.title = Some(title.to_owned());
-    frontmatter.status = Some("active".to_owned());
-    frontmatter.sources = vec!["seed:fixture".to_owned()];
-    if let Some(due_date) = due {
-        frontmatter.extra.insert(
-            "due".to_owned(),
-            serde_yaml_ng::Value::String(due_date.to_owned()),
-        );
-    }
-    Document::new(frontmatter, body)
-}
-
-fn note(entry_type: &str, title: &str, body: &str) -> CliWriteInboxRequest {
-    CliWriteInboxRequest {
+fn create_request(entry_type: &str, title: &str, body: &str) -> CliCreateEntryRequest {
+    CliCreateEntryRequest {
         entry_type: entry_type.to_owned(),
         title: title.to_owned(),
+        slug: None,
         body: body.to_owned(),
+        status: None,
+        sensitive: false,
         attribution: None,
-        sources: Vec::new(),
-        target_path: None,
+        author: None,
         stale_after: None,
-        due: None,
-        extra: BTreeMap::new(),
+        fields: BTreeMap::new(),
+        sources: vec!["seed:fixture".to_owned()],
+        aliases: Vec::new(),
+        valid_from: None,
     }
 }
 
@@ -56,24 +44,11 @@ fn search(query: &str) -> CliSearchRequest {
     CliSearchRequest {
         query: query.to_owned(),
         entry_types: Vec::new(),
-        include_inbox: false,
+        is_entity: None,
         include_archived: false,
         as_of_date: None,
         limit: None,
         offset: None,
-    }
-}
-
-fn review(inbox_path: &str, decision: CliReviewDecision) -> CliReviewInboxRequest {
-    CliReviewInboxRequest {
-        inbox_path: inbox_path.to_owned(),
-        decision,
-        destination_path: None,
-        title: None,
-        body: None,
-        entry_type: None,
-        stale_after: None,
-        merge_into: None,
     }
 }
 
@@ -83,35 +58,6 @@ async fn start_test_server() -> RunningTestServer {
     let mut config = ServerConfig::in_state_dir(&state);
     config.raw_archive_path = Some(state.join("raw"));
     config.owner_token = Some(OWNER_TOKEN.to_owned());
-    config.committer_name = "memory-test".to_owned();
-    config.committer_email = "memory-test@localhost".to_owned();
-
-    // The vault exists before the server first starts, as after an upgrade.
-    let vault = Vault::init_or_open(&config.vault(), Committer::default()).unwrap();
-    vault
-        .write(
-            &EntryPath::new("entries/people/sam.md").unwrap(),
-            &seed_entry(
-                "person",
-                "Sam Karapetyan",
-                "Collaborates on [[entries/projects/atlas]] architecture.\n",
-                None,
-            ),
-            "Seed Sam",
-        )
-        .unwrap();
-    vault
-        .write(
-            &EntryPath::new("entries/commitments/existing.md").unwrap(),
-            &seed_entry(
-                "commitment",
-                "Review design notes",
-                "Send feedback to [[entries/people/sam]].\n",
-                Some("2027-01-10"),
-            ),
-            "Seed a commitment",
-        )
-        .unwrap();
 
     let service = Arc::new(MnemosyneService::from_config(&config).await.unwrap());
     let router = build_router(Arc::clone(&service));
@@ -141,7 +87,17 @@ async fn only_the_owner_token_gets_in() {
         "the owner token is where clients read it"
     );
 
-    let entry_url = format!("{}/v1/entries/entries/people/sam.md", server.base_url);
+    let owner = MnemosyneRestClient::new(&server.base_url, OWNER_TOKEN).unwrap();
+    let sam = owner
+        .create_entry(&create_request(
+            "person",
+            "Sam Karapetyan",
+            "Collaborates on Atlas architecture.",
+        ))
+        .await
+        .unwrap();
+
+    let entry_url = format!("{}/v1/entries/{}", server.base_url, sam.entry_id);
     let without_token = http.get(&entry_url).send().await.unwrap();
     assert_eq!(without_token.status().as_u16(), 401);
     let wrong_scheme = http
@@ -155,7 +111,7 @@ async fn only_the_owner_token_gets_in() {
     let wrong_client = MnemosyneRestClient::new(&server.base_url, "mnem_not_the_owner").unwrap();
     for status in [
         wrong_client
-            .read_entry("entries/people/sam.md")
+            .get_entry(&sam.entry_id)
             .await
             .unwrap_err()
             .http_status(),
@@ -165,7 +121,7 @@ async fn only_the_owner_token_gets_in() {
             .unwrap_err()
             .http_status(),
         wrong_client
-            .write_inbox(&note("note", "Intrusion", "Must be refused.\n"))
+            .create_entry(&create_request("decision", "Intrusion", "Must be refused."))
             .await
             .unwrap_err()
             .http_status(),
@@ -183,16 +139,16 @@ async fn only_the_owner_token_gets_in() {
         assert_eq!(status, Some(401));
     }
 
-    let owner = MnemosyneRestClient::new(&server.base_url, OWNER_TOKEN).unwrap();
-    let sam = owner.read_entry("entries/people/sam.md").await.unwrap();
-    assert_eq!(sam.title.as_deref(), Some("Sam Karapetyan"));
+    let fetched = owner.get_entry(&sam.entry_id).await.unwrap();
+    assert_eq!(fetched.title, "Sam Karapetyan");
+    assert!(fetched.is_entity);
     let session = owner.session().await.unwrap();
     assert!(!session.entry_types.is_empty());
 
     // A missing entry is a 404 for the owner, never a 403.
     assert_eq!(
         owner
-            .read_entry("does-not-exist.md")
+            .get_entry("ent_01ARZ3NDEKTSV4RRFFQ69G5FAV")
             .await
             .unwrap_err()
             .http_status(),
@@ -211,133 +167,174 @@ async fn only_the_owner_token_gets_in() {
 }
 
 #[tokio::test]
-async fn rest_inbox_review_promotion_and_disposable_index_end_to_end() {
+async fn rest_m1_entities_fields_history_merge_and_restart_end_to_end() {
     let server = start_test_server().await;
     let owner = MnemosyneRestClient::new(&server.base_url, OWNER_TOKEN).unwrap();
 
-    // Progressive disclosure: reading the root `index.md` works.
-    let root_index = owner.read_entry("index.md").await.unwrap();
-    assert_eq!(root_index.entry_type, "index");
-    assert!(root_index.body.contains("Knowledge vault"));
-
-    let proposed_commitment = owner
-        .write_inbox(&CliWriteInboxRequest {
-            sources: vec!["chat:session-77#msg-4".to_owned()],
-            target_path: Some("entries/commitments/m2-benchmark.md".to_owned()),
-            stale_after: NaiveDate::from_ymd_opt(2027, 2, 1),
-            due: NaiveDate::from_ymd_opt(2027, 1, 5),
-            extra: BTreeMap::from([("x-priority".to_owned(), json!("high"))]),
-            ..note(
-                "commitment",
-                "Deliver M2 benchmark summary",
-                "Share latency numbers with [[entries/people/sam|Sam]].\n",
-            )
+    // 1. Two Arams: same alias disambiguates as `ambiguous`, unique phone/surname as `exact`.
+    let aram_g = owner
+        .create_entry(&CliCreateEntryRequest {
+            aliases: vec!["Aram".to_owned()],
+            fields: BTreeMap::from([
+                ("phone".to_owned(), json!("+374-91-000111")),
+                ("shoe_size".to_owned(), json!(42)),
+                ("dietary".to_owned(), json!(["vegetarian"])),
+                ("role".to_owned(), json!("Junior Engineer")),
+            ]),
+            valid_from: NaiveDate::from_ymd_opt(2025, 1, 1),
+            ..create_request("person", "Aram Grigoryan", "Firmware engineer in Yerevan.")
         })
         .await
         .unwrap();
-    assert_eq!(proposed_commitment.outcome, CliProposalOutcome::Proposed);
     assert_eq!(
-        proposed_commitment.attribution,
+        aram_g.attribution,
         ClaimAttribution::StatedByOwner,
-        "what the owner writes over REST is their own statement"
+        "REST writes default to owner statements"
     );
-    assert_eq!(
-        proposed_commitment.inbox_path.as_deref(),
-        Some("inbox/m2-benchmark.md")
-    );
+    assert_eq!(aram_g.fields.get("shoe_size"), Some(&json!(42)));
+    assert_eq!(aram_g.fields.get("dietary"), Some(&json!(["vegetarian"])));
 
-    let proposed_noise = owner
-        .write_inbox(&CliWriteInboxRequest {
-            attribution: Some(ClaimAttribution::AiInferred),
-            ..note(
-                "preference",
-                "Prefers Comic Sans everywhere",
-                "Hallucinated font preference.\n",
-            )
+    let aram_p = owner
+        .create_entry(&CliCreateEntryRequest {
+            aliases: vec!["Aram".to_owned()],
+            fields: BTreeMap::from([("phone".to_owned(), json!("+374-91-000222"))]),
+            ..create_request("person", "Aram Petrosyan", "Product designer.")
         })
         .await
         .unwrap();
 
-    // Unreviewed inbox items do not show up in search.
-    let before_review = owner
-        .search(&search("benchmark latency Comic Sans"))
+    match owner.resolve_entity("Aram", Some("person")).await.unwrap() {
+        CliResolveEntityResponse::Ambiguous { candidates } => {
+            let ids: BTreeSet<String> = candidates.into_iter().map(|c| c.entry_id).collect();
+            assert_eq!(
+                ids,
+                BTreeSet::from([aram_g.entry_id.clone(), aram_p.entry_id.clone()])
+            );
+        }
+        other => panic!("expected ambiguous resolution, got {other:?}"),
+    }
+
+    match owner
+        .resolve_entity("+374-91-000222", Some("person"))
+        .await
+        .unwrap()
+    {
+        CliResolveEntityResponse::Exact { entity } => {
+            assert_eq!(entity.entry_id, aram_p.entry_id);
+        }
+        other => panic!("expected exact match via match_key phone, got {other:?}"),
+    }
+
+    // 2. Temporal field history over REST (`entity_history?field=role&as_of=...`).
+    let promoted = owner
+        .update_entry(
+            &aram_g.entry_id,
+            &json!({
+                "fields": { "role": "Senior Engineer" },
+                "valid_from": "2026-06-01"
+            }),
+        )
         .await
         .unwrap();
-    assert!(before_review.hits.is_empty());
+    assert_eq!(promoted.fields.get("role"), Some(&json!("Senior Engineer")));
 
-    let inbox_listing = owner.list_inbox(CliPage::default()).await.unwrap();
-    assert_eq!(inbox_listing.items.len(), 2);
+    let in_2025 = owner
+        .entity_history(
+            &aram_g.entry_id,
+            Some("role"),
+            NaiveDate::from_ymd_opt(2025, 12, 1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(in_2025.records.len(), 1);
+    assert_eq!(in_2025.records[0].value, json!("Junior Engineer"));
 
-    let accepted = owner
-        .review_inbox(&CliReviewInboxRequest {
-            title: Some("Deliver verified M2 benchmark summary".to_owned()),
-            ..review(
-                proposed_commitment.inbox_path.as_deref().unwrap(),
-                CliReviewDecision::Accept,
-            )
+    let in_2026 = owner
+        .entity_history(
+            &aram_g.entry_id,
+            Some("role"),
+            NaiveDate::from_ymd_opt(2026, 7, 1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(in_2026.records.len(), 1);
+    assert_eq!(in_2026.records[0].value, json!("Senior Engineer"));
+
+    // 3. Atomic merge_entities rewrites links, bodies, aliases, and fields.
+    let duplicate_aram = owner
+        .create_entry(&CliCreateEntryRequest {
+            aliases: vec!["Aramchik".to_owned()],
+            fields: BTreeMap::from([("org".to_owned(), json!("Ephen Labs"))]),
+            ..create_request("person", "Aram G.", "Duplicate note for Aram.")
         })
         .await
         .unwrap();
-    assert_eq!(accepted.final_path, "entries/commitments/m2-benchmark.md");
-    assert_eq!(accepted.status, "active");
-    assert_eq!(accepted.reviewed_by, "owner");
 
-    let rejected = owner
-        .review_inbox(&review(
-            proposed_noise.inbox_path.as_deref().unwrap(),
-            CliReviewDecision::Reject,
+    let decision = owner
+        .create_entry(&create_request(
+            "decision",
+            "Hardware review owner",
+            &format!("Assign review to [[{}|Aram]].", duplicate_aram.entry_id),
         ))
         .await
         .unwrap();
-    assert!(rejected.final_path.starts_with("archive/inbox/"));
-    assert_eq!(rejected.status, "archived");
-    assert!(
-        owner
-            .list_inbox(CliPage::default())
-            .await
-            .unwrap()
-            .items
-            .is_empty()
-    );
 
-    // The promoted commitment keeps custom keys and links to Sam.
-    let active_entry = owner
-        .read_entry("entries/commitments/m2-benchmark.md")
+    let merged = owner
+        .merge_entities(&CliMergeEntitiesRequest {
+            source_id: duplicate_aram.entry_id.clone(),
+            target_id: aram_g.entry_id.clone(),
+            merged_body: None,
+        })
         .await
         .unwrap();
+    assert_eq!(merged.target_id, aram_g.entry_id);
+    assert_eq!(merged.links_rewritten, 1);
     assert_eq!(
-        active_entry.title.as_deref(),
-        Some("Deliver verified M2 benchmark summary")
+        merged.updated_entries,
+        std::slice::from_ref(&decision.entry_id)
     );
-    assert_eq!(active_entry.extra.get("x-priority"), Some(&json!("high")));
+    assert!(merged.target.aliases.contains(&"aram g.".to_owned()));
+    assert!(merged.target.aliases.contains(&"aramchik".to_owned()));
+    assert_eq!(merged.target.fields.get("org"), Some(&json!("Ephen Labs")));
 
-    let sam_entry = owner.read_entry("entries/people/sam.md").await.unwrap();
+    let archived_dup = owner.get_entry(&duplicate_aram.entry_id).await.unwrap();
+    assert_eq!(archived_dup.status, "archived");
+    assert_eq!(
+        archived_dup.merged_into.as_deref(),
+        Some(aram_g.entry_id.as_str())
+    );
+
+    let updated_decision = owner.get_entry(&decision.entry_id).await.unwrap();
     assert!(
-        sam_entry
-            .backlinks
-            .contains(&"entries/commitments/m2-benchmark.md".to_owned()),
-        "backlinks: {:?}",
-        sam_entry.backlinks
+        updated_decision
+            .body
+            .contains(&format!("[[{}|Aram]]", aram_g.entry_id)),
+        "body was not rewritten: {}",
+        updated_decision.body
     );
 
-    // Its due date went to a reminder (none here: this server has no
-    // reminders), not into the entry.
-    assert!(!active_entry.extra.contains_key("due"));
+    let refreshed_aram = owner.get_entry(&aram_g.entry_id).await.unwrap();
+    assert!(
+        refreshed_aram
+            .backlinks
+            .iter()
+            .any(|link| link.source_id == decision.entry_id)
+    );
 
-    // Delete the index and restart: it is rebuilt from git.
-    let before_wipe = owner.search(&search("benchmark latency")).await.unwrap();
-    assert_eq!(before_wipe.hits.len(), 1);
+    // 4. Search persists across a clean server restart against memory.turso.
+    let found = owner.search(&search("Hardware review")).await.unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].entry_id, decision.entry_id);
 
     drop(server.service);
-    fs::remove_file(&server.config.index_db_path).unwrap();
     let restarted = MnemosyneService::from_config(&server.config).await.unwrap();
-    let rebuilt = restarted
+    let restarted_hits = restarted
         .search(
             Some(OWNER_TOKEN),
             mnemosyne_server::api_types::SearchRequest {
-                query: "benchmark latency".to_owned(),
+                query: "Hardware review".to_owned(),
                 entry_types: Vec::new(),
-                include_inbox: false,
+                is_entity: None,
                 include_archived: false,
                 as_of_date: None,
                 limit: None,
@@ -346,8 +343,8 @@ async fn rest_inbox_review_promotion_and_disposable_index_end_to_end() {
         )
         .await
         .unwrap();
-    assert_eq!(rebuilt.hits.len(), 1);
-    assert_eq!(rebuilt.hits[0].path, "entries/commitments/m2-benchmark.md");
+    assert_eq!(restarted_hits.hits.len(), 1);
+    assert_eq!(restarted_hits.hits[0].entry_id.as_str(), decision.entry_id);
 }
 
 async fn mcp_rpc(http: &Client, base_url: &str, id: i64, method: &str, params: Value) -> Value {
@@ -432,15 +429,17 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
         tool_names,
         BTreeSet::from([
             "search",
-            "read",
+            "create_entry",
+            "get_entry",
             "update_entry",
             "delete_entry",
-            "remember",
+            "resolve_entity",
+            "merge_entities",
+            "entity_history",
             "ingest",
             "ingest_file",
             "transcribe",
             "converse",
-            "review_inbox",
             "graph",
             "ingest_jobs",
             "ingest_job",
@@ -461,60 +460,79 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
         ])
     );
 
-    // What an agent remembers is its inference unless it says otherwise.
-    let remembered = call_tool(
+    // MCP `create_entry` defaults attribution to `ai-inferred`.
+    let sam = call_tool(
         &http,
         base_url,
         3,
-        "remember",
+        "create_entry",
         json!({
-            "entry_type": "commitment",
-            "title": "Prepare NixOS module draft",
-            "body": "Follow up with [[entries/people/sam]] on Caddy loopback port.\n",
-            "sources": ["mcp:claude-code/turn-12"],
-            "due": "2027-01-08"
+            "entry_type": "person",
+            "title": "Sam Karapetyan",
+            "aliases": ["Sammy"],
+            "fields": { "role": "Staff Engineer" },
+            "valid_from": "2025-02-01"
         }),
     )
     .await;
-    assert_eq!(remembered["attribution"], "ai-inferred");
-    let inbox_path = remembered["inbox_path"].as_str().unwrap().to_owned();
+    assert_eq!(sam["attribution"], "ai-inferred");
+    let sam_id = sam["entry_id"].as_str().unwrap().to_owned();
 
-    let listed = call_tool(
+    let draft = call_tool(
         &http,
         base_url,
         4,
-        "review_inbox",
-        json!({ "action": "list" }),
+        "create_entry",
+        json!({
+            "entry_type": "decision",
+            "title": "Use Caddy loopback port",
+            "body": format!("Follow up with [[{sam_id}|Sam]] on Caddy."),
+            "sources": ["mcp:claude-code/turn-12"]
+        }),
     )
     .await;
-    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    let draft_id = draft["entry_id"].as_str().unwrap().to_owned();
 
-    let accepted = call_tool(
+    let resolved = call_tool(
         &http,
         base_url,
         5,
-        "review_inbox",
-        json!({ "action": "accept", "inbox_path": inbox_path }),
+        "resolve_entity",
+        json!({ "query": "Sammy", "entry_type": "person" }),
     )
     .await;
-    assert_eq!(accepted["status"], "active");
-    let promoted_path = accepted["final_path"].as_str().unwrap().to_owned();
+    assert_eq!(resolved["resolution"], "exact");
+    assert_eq!(resolved["entity"]["entry_id"], sam_id);
 
     let found = call_tool(
         &http,
         base_url,
         6,
         "search",
-        json!({ "query": "Caddy loopback NixOS" }),
+        json!({ "query": "Caddy loopback" }),
     )
     .await;
-    let hits = found["hits"].as_array().unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0]["path"], promoted_path);
+    assert_eq!(found["hits"][0]["entry_id"], draft_id);
 
-    let read = call_tool(&http, base_url, 7, "read", json!({ "path": promoted_path })).await;
-    assert_eq!(read["outgoing_links"], json!(["entries/people/sam"]));
-    assert_eq!(read["links"]["entries/people/sam"], "entries/people/sam.md");
+    let read = call_tool(
+        &http,
+        base_url,
+        7,
+        "get_entry",
+        json!({ "entry_id": draft_id }),
+    )
+    .await;
+    assert_eq!(read["outgoing_links"][0]["resolved_id"], sam_id);
+
+    let history = call_tool(
+        &http,
+        base_url,
+        8,
+        "entity_history",
+        json!({ "entry_id": sam_id, "field": "role", "as_of": "2025-06-01" }),
+    )
+    .await;
+    assert_eq!(history["records"][0]["value"], "Staff Engineer");
 
     let graph = call_tool(&http, base_url, 9, "graph", json!({})).await;
     let node_ids: Vec<&str> = graph["nodes"]
@@ -523,51 +541,28 @@ async fn mcp_over_http_exposes_every_tool_end_to_end() {
         .iter()
         .map(|node| node["id"].as_str().unwrap())
         .collect();
-    assert!(
-        node_ids.contains(&"entries/people/sam.md"),
-        "nodes: {node_ids:?}"
-    );
+    assert!(node_ids.contains(&sam_id.as_str()), "nodes: {node_ids:?}");
 
-    // Arguments of the old shape are refused, not ignored.
+    // Old-shape arguments (`space`) are refused with -32602.
     let with_space = mcp_rpc(
         &http,
         base_url,
         10,
         "tools/call",
-        json!({ "name": "read", "arguments": { "space": "home", "path": "entries/people/sam.md" } }),
+        json!({ "name": "get_entry", "arguments": { "space": "home", "entry_id": sam_id } }),
     )
     .await;
     assert_eq!(with_space["error"]["code"], -32602, "{with_space}");
 
-    // Entries are renamed and deleted through MCP too.
-    let moved = call_tool(
-        &http,
-        base_url,
-        11,
-        "update_entry",
-        json!({ "path": "entries/people/sam.md", "new_path": "entries/people/sam-lee.md", "title": "Sam Lee" }),
-    )
-    .await;
-    assert_eq!(moved["path"], "entries/people/sam-lee.md", "{moved}");
-    let read = call_tool(
-        &http,
-        base_url,
-        12,
-        "read",
-        json!({ "path": promoted_path }),
-    )
-    .await;
-    assert_eq!(read["outgoing_links"], json!(["entries/people/sam-lee"]));
+    // Hard-forget over MCP reports dangling incoming links.
     let deleted = call_tool(
         &http,
         base_url,
-        13,
+        11,
         "delete_entry",
-        json!({ "path": "entries/people/sam-lee.md" }),
+        json!({ "entry_id": sam_id, "hard": true }),
     )
     .await;
-    assert_eq!(
-        deleted["dangling_links_from"],
-        json!(["entries/commitments/existing.md", promoted_path])
-    );
+    assert_eq!(deleted["mode"], "hard_forgotten");
+    assert_eq!(deleted["dangling_links_from"], json!([draft_id]));
 }

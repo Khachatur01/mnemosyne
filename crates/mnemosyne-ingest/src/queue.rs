@@ -14,13 +14,39 @@ use crate::error::IngestError;
 use crate::pipeline::IngestReport;
 use crate::source::SourceFormat;
 
-const MIGRATIONS: &[(i64, &str)] = &[
-    (10, include_str!("../../../migrations/0010_ingest_jobs.sql")),
-    (
-        13,
-        include_str!("../../../migrations/0013_single_user_jobs.sql"),
-    ),
-];
+const SQL_0010_INGEST_JOBS: &str = r#"
+CREATE TABLE IF NOT EXISTS ingest_jobs (
+    job_id TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL,
+    submitted_by TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    job_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_queue
+    ON ingest_jobs (state, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_submitter
+    ON ingest_jobs (submitted_by, created_at);
+"#;
+
+const SQL_0013_SINGLE_USER_JOBS: &str = r#"
+DROP TABLE IF EXISTS ingest_jobs;
+
+CREATE TABLE ingest_jobs (
+    job_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    job_json TEXT NOT NULL
+);
+
+CREATE INDEX idx_ingest_jobs_queue ON ingest_jobs (state, created_at);
+
+CREATE INDEX idx_ingest_jobs_created ON ingest_jobs (created_at);
+"#;
+
+const MIGRATIONS: &[(i64, &str)] = &[(10, SQL_0010_INGEST_JOBS), (13, SQL_0013_SINGLE_USER_JOBS)];
 
 /// Where a job stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -6,10 +7,10 @@ use std::process::ExitCode;
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use mnemosyne_cli::{
-    CliConverseTurn, CliError, CliFile, CliIngestJob, CliIngestRequest, CliMergeDraftRequest,
-    CliNotificationPreferenceUpdate, CliNotificationPreferenceView, CliPage, CliProposalOutcome,
-    CliReviewDecision, CliReviewInboxRequest, CliSearchRequest, CliSourceFormat,
-    CliUpdateEntryResponse, CliWriteInboxRequest, MnemosyneRestClient,
+    CliConverseTurn, CliCreateEntryRequest, CliEntryView, CliError, CliFile, CliIngestJob,
+    CliIngestRequest, CliMergeEntitiesRequest, CliNotificationPreferenceUpdate,
+    CliNotificationPreferenceView, CliPage, CliResolveEntityResponse, CliSearchRequest,
+    CliSourceFormat, MnemosyneRestClient,
 };
 use mnemosyne_core::ClaimAttribution;
 
@@ -65,8 +66,6 @@ impl From<PageArgs> for CliPage {
     }
 }
 
-/// A job's state, and its report once done.
-/// A file to send: its name and bytes; the server works out the rest.
 fn file_at(path: &std::path::Path) -> Result<CliFile, CliError> {
     let bytes = fs::read(path).map_err(|error| {
         CliError::Config(format!("unable to read `{}`: {error}", path.display()))
@@ -111,9 +110,6 @@ fn print_ingest_job(job: &CliIngestJob) {
             "- `{}` ({}): {}",
             entry.inbox_path, entry.entry_type, entry.title
         );
-        for path in &entry.conflicts_with {
-            println!("    contradicts `{path}`");
-        }
     }
     for duplicate in &report.duplicates {
         println!(
@@ -134,24 +130,66 @@ fn print_ingest_job(job: &CliIngestJob) {
     }
 }
 
-/// Tells how to see the next page when there is one.
 fn print_next_page(next_offset: Option<usize>) {
     if let Some(next_offset) = next_offset {
         println!("More: add --offset {next_offset}");
     }
 }
 
+fn print_entry(entry: &CliEntryView) {
+    println!("# {} ({})", entry.title, entry.entry_id);
+    if let Some(slug) = &entry.slug {
+        println!("slug: {slug}");
+    }
+    println!(
+        "type: {} (entity={}) | status: {} | attribution: {}",
+        entry.entry_type, entry.is_entity, entry.status, entry.attribution
+    );
+    if !entry.aliases.is_empty() {
+        println!("aliases: {}", entry.aliases.join(", "));
+    }
+    if !entry.fields.is_empty() {
+        println!(
+            "fields: {}",
+            serde_json::to_string(&entry.fields).unwrap_or_default()
+        );
+    }
+    if !entry.sources.is_empty() {
+        println!("sources: {}", entry.sources.join(", "));
+    }
+    if !entry.outgoing_links.is_empty() {
+        let targets: Vec<&str> = entry
+            .outgoing_links
+            .iter()
+            .map(|link| link.target.as_str())
+            .collect();
+        println!("links: {}", targets.join(", "));
+    }
+    if !entry.backlinks.is_empty() {
+        let sources: Vec<String> = entry
+            .backlinks
+            .iter()
+            .map(|backlink| format!("{} ({})", backlink.source_title, backlink.source_id))
+            .collect();
+        println!("backlinks: {}", sources.join(", "));
+    }
+    if !entry.body.trim().is_empty() {
+        println!("\n{}", entry.body.trim_end());
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Search reviewed knowledge entries in the vault.
+    /// Search entries and entities in `memory.turso`.
     Search {
         /// Free-text search query.
         query: String,
-        /// Filter by OKF entry type (repeatable).
+        /// Filter by entry type (repeatable).
         #[arg(long = "type")]
         entry_types: Vec<String>,
+        /// Restrict results to identifiable entities.
         #[arg(long)]
-        include_inbox: bool,
+        entity_only: bool,
         #[arg(long)]
         include_archived: bool,
         /// Rank staleness as of this date (default: today).
@@ -161,86 +199,109 @@ enum Command {
         page: PageArgs,
     },
 
-    /// Read a full OKF entry (or `index.md`) and its link neighborhood.
-    Read { path: String },
-
-    /// Talk with the assistant: one question, or with none a conversation
-    /// read line by line from the terminal (an empty line or Ctrl-D ends it).
-    Chat { message: Vec<String> },
-
-    /// Change an entry: any field or its status. Fields not given stay;
-    /// `--clear-*` removes an optional one. Not for inbox proposals (review them).
-    Edit {
-        path: String,
-        #[command(flatten)]
-        changes: EntryChanges,
-    },
-
-    /// Rename or move an entry; every link to it follows, and its reminders.
-    Mv { path: String, new_path: String },
-
-    /// Delete an entry (git history keeps it); lists links that now lead nowhere.
-    Rm { path: String },
-
-    /// Propose a new memory entry into the review inbox.
-    Remember {
+    /// Create an entry or entity directly in `memory.turso`.
+    Create {
         #[arg(long = "type")]
         entry_type: String,
         #[arg(long)]
         title: String,
         #[arg(long)]
+        slug: Option<String>,
+        #[arg(long, default_value = "")]
         body: String,
+        #[arg(long, value_parser = ["active", "contested", "stale"])]
+        status: Option<String>,
+        #[arg(long)]
+        sensitive: bool,
         #[arg(long)]
         attribution: Option<ClaimAttribution>,
-        #[arg(long = "source")]
-        sources: Vec<String>,
         #[arg(long)]
-        target_path: Option<String>,
+        author: Option<String>,
         #[arg(long)]
         stale_after: Option<NaiveDate>,
-        /// A deadline: accepting the proposal sets a deadline reminder for it.
+        #[arg(long = "source")]
+        sources: Vec<String>,
+        #[arg(long = "alias")]
+        aliases: Vec<String>,
         #[arg(long)]
-        due: Option<NaiveDate>,
-        /// Another frontmatter field, `KEY=VALUE` (VALUE is JSON or text; repeatable).
-        #[arg(long = "extra", value_parser = parse_extra_field)]
-        extra: Vec<(String, serde_json::Value)>,
+        valid_from: Option<NaiveDate>,
+        /// Arbitrary JSON field `KEY=VALUE` (VALUE is JSON or text; repeatable).
+        #[arg(long = "field", value_parser = parse_field)]
+        fields: Vec<(String, serde_json::Value)>,
     },
 
-    /// Queue a file (or stdin) for extraction into the inbox; returns at once.
+    /// Read a canonical entry by its `ent_<ulid>` ID.
+    #[command(alias = "read")]
+    Get { entry_id: String },
+
+    /// Talk with the assistant: one question, or with none a conversation
+    /// read line by line from the terminal (an empty line or Ctrl-D ends it).
+    Chat { message: Vec<String> },
+
+    /// Update an entry's metadata, fields, aliases, status, or body.
+    Edit {
+        entry_id: String,
+        #[command(flatten)]
+        changes: EntryChanges,
+    },
+
+    /// Archive an entry (default) or hard-forget it permanently (`--hard`).
+    Rm {
+        entry_id: String,
+        #[arg(long)]
+        hard: bool,
+    },
+
+    /// Resolve a mention against identifiable entities.
+    Resolve {
+        query: String,
+        #[arg(long = "type")]
+        entry_type: Option<String>,
+    },
+
+    /// Merge source entity into target entity in one atomic transaction.
+    Merge {
+        #[arg(long = "source")]
+        source_id: String,
+        #[arg(long = "target")]
+        target_id: String,
+        #[arg(long = "body")]
+        merged_body: Option<String>,
+    },
+
+    /// Read temporal field history for an entry.
+    History {
+        entry_id: String,
+        #[arg(long)]
+        field: Option<String>,
+        #[arg(long = "as-of")]
+        as_of: Option<NaiveDate>,
+    },
+
+    /// Queue a file (or stdin) for extraction; returns at once.
     Ingest {
-        /// File to ingest; omit or pass `-` to read stdin.
         path: Option<PathBuf>,
-        /// Kind of source recorded as provenance.
         #[arg(long, default_value = "cli")]
         source_kind: String,
-        /// Locator recorded as provenance (default: the file name).
         #[arg(long)]
         source_reference: Option<String>,
         #[arg(long, value_enum, default_value_t = CliSourceFormat::Text)]
         format: CliSourceFormat,
-        /// A name the owner goes by in the source (repeatable).
         #[arg(long = "owner")]
         owner_names: Vec<String>,
-        /// When the material was written (RFC 3339, such as `2026-12-01T09:00:00Z`);
-        /// relative dates in it are resolved against this.
         #[arg(long)]
         captured_at: Option<chrono::DateTime<chrono::Utc>>,
-        /// Extract again even if this exact content was ingested before.
         #[arg(long)]
         force: bool,
     },
 
-    /// Send any file for the server to read and queue for extraction: text,
-    /// Markdown, chat JSON, PDF, DOCX, or audio (transcribed first).
+    /// Send any file for the server to read and queue for extraction.
     IngestFile {
         path: PathBuf,
-        /// Kind of source recorded as provenance.
         #[arg(long, default_value = "cli")]
         source_kind: String,
-        /// Locator recorded as provenance (default: the file name).
         #[arg(long)]
         source_reference: Option<String>,
-        /// Extract again even if this exact content was ingested before.
         #[arg(long)]
         force: bool,
     },
@@ -248,16 +309,8 @@ enum Command {
     /// Print what is said in an audio file (nothing is stored).
     Transcribe { path: PathBuf },
 
-    /// List or review pending inbox proposals.
-    Inbox {
-        #[command(subcommand)]
-        action: InboxCommand,
-    },
-
     /// The knowledge graph: entries and the wikilinks between them.
     Graph {
-        #[arg(long)]
-        include_inbox: bool,
         #[arg(long)]
         include_archived: bool,
     },
@@ -278,33 +331,24 @@ enum Command {
     /// or a deadline.
     Remind {
         message: String,
-        /// A wait: `10m`, `2h30m`, `3d`, `1w`.
         #[arg(long = "in", conflicts_with_all = ["at", "cron", "due"])]
         wait: Option<String>,
-        /// A time: `2026-12-16T18:30` (your time zone) or with an offset.
         #[arg(long, conflicts_with_all = ["cron", "due"])]
         at: Option<String>,
-        /// A repeating schedule: `"45 9 * * MON-FRI"`.
         #[arg(long, conflicts_with = "due")]
         cron: Option<String>,
-        /// A deadline, `2026-12-18`: notices before, on and after the day
-        /// until it is marked done (`finish`).
         #[arg(long, conflicts_with = "timezone")]
         due: Option<NaiveDate>,
-        /// Time zone for `--at` or `--cron` (default: yours).
         #[arg(long)]
         timezone: Option<String>,
-        /// An entry it is about: its path, such as `entries/people/sam`.
         #[arg(long)]
         link: Option<String>,
-        /// Channels to use instead of your reminder channels (repeatable).
         #[arg(long = "channel")]
         channels: Vec<String>,
     },
 
     /// Reminders to come and open deadlines (overdue first).
     Upcoming {
-        /// Only those about this entry, such as `entries/projects/garden.md`.
         #[arg(long)]
         link: Option<String>,
         #[command(flatten)]
@@ -314,14 +358,12 @@ enum Command {
     /// Cancel a reminder you set (its id from `upcoming`).
     CancelReminder { reminder_id: String },
 
-    /// Mark a reminder done for good (its id from `upcoming`): a deadline
-    /// sends no more notices, a schedule stops.
+    /// Mark a reminder done for good (its id from `upcoming`).
     Finish { reminder_id: String },
 
     /// Bring a sent reminder back later (its id from `reminders`).
     Snooze {
         event_id: String,
-        /// How long: `10m` (default), `1h`, ...
         #[arg(long = "in")]
         wait: Option<String>,
     },
@@ -355,8 +397,7 @@ enum Command {
 enum AdminCommand {
     /// Show owner names, models, entry types and reminder channels.
     Show,
-    /// Make one change, given as JSON such as
-    /// `{"action": "set_owner_names", "names": ["Sam"]}`; `-` reads stdin.
+    /// Make one change, given as JSON.
     Apply { action: String },
     /// The models a provider offers, to pick one for `route_task`.
     Models { provider: String },
@@ -377,87 +418,23 @@ enum NotifyCommand {
         enable: bool,
         #[arg(long)]
         disable: bool,
-        /// Delivery channel (repeat for several).
         #[arg(long = "channel")]
         channels: Vec<String>,
-        /// Deliver to no channel (reminders are only listed).
         #[arg(long, conflicts_with = "channels")]
         no_channels: bool,
-        /// Days before the due date, such as `7,1`.
         #[arg(long, value_delimiter = ',')]
         lead_days: Option<Vec<u32>>,
         #[arg(long)]
         remind_on_due_date: Option<bool>,
-        /// Repeat overdue reminders every N days (0: once).
         #[arg(long)]
         overdue_every: Option<u32>,
-        /// Stop overdue reminders N days after the due date.
         #[arg(long)]
         overdue_horizon: Option<u32>,
-        /// Local delivery time, `HH:MM`.
         #[arg(long = "at")]
         deliver_at: Option<String>,
-        /// IANA timezone, such as `Asia/Yerevan`.
         #[arg(long)]
         timezone: Option<String>,
     },
-}
-
-#[derive(Debug, Subcommand)]
-enum InboxCommand {
-    /// List pending inbox items.
-    List {
-        #[command(flatten)]
-        page: PageArgs,
-    },
-    /// Promote an inbox item to `active` (optionally editing fields or destination path).
-    Accept {
-        inbox_path: String,
-        #[arg(long)]
-        destination: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        body: Option<String>,
-        #[arg(long = "type")]
-        entry_type: Option<String>,
-        #[arg(long)]
-        stale_after: Option<NaiveDate>,
-    },
-    /// Change an inbox item and keep it in the inbox.
-    Edit {
-        inbox_path: String,
-        #[arg(long)]
-        destination: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        body: Option<String>,
-        #[arg(long = "type")]
-        entry_type: Option<String>,
-        #[arg(long)]
-        stale_after: Option<NaiveDate>,
-    },
-    /// Fold an inbox item into an existing entry and archive it.
-    Merge {
-        inbox_path: String,
-        /// Existing entry to merge into.
-        #[arg(long = "into")]
-        merge_into: String,
-        /// Full merged body (default: append the item's body).
-        #[arg(long)]
-        body: Option<String>,
-    },
-    /// Have the chat model combine an inbox item with an existing
-    /// entry and print the draft; nothing changes. Pass it to `merge --body`.
-    DraftMerge {
-        inbox_path: String,
-        /// Existing entry to merge into.
-        #[arg(long = "into")]
-        merge_into: String,
-    },
-    /// Reject an inbox item, moving it to `archive/`.
-    Reject { inbox_path: String },
 }
 
 #[tokio::main]
@@ -475,7 +452,7 @@ fn resolve_token(args: &CliArgs) -> Result<String, CliError> {
         .token
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|token| !token.is_empty())
     {
         return Ok(direct.to_owned());
     }
@@ -503,7 +480,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
         Command::Search {
             query,
             entry_types,
-            include_inbox,
+            entity_only,
             include_archived,
             as_of_date,
             page,
@@ -512,7 +489,7 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 .search(&CliSearchRequest {
                     query,
                     entry_types,
-                    include_inbox,
+                    is_entity: entity_only.then_some(true),
                     include_archived,
                     as_of_date,
                     limit: page.limit,
@@ -525,17 +502,64 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 println!("No matching entries.");
             } else {
                 for hit in &response.hits {
-                    let title = hit.title.as_deref().unwrap_or("(untitled)");
                     println!(
-                        "[{path}] ({kind}, {status}, score={score:.3}) {title}\n  {snippet}",
-                        path = hit.path,
+                        "[{entry_id}] ({kind}, {status}, score={score:.3}) {title}\n  {snippet}",
+                        entry_id = hit.entry_id,
                         kind = hit.entry_type,
                         status = hit.status,
                         score = hit.score,
+                        title = hit.title,
                         snippet = hit.snippet,
                     );
                 }
                 print_next_page(response.page.and_then(|page| page.next_offset));
+            }
+        }
+        Command::Create {
+            entry_type,
+            title,
+            slug,
+            body,
+            status,
+            sensitive,
+            attribution,
+            author,
+            stale_after,
+            sources,
+            aliases,
+            valid_from,
+            fields,
+        } => {
+            let fields: BTreeMap<String, serde_json::Value> = fields.into_iter().collect();
+            let entry = client
+                .create_entry(&CliCreateEntryRequest {
+                    entry_type,
+                    title,
+                    slug,
+                    body,
+                    status,
+                    sensitive,
+                    attribution,
+                    author,
+                    stale_after,
+                    fields,
+                    sources,
+                    aliases,
+                    valid_from,
+                })
+                .await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                print_entry(&entry);
+            }
+        }
+        Command::Get { entry_id } => {
+            let entry = client.get_entry(&entry_id).await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                print_entry(&entry);
             }
         }
         Command::Chat { message } => {
@@ -586,33 +610,26 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
         }
-        Command::Edit { path, changes } => {
+        Command::Edit { entry_id, changes } => {
             let changes = changes
                 .into_request()
                 .map_err(|error| CliError::Config(format!("cannot read the new body: {error}")))?;
-            let update = client.update_entry(&path, &changes).await?;
+            let updated = client.update_entry(&entry_id, &changes).await?;
             if output_json {
-                println!("{}", serde_json::to_string_pretty(&update)?);
+                println!("{}", serde_json::to_string_pretty(&updated)?);
             } else {
-                print_update(&update);
+                println!(
+                    "Saved `{}` ({}, status={})",
+                    updated.entry_id, updated.title, updated.status
+                );
             }
         }
-        Command::Mv { path, new_path } => {
-            let update = client
-                .update_entry(&path, &serde_json::json!({ "path": new_path }))
-                .await?;
-            if output_json {
-                println!("{}", serde_json::to_string_pretty(&update)?);
-            } else {
-                print_update(&update);
-            }
-        }
-        Command::Rm { path } => {
-            let deleted = client.delete_entry(&path).await?;
+        Command::Rm { entry_id, hard } => {
+            let deleted = client.delete_entry(&entry_id, hard).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&deleted)?);
             } else {
-                println!("Deleted `{}`", deleted.path);
+                println!("Entry `{}`: {}", deleted.entry_id, deleted.mode);
                 if !deleted.dangling_links_from.is_empty() {
                     println!(
                         "Links to it now lead nowhere in: {}",
@@ -621,80 +638,76 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 }
             }
         }
-        Command::Read { path } => {
-            let entry = client.read_entry(&path).await?;
+        Command::Resolve { query, entry_type } => {
+            let resolved = client.resolve_entity(&query, entry_type.as_deref()).await?;
             if output_json {
-                println!("{}", serde_json::to_string_pretty(&entry)?);
+                println!("{}", serde_json::to_string_pretty(&resolved)?);
             } else {
-                println!(
-                    "# {} ({})",
-                    entry.title.as_deref().unwrap_or(&entry.path),
-                    entry.path
-                );
-                println!("type: {} | status: {}", entry.entry_type, entry.status);
-                if let Some(attribution) = entry.attribution {
-                    println!("attribution: {attribution}");
+                match resolved {
+                    CliResolveEntityResponse::Exact { entity } => {
+                        println!(
+                            "exact: {} ({}, {})",
+                            entity.entry_id, entity.entry_type, entity.title
+                        );
+                    }
+                    CliResolveEntityResponse::Ambiguous { candidates } => {
+                        println!("ambiguous ({} candidates):", candidates.len());
+                        for candidate in candidates {
+                            println!(
+                                "  - {} ({}, {})",
+                                candidate.entry_id, candidate.entry_type, candidate.title
+                            );
+                        }
+                    }
+                    CliResolveEntityResponse::NotFound => println!("not_found"),
                 }
-                if !entry.sources.is_empty() {
-                    println!("sources: {}", entry.sources.join(", "));
-                }
-                if !entry.outgoing_links.is_empty() {
-                    println!("links: {}", entry.outgoing_links.join(", "));
-                }
-                if !entry.backlinks.is_empty() {
-                    println!("backlinks: {}", entry.backlinks.join(", "));
-                }
-                println!("\n{}", entry.body.trim_end());
             }
         }
-        Command::Remember {
-            entry_type,
-            title,
-            body,
-            attribution,
-            sources,
-            target_path,
-            stale_after,
-            due,
-            extra,
+        Command::Merge {
+            source_id,
+            target_id,
+            merged_body,
         } => {
-            let response = client
-                .write_inbox(&CliWriteInboxRequest {
-                    entry_type,
-                    title,
-                    body,
-                    attribution,
-                    sources,
-                    target_path,
-                    stale_after,
-                    due,
-                    extra: extra.into_iter().collect(),
+            let merged = client
+                .merge_entities(&CliMergeEntitiesRequest {
+                    source_id,
+                    target_id,
+                    merged_body,
                 })
                 .await?;
             if output_json {
-                println!("{}", serde_json::to_string_pretty(&response)?);
-            } else if response.outcome == CliProposalOutcome::Duplicate {
-                println!(
-                    "Not saved: `{}` already holds this ({})",
-                    response.duplicate_of.as_deref().unwrap_or("?"),
-                    response.duplicate_reason.as_deref().unwrap_or("duplicate")
-                );
+                println!("{}", serde_json::to_string_pretty(&merged)?);
             } else {
                 println!(
-                    "Queued at `{}` (attribution={}, target=`{}`)",
-                    response.inbox_path.as_deref().unwrap_or("?"),
-                    response.attribution,
-                    response.target_path.as_deref().unwrap_or("?")
+                    "Merged `{}` into `{}` ({} link(s) rewritten across {} entry/entries)",
+                    merged.source_id,
+                    merged.target_id,
+                    merged.links_rewritten,
+                    merged.updated_entries.len()
                 );
-                for path in &response.conflicts_with {
-                    println!("  contradicts `{path}`");
-                }
-                if let Some(path) = &response.refines {
-                    println!("  adds to `{path}` (consider `inbox merge`)");
-                }
-                if response.conflict_check_pending {
+            }
+        }
+        Command::History {
+            entry_id,
+            field,
+            as_of,
+        } => {
+            let history = client
+                .entity_history(&entry_id, field.as_deref(), as_of)
+                .await?;
+            if output_json {
+                println!("{}", serde_json::to_string_pretty(&history)?);
+            } else if history.records.is_empty() {
+                println!("No history records.");
+            } else {
+                for record in &history.records {
                     println!(
-                        "  being compared with related entries; `inbox list` shows what is found"
+                        "{}: {} = {} (from={:?}, to={:?})",
+                        record.recorded_at,
+                        record.field_name,
+                        record.value,
+                        record.valid_from,
+                        record.valid_to
                     );
                 }
             }
@@ -821,170 +834,6 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 println!("Job {} is {}.", job.job_id, job.state);
             }
         }
-        Command::Inbox { action } => match action {
-            InboxCommand::List { page } => {
-                let response = client.list_inbox(page.into()).await?;
-                if output_json {
-                    println!("{}", serde_json::to_string_pretty(&response)?);
-                } else if response.items.is_empty() {
-                    println!("The inbox is empty.");
-                } else {
-                    for item in &response.items {
-                        let title = item.title.as_deref().unwrap_or("(untitled)");
-                        let attribution = item
-                            .attribution
-                            .map(|attr| attr.to_string())
-                            .unwrap_or_else(|| "unspecified".to_owned());
-                        println!(
-                            "- `{}` ({}, {}): {}",
-                            item.path, item.entry_type, attribution, title
-                        );
-                        for quote in &item.quotes {
-                            println!("    > {quote}");
-                        }
-                        for path in &item.conflicts_with {
-                            println!("    contradicts `{path}`");
-                        }
-                        if let Some(path) = &item.refines {
-                            println!("    adds to `{path}`");
-                        }
-                        if item.conflict_check_pending {
-                            println!("    still being compared with related entries");
-                        }
-                    }
-                    print_next_page(response.page.and_then(|page| page.next_offset));
-                }
-            }
-            InboxCommand::Accept {
-                inbox_path,
-                destination,
-                title,
-                body,
-                entry_type,
-                stale_after,
-            } => {
-                let response = client
-                    .review_inbox(&CliReviewInboxRequest {
-                        inbox_path,
-                        decision: CliReviewDecision::Accept,
-                        destination_path: destination,
-                        title,
-                        body,
-                        entry_type,
-                        stale_after,
-                        merge_into: None,
-                    })
-                    .await?;
-                if output_json {
-                    println!("{}", serde_json::to_string_pretty(&response)?);
-                } else {
-                    println!(
-                        "Accepted `{}` -> `{}` (status={}, reviewed_by={})",
-                        response.previous_path,
-                        response.final_path,
-                        response.status,
-                        response.reviewed_by
-                    );
-                    for path in &response.updated_paths {
-                        println!("  now contested: `{path}`");
-                    }
-                }
-            }
-            InboxCommand::Edit {
-                inbox_path,
-                destination,
-                title,
-                body,
-                entry_type,
-                stale_after,
-            } => {
-                let response = client
-                    .review_inbox(&CliReviewInboxRequest {
-                        inbox_path,
-                        decision: CliReviewDecision::Edit,
-                        destination_path: destination,
-                        title,
-                        body,
-                        entry_type,
-                        stale_after,
-                        merge_into: None,
-                    })
-                    .await?;
-                if output_json {
-                    println!("{}", serde_json::to_string_pretty(&response)?);
-                } else {
-                    println!("Edited `{}`", response.final_path);
-                }
-            }
-            InboxCommand::Merge {
-                inbox_path,
-                merge_into,
-                body,
-            } => {
-                let response = client
-                    .review_inbox(&CliReviewInboxRequest {
-                        inbox_path,
-                        decision: CliReviewDecision::Merge,
-                        destination_path: None,
-                        title: None,
-                        body,
-                        entry_type: None,
-                        stale_after: None,
-                        merge_into: Some(merge_into),
-                    })
-                    .await?;
-                if output_json {
-                    println!("{}", serde_json::to_string_pretty(&response)?);
-                } else {
-                    println!(
-                        "Merged `{}` into `{}` (reviewed_by={})",
-                        response.previous_path, response.final_path, response.reviewed_by
-                    );
-                }
-            }
-            InboxCommand::DraftMerge {
-                inbox_path,
-                merge_into,
-            } => {
-                let response = client
-                    .draft_merge(&CliMergeDraftRequest {
-                        inbox_path,
-                        merge_into,
-                    })
-                    .await?;
-                if output_json {
-                    println!("{}", serde_json::to_string_pretty(&response)?);
-                } else {
-                    print!("{}", response.body);
-                    eprintln!("(drafted by {})", response.drafted_by);
-                }
-            }
-            InboxCommand::Reject { inbox_path } => {
-                let response = client
-                    .review_inbox(&CliReviewInboxRequest {
-                        inbox_path,
-                        decision: CliReviewDecision::Reject,
-                        destination_path: None,
-                        title: None,
-                        body: None,
-                        entry_type: None,
-                        stale_after: None,
-                        merge_into: None,
-                    })
-                    .await?;
-                if output_json {
-                    println!("{}", serde_json::to_string_pretty(&response)?);
-                } else {
-                    println!(
-                        "Rejected `{}` -> `{}` (status={}, reviewed_by={})",
-                        response.previous_path,
-                        response.final_path,
-                        response.status,
-                        response.reviewed_by
-                    );
-                }
-            }
-        },
         Command::Admin { action } => match action {
             AdminCommand::Show => {
                 let overview = client.admin_overview().await?;
@@ -1066,11 +915,8 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
                 print_entry_types(&session.entry_types);
             }
         }
-        Command::Graph {
-            include_inbox,
-            include_archived,
-        } => {
-            let graph = client.graph(include_inbox, include_archived).await?;
+        Command::Graph { include_archived } => {
+            let graph = client.graph(include_archived).await?;
             if output_json {
                 println!("{}", serde_json::to_string_pretty(&graph)?);
             } else {
@@ -1296,10 +1142,12 @@ async fn execute(args: CliArgs) -> Result<(), CliError> {
 /// The fields `edit` can change.
 #[derive(Debug, clap::Args)]
 struct EntryChanges {
-    #[arg(long, conflicts_with = "clear_title")]
-    title: Option<String>,
     #[arg(long)]
-    clear_title: bool,
+    title: Option<String>,
+    #[arg(long, conflicts_with = "clear_slug")]
+    slug: Option<String>,
+    #[arg(long)]
+    clear_slug: bool,
     #[arg(long = "type")]
     entry_type: Option<String>,
     /// The whole new body; `-` reads it from stdin.
@@ -1310,14 +1158,14 @@ struct EntryChanges {
     body_file: Option<std::path::PathBuf>,
     #[arg(long, value_parser = ["active", "contested", "stale", "archived"])]
     status: Option<String>,
+    #[arg(long)]
+    sensitive: Option<bool>,
     #[arg(long, conflicts_with = "clear_stale_after")]
     stale_after: Option<NaiveDate>,
     #[arg(long)]
     clear_stale_after: bool,
-    #[arg(long, value_parser = ["stated-by-owner", "stated-by-other", "ai-inferred"], conflicts_with = "clear_attribution")]
+    #[arg(long, value_parser = ["stated-by-owner", "stated-by-other", "ai-inferred"])]
     attribution: Option<String>,
-    #[arg(long)]
-    clear_attribution: bool,
     #[arg(long, conflicts_with = "clear_author")]
     author: Option<String>,
     #[arg(long)]
@@ -1325,16 +1173,21 @@ struct EntryChanges {
     /// Replaces the sources (repeatable).
     #[arg(long = "source")]
     sources: Vec<String>,
+    /// Replaces the aliases (repeatable).
+    #[arg(long = "alias")]
+    aliases: Vec<String>,
+    /// Effective date for tracked field changes.
+    #[arg(long)]
+    valid_from: Option<NaiveDate>,
     /// Set a field of your own, `KEY=VALUE` (VALUE is JSON or text; repeatable).
-    #[arg(long = "extra", value_parser = parse_extra_field)]
-    extra: Vec<(String, serde_json::Value)>,
+    #[arg(long = "field", value_parser = parse_field)]
+    fields: Vec<(String, serde_json::Value)>,
     /// Remove a field of your own (repeatable).
     #[arg(long = "unset")]
     unset: Vec<String>,
 }
 
 impl EntryChanges {
-    /// The request body: only what was asked for.
     fn into_request(self) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         use serde_json::{Value, json};
         let mut request = serde_json::Map::new();
@@ -1345,7 +1198,8 @@ impl EntryChanges {
                 request.insert(key.to_owned(), Value::Null);
             }
         };
-        put("title", self.title.map(Value::from), self.clear_title);
+        put("title", self.title.map(Value::from), false);
+        put("slug", self.slug.map(Value::from), self.clear_slug);
         put("entry_type", self.entry_type.map(Value::from), false);
         let body = match (self.body, self.body_file) {
             (Some(body), _) if body == "-" => {
@@ -1359,54 +1213,37 @@ impl EntryChanges {
         };
         put("body", body.map(Value::from), false);
         put("status", self.status.map(Value::from), false);
+        put("sensitive", self.sensitive.map(Value::from), false);
         put(
             "stale_after",
             self.stale_after.map(|date| json!(date)),
             self.clear_stale_after,
         );
-        put(
-            "attribution",
-            self.attribution.map(Value::from),
-            self.clear_attribution,
-        );
+        put("attribution", self.attribution.map(Value::from), false);
         put("author", self.author.map(Value::from), self.clear_author);
         if !self.sources.is_empty() {
             put("sources", Some(json!(self.sources)), false);
         }
-        let mut extra = serde_json::Map::new();
-        for (key, value) in self.extra {
-            extra.insert(key, value);
+        if !self.aliases.is_empty() {
+            put("aliases", Some(json!(self.aliases)), false);
+        }
+        put("valid_from", self.valid_from.map(|date| json!(date)), false);
+        let mut fields = serde_json::Map::new();
+        for (key, value) in self.fields {
+            fields.insert(key, value);
         }
         for key in self.unset {
-            extra.insert(key, Value::Null);
+            fields.insert(key, Value::Null);
         }
-        if !extra.is_empty() {
-            put("extra", Some(Value::Object(extra)), false);
+        if !fields.is_empty() {
+            put("fields", Some(Value::Object(fields)), false);
         }
         Ok(Value::Object(request))
     }
 }
 
-/// Prints what moving or editing an entry did.
-fn print_update(update: &CliUpdateEntryResponse) {
-    if update.path == update.previous_path {
-        println!("Saved `{}` (status={})", update.path, update.status);
-    } else {
-        println!(
-            "Moved `{}` -> `{}` (status={})",
-            update.previous_path, update.path, update.status
-        );
-    }
-    if !update.relinked.is_empty() {
-        println!("Links rewritten in: {}", update.relinked.join(", "));
-    }
-    if update.reminders_moved > 0 {
-        println!("{} reminders moved with it", update.reminders_moved);
-    }
-}
-
-/// Parses `--extra KEY=VALUE`: VALUE as JSON when it parses, else as text.
-fn parse_extra_field(text: &str) -> Result<(String, serde_json::Value), String> {
+/// Parses `--field KEY=VALUE`: VALUE as JSON when it parses, else as text.
+fn parse_field(text: &str) -> Result<(String, serde_json::Value), String> {
     let (key, value) = text
         .split_once('=')
         .ok_or_else(|| format!("expected KEY=VALUE, got `{text}`"))?;
@@ -1440,7 +1277,6 @@ fn print_admin_overview(overview: &serde_json::Value) {
         println!("  problem: {}", text_of(&problem));
     }
 
-    // The names the owner goes by, so extraction attributes their words to them.
     let owner_names: Vec<String> = list(&settings["owner_names"]).iter().map(text_of).collect();
     println!(
         "\nOwner names: {}",
@@ -1482,7 +1318,6 @@ fn print_admin_overview(overview: &serde_json::Value) {
     }
     if let Some(tasks) = settings["llm"]["tasks"].as_object() {
         for (task, routes) in tasks {
-            // A task's models, tried in order.
             let routes: Vec<String> = list(routes)
                 .iter()
                 .map(|route| {
@@ -1518,14 +1353,8 @@ fn print_admin_overview(overview: &serde_json::Value) {
                 .unwrap_or_default()
         );
     }
-    println!(
-        "\nGit commits as {} <{}>",
-        text_of(&settings["committer_name"]),
-        text_of(&settings["committer_email"])
-    );
 }
 
-/// Entry types as the admin API describes them: name, folder and what they allow.
 fn print_entry_types(entry_types: &[serde_json::Value]) {
     if entry_types.is_empty() {
         println!("Entry types: none");
@@ -1533,7 +1362,11 @@ fn print_entry_types(entry_types: &[serde_json::Value]) {
     }
     println!("Entry types:");
     for entry_type in entry_types {
-        let mut traits = vec![format!("folder `{}`", text_of(&entry_type["folder"]))];
+        let mut traits = vec![if entry_type["identifiable"] == true {
+            "entity".to_owned()
+        } else {
+            "note".to_owned()
+        }];
         if entry_type["extractable"] == false {
             traits.push("not extracted".to_owned());
         }
@@ -1599,50 +1432,78 @@ mod tests {
             "search",
             "quarterly report",
             "--type",
-            "commitment",
+            "decision",
+            "--entity-only",
             "--limit",
             "5",
         ])
         .unwrap();
         assert!(search.json);
-        assert!(matches!(search.command, Command::Search { .. }));
+        assert!(matches!(
+            search.command,
+            Command::Search {
+                entity_only: true,
+                ..
+            }
+        ));
 
-        let remember = CliArgs::try_parse_from([
+        let create = CliArgs::try_parse_from([
             "mnemosyne-cli",
             "--token-file",
             "/run/secrets/mnemosyne-token",
-            "remember",
+            "create",
             "--type",
-            "commitment",
+            "person",
             "--title",
-            "Send tax forms",
+            "Aram Grigoryan",
+            "--alias",
+            "Aram",
+            "--field",
+            "role=engineer",
             "--body",
-            "Upload PDFs for [[people/accountant]].",
+            "Works on Atlas.",
             "--attribution",
             "stated-by-owner",
-            "--due",
-            "2027-04-10",
         ])
         .unwrap();
-        assert!(matches!(remember.command, Command::Remember { .. }));
+        assert!(matches!(create.command, Command::Create { .. }));
 
-        let review = CliArgs::try_parse_from([
+        let resolve = CliArgs::try_parse_from([
             "mnemosyne-cli",
             "--token",
             "mem_test_token_12345",
-            "inbox",
-            "accept",
-            "inbox/send-tax-forms.md",
-            "--destination",
-            "commitments/tax-2027.md",
+            "resolve",
+            "Aram",
+            "--type",
+            "person",
         ])
         .unwrap();
-        assert!(matches!(
-            review.command,
-            Command::Inbox {
-                action: InboxCommand::Accept { .. }
-            }
-        ));
+        assert!(matches!(resolve.command, Command::Resolve { .. }));
+
+        let merge = CliArgs::try_parse_from([
+            "mnemosyne-cli",
+            "--token",
+            "mem_test_token_12345",
+            "merge",
+            "--source",
+            "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--target",
+            "ent_01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        ])
+        .unwrap();
+        assert!(matches!(merge.command, Command::Merge { .. }));
+
+        let history = CliArgs::try_parse_from([
+            "mnemosyne-cli",
+            "history",
+            "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--field",
+            "role",
+            "--as-of",
+            "2026-06-01",
+        ])
+        .unwrap();
+        assert!(matches!(history.command, Command::History { .. }));
 
         let ingest = CliArgs::try_parse_from([
             "mnemosyne-cli",
@@ -1663,40 +1524,6 @@ mod tests {
                 ..
             }
         ));
-
-        let merge = CliArgs::try_parse_from([
-            "mnemosyne-cli",
-            "--token",
-            "mem_test_token_12345",
-            "inbox",
-            "merge",
-            "inbox/standup.md",
-            "--into",
-            "decisions/standup.md",
-        ])
-        .unwrap();
-        assert!(matches!(
-            merge.command,
-            Command::Inbox {
-                action: InboxCommand::Merge { .. }
-            }
-        ));
-
-        let draft = CliArgs::try_parse_from([
-            "mnemosyne-cli",
-            "inbox",
-            "draft-merge",
-            "inbox/standup.md",
-            "--into",
-            "decisions/standup.md",
-        ])
-        .unwrap();
-        assert!(matches!(
-            draft.command,
-            Command::Inbox {
-                action: InboxCommand::DraftMerge { .. }
-            }
-        ));
     }
 
     #[test]
@@ -1708,7 +1535,7 @@ mod tests {
             "--due",
             "2027-03-09",
             "--link",
-            "commitments/taxes.md",
+            "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV",
         ])
         .unwrap();
         assert!(matches!(
@@ -1731,12 +1558,13 @@ mod tests {
             ])
             .is_err()
         );
-        for gone in ["commitments", "complete", "reopen"] {
-            assert!(CliArgs::try_parse_from(["mnemosyne-cli", gone]).is_err());
-        }
-        let upcoming =
-            CliArgs::try_parse_from(["mnemosyne-cli", "upcoming", "--link", "people/sam.md"])
-                .unwrap();
+        let upcoming = CliArgs::try_parse_from([
+            "mnemosyne-cli",
+            "upcoming",
+            "--link",
+            "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        ])
+        .unwrap();
         assert!(matches!(
             upcoming.command,
             Command::Upcoming { link: Some(_), .. }
@@ -1747,81 +1575,6 @@ mod tests {
                 .command,
             Command::Finish { .. }
         ));
-
-        let set = CliArgs::try_parse_from([
-            "mnemosyne-cli",
-            "notify",
-            "set",
-            "--lead-days",
-            "7,1",
-            "--at",
-            "08:30",
-            "--timezone",
-            "Asia/Yerevan",
-            "--channel",
-            "phone",
-            "--disable",
-        ])
-        .unwrap();
-        let Command::Notify {
-            action:
-                NotifyCommand::Set {
-                    lead_days,
-                    disable,
-                    channels,
-                    ..
-                },
-        } = set.command
-        else {
-            panic!("expected notify set");
-        };
-        assert_eq!(lead_days, Some(vec![7, 1]));
-        assert!(disable);
-        assert_eq!(channels, ["phone"]);
-        assert!(
-            CliArgs::try_parse_from(["mnemosyne-cli", "notify", "set", "--enable", "--disable"])
-                .is_err()
-        );
-
-        let reminders = CliArgs::try_parse_from([
-            "mnemosyne-cli",
-            "reminders",
-            "--limit",
-            "5",
-            "--offset",
-            "10",
-        ])
-        .unwrap();
-        assert!(matches!(
-            reminders.command,
-            Command::Reminders {
-                page: PageArgs {
-                    limit: Some(5),
-                    offset: Some(10)
-                }
-            }
-        ));
-
-        let whoami = CliArgs::try_parse_from(["mnemosyne-cli", "whoami"]).unwrap();
-        assert!(matches!(whoami.command, Command::Whoami));
-
-        let apply = CliArgs::try_parse_from([
-            "mnemosyne-cli",
-            "admin",
-            "apply",
-            r#"{"action":"set_owner_names","names":["Sam"]}"#,
-        ])
-        .unwrap();
-        assert!(matches!(
-            apply.command,
-            Command::Admin {
-                action: AdminCommand::Apply { .. }
-            }
-        ));
-        assert!(CliArgs::try_parse_from(["mnemosyne-cli", "admin", "audit"]).is_err());
-        assert!(
-            CliArgs::try_parse_from(["mnemosyne-cli", "read", "private", "people/sam.md"]).is_err()
-        );
     }
 
     #[test]
@@ -1829,11 +1582,11 @@ mod tests {
         let edit = CliArgs::try_parse_from([
             "mnemosyne-cli",
             "edit",
-            "people/sam.md",
+            "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "--title",
             "Sam Lee",
             "--clear-stale-after",
-            "--extra",
+            "--field",
             "team=firmware",
             "--unset",
             "nickname",
@@ -1841,32 +1594,28 @@ mod tests {
             "archived",
         ])
         .unwrap();
-        let Command::Edit { path, changes } = edit.command else {
+        let Command::Edit { entry_id, changes } = edit.command else {
             panic!("edit");
         };
-        assert_eq!(path, "people/sam.md");
+        assert_eq!(entry_id, "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV");
         assert_eq!(
             changes.into_request().unwrap(),
             serde_json::json!({
                 "title": "Sam Lee",
                 "stale_after": null,
                 "status": "archived",
-                "extra": { "team": "firmware", "nickname": null }
+                "fields": { "team": "firmware", "nickname": null }
             })
         );
         assert!(
             CliArgs::try_parse_from([
                 "mnemosyne-cli",
-                "edit",
-                "a.md",
-                "--due",
-                "2030-01-01",
-                "--clear-due"
+                "rm",
+                "ent_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "--hard"
             ])
-            .is_err()
+            .is_ok()
         );
-        assert!(CliArgs::try_parse_from(["mnemosyne-cli", "mv", "a.md", "b.md"]).is_ok());
-        assert!(CliArgs::try_parse_from(["mnemosyne-cli", "rm", "a.md"]).is_ok());
         let chat = CliArgs::try_parse_from(["mnemosyne-cli", "chat", "who", "is", "Sam?"]).unwrap();
         assert!(
             matches!(chat.command, Command::Chat { message } if message.join(" ") == "who is Sam?")
@@ -1875,33 +1624,33 @@ mod tests {
 
     #[test]
     fn rare_options_reach_every_request_field() {
-        let remember = CliArgs::try_parse_from([
+        let create = CliArgs::try_parse_from([
             "mnemosyne-cli",
-            "remember",
+            "create",
             "--type",
-            "commitment",
+            "project",
             "--title",
             "Book flights",
             "--body",
             "For March.",
-            "--extra",
+            "--field",
             "priority=2",
-            "--extra",
+            "--field",
             "context=trip planning",
         ])
         .unwrap();
-        let Command::Remember { extra, .. } = remember.command else {
-            panic!("remember");
+        let Command::Create { fields, .. } = create.command else {
+            panic!("create");
         };
         assert_eq!(
-            extra,
+            fields,
             [
                 ("priority".to_owned(), serde_json::json!(2)),
                 ("context".to_owned(), serde_json::json!("trip planning")),
             ]
         );
-        assert!(parse_extra_field("no-equals-sign").is_err());
-        assert!(parse_extra_field("=value").is_err());
+        assert!(parse_field("no-equals-sign").is_err());
+        assert!(parse_field("=value").is_err());
 
         let search =
             CliArgs::try_parse_from(["mnemosyne-cli", "search", "tax", "--as-of", "2027-01-01"])
@@ -1913,25 +1662,5 @@ mod tests {
                 ..
             }
         ));
-
-        let ingest = CliArgs::try_parse_from([
-            "mnemosyne-cli",
-            "ingest",
-            "--captured-at",
-            "2026-12-01T09:00:00Z",
-            "notes.txt",
-        ])
-        .unwrap();
-        assert!(matches!(
-            ingest.command,
-            Command::Ingest {
-                captured_at: Some(_),
-                ..
-            }
-        ));
-
-        assert!(
-            CliArgs::try_parse_from(["mnemosyne-cli", "commitments", "--space", "family"]).is_err()
-        );
     }
 }

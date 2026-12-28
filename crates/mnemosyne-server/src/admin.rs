@@ -13,9 +13,7 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 use mnemosyne_config::{Revision, SecretChange};
-use mnemosyne_core::{
-    ChannelName, EmailAddress, EntryType, EntryTypeName, HttpUrl, Line, ProviderName,
-};
+use mnemosyne_core::{ChannelName, EntryType, EntryTypeName, HttpUrl, Line, ProviderName};
 use mnemosyne_ingest::IngestSettings;
 use mnemosyne_llm::{
     AdapterDescriptor, AdapterId, LlmTask, ProviderConfig, ReasoningEffort, Requirement, TaskRoute,
@@ -430,10 +428,6 @@ pub enum AdminAction {
     SetReminderSchedule(ScheduleChange),
     SetIngestSettings {
         settings: IngestSettings,
-    },
-    SetCommitter {
-        name: Line,
-        email: EmailAddress,
     },
     /// The names the owner goes by, so extraction knows who "I" is.
     SetOwnerNames {
@@ -860,18 +854,6 @@ impl MnemosyneService {
                 Ok(config_outcome(summary, revision))
             }
 
-            AdminAction::SetCommitter { name, email } => {
-                let summary = format!("Commit to git as `{name} <{}>`", email.as_str());
-                let revision = self
-                    .reconfigure(actor_id, &summary, BTreeMap::new(), |settings| {
-                        settings.committer_name = name;
-                        settings.committer_email = email;
-                        Ok(())
-                    })
-                    .await?;
-                Ok(config_outcome(summary, revision))
-            }
-
             AdminAction::SetOwnerNames { names } => {
                 let names: Vec<String> = names.into_iter().map(String::from).collect();
                 let summary = if names.is_empty() {
@@ -1004,7 +986,6 @@ mod tests {
             json!({"action": "set_reminder_schedule", "tick_seconds": 0}),
             json!({"action": "set_ingest_settings", "settings": {"duplicate_similarity": 1.5}}),
             json!({"action": "set_ingest_settings", "settings": {"max_parts": 0}}),
-            json!({"action": "set_committer", "name": "Memory", "email": "not an email"}),
             json!({"action": "set_owner_names", "names": [""]}),
             json!({"action": "put_space", "space_id": "family"}),
             json!({"action": "issue_token", "principal_id": "anna", "all_spaces": true, "operations": ["read"]}),

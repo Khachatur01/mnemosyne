@@ -4,7 +4,6 @@ members = [
   "crates/mnemosyne-config",
   "crates/mnemosyne-okf",
   "crates/mnemosyne-store",
-  "crates/mnemosyne-index",
   "crates/mnemosyne-llm",
   "crates/mnemosyne-ingest",
   "crates/mnemosyne-notify",
@@ -29,7 +28,6 @@ axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-git2 = { version = "0.20", default-features = false }
 getrandom = "0.3"
 proptest = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
@@ -48,7 +46,6 @@ mnemosyne-core = { path = "crates/mnemosyne-core" }
 mnemosyne-config = { path = "crates/mnemosyne-config" }
 mnemosyne-okf = { path = "crates/mnemosyne-okf" }
 mnemosyne-store = { path = "crates/mnemosyne-store" }
-mnemosyne-index = { path = "crates/mnemosyne-index" }
 mnemosyne-llm = { path = "crates/mnemosyne-llm" }
 mnemosyne-ingest = { path = "crates/mnemosyne-ingest" }
 mnemosyne-notify = { path = "crates/mnemosyne-notify" }

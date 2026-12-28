@@ -11,21 +11,147 @@ use crate::model::{
 };
 use crate::planner::event_id;
 
+pub const SQL_0003_REMINDERS: &str = r#"
+CREATE TABLE IF NOT EXISTS notification_preferences (
+    principal_id TEXT PRIMARY KEY,
+    preference_json TEXT NOT NULL,
+    source TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reminder_events (
+    event_id TEXT PRIMARY KEY,
+    principal_id TEXT NOT NULL,
+    space_id TEXT NOT NULL,
+    entry_path TEXT NOT NULL,
+    event_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reminder_events_principal
+    ON reminder_events (principal_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_reminder_events_entry
+    ON reminder_events (space_id, entry_path);
+
+CREATE TABLE IF NOT EXISTS reminder_deliveries (
+    event_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    last_error TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (event_id, channel)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reminder_deliveries_state
+    ON reminder_deliveries (state, event_id);
+"#;
+
+pub const SQL_0007_LINK_CODES: &str = r#"
+CREATE TABLE IF NOT EXISTS link_codes (
+    code_hash TEXT PRIMARY KEY,
+    principal_id TEXT NOT NULL,
+    scope_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_link_codes_expires
+    ON link_codes (expires_at);
+"#;
+
+pub const SQL_0008_SET_REMINDERS: &str = r#"
+CREATE TABLE IF NOT EXISTS set_reminders (
+    reminder_id TEXT PRIMARY KEY,
+    principal_id TEXT NOT NULL,
+    reminder_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    next_fire_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_set_reminders_next
+    ON set_reminders (state, next_fire_at);
+
+CREATE INDEX IF NOT EXISTS idx_set_reminders_principal
+    ON set_reminders (principal_id, state);
+"#;
+
+const SQL_0014_SINGLE_USER_REMINDERS: &str = r#"
+CREATE TABLE owner_preference (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    preference_json TEXT NOT NULL,
+    source TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+INSERT INTO owner_preference (id, preference_json, source, updated_at)
+    SELECT 1, preference_json, source, updated_at FROM notification_preferences
+    ORDER BY source = 'user' DESC, updated_at DESC
+    LIMIT 1;
+
+DROP TABLE notification_preferences;
+
+CREATE TABLE reminder_events_v14 (
+    event_id TEXT PRIMARY KEY,
+    entry_path TEXT NOT NULL,
+    event_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+INSERT INTO reminder_events_v14 (event_id, entry_path, event_json, created_at)
+    SELECT event_id, entry_path, event_json, created_at FROM reminder_events;
+
+DROP TABLE reminder_events;
+
+ALTER TABLE reminder_events_v14 RENAME TO reminder_events;
+
+CREATE INDEX idx_reminder_events_created ON reminder_events (created_at);
+
+CREATE INDEX idx_reminder_events_entry ON reminder_events (entry_path);
+
+CREATE TABLE set_reminders_v14 (
+    reminder_id TEXT PRIMARY KEY,
+    reminder_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    next_fire_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+INSERT INTO set_reminders_v14 (reminder_id, reminder_json, state, next_fire_at, created_at)
+    SELECT reminder_id, reminder_json, state, next_fire_at, created_at FROM set_reminders;
+
+DROP TABLE set_reminders;
+
+ALTER TABLE set_reminders_v14 RENAME TO set_reminders;
+
+CREATE INDEX idx_set_reminders_next ON set_reminders (state, next_fire_at);
+
+DROP TABLE link_codes;
+
+CREATE TABLE link_codes (
+    code_hash TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+);
+
+CREATE INDEX idx_link_codes_expires ON link_codes (expires_at);
+"#;
+
+const SQL_0016_NO_LINK_CODES: &str = r#"
+DROP INDEX IF EXISTS idx_link_codes_expires;
+DROP TABLE IF EXISTS link_codes;
+"#;
+
 const MIGRATIONS: &[(i64, &str)] = &[
-    (3, include_str!("../../../migrations/0003_reminders.sql")),
-    (7, include_str!("../../../migrations/0007_link_codes.sql")),
-    (
-        8,
-        include_str!("../../../migrations/0008_set_reminders.sql"),
-    ),
-    (
-        SINGLE_USER_VERSION,
-        include_str!("../../../migrations/0014_single_user_reminders.sql"),
-    ),
-    (
-        16,
-        include_str!("../../../migrations/0016_no_link_codes.sql"),
-    ),
+    (3, SQL_0003_REMINDERS),
+    (7, SQL_0007_LINK_CODES),
+    (8, SQL_0008_SET_REMINDERS),
+    (SINGLE_USER_VERSION, SQL_0014_SINGLE_USER_REMINDERS),
+    (16, SQL_0016_NO_LINK_CODES),
 ];
 
 /// The migration after which records name no recipient or space.

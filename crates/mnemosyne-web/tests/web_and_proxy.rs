@@ -23,13 +23,10 @@ async fn serve(router: axum::Router) -> String {
 async fn start_server(root: &std::path::Path) -> String {
     let config = ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
-        index_db_path: root.join("state/index.turso"),
-        vault_path: Some(root.join("vault")),
+        memory_db_path: root.join("state/memory.turso"),
         raw_archive_path: None,
         owner_token: Some(OWNER_TOKEN.to_owned()),
         owner_names: Vec::new(),
-        committer_name: "memory-test".to_owned(),
-        committer_email: "memory-test@localhost".to_owned(),
         llm: Default::default(),
         ingest: Default::default(),
         notify: Default::default(),
@@ -114,37 +111,25 @@ async fn serves_the_app_and_passes_api_calls_through() {
     let error: Value = anonymous.json().await.unwrap();
     assert!(error["code"].is_string());
 
-    // Writes, query strings and nested entry paths pass through unchanged.
-    let proposal = client
-        .post(format!("{web_url}/api/v1/inbox"))
+    // Writes, query strings, and entry reads pass through unchanged.
+    let created = client
+        .post(format!("{web_url}/api/v1/entries"))
         .bearer_auth(OWNER_TOKEN)
         .json(&json!({
-            "entry_type": "commitment",
+            "entry_type": "decision",
             "title": "Renew passport",
             "body": "Before the March trip.",
-            "due": "2027-02-01"
+            "fields": { "destination": "Paris" }
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(proposal.status(), StatusCode::CREATED);
-    let proposal: Value = proposal.json().await.unwrap();
-    let inbox_path = proposal["inbox_path"].as_str().unwrap().to_owned();
-
-    let inbox: Value = client
-        .get(format!("{web_url}/api/v1/inbox?limit=5"))
-        .bearer_auth(OWNER_TOKEN)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(inbox["items"][0]["title"], "Renew passport");
-    assert_eq!(inbox["items"][0]["due"], "2027-02-01");
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await.unwrap();
+    let entry_id = created["entry_id"].as_str().unwrap().to_owned();
 
     let entry: Value = client
-        .get(format!("{web_url}/api/v1/entries/{inbox_path}"))
+        .get(format!("{web_url}/api/v1/entries/{entry_id}"))
         .bearer_auth(OWNER_TOKEN)
         .send()
         .await
@@ -152,7 +137,8 @@ async fn serves_the_app_and_passes_api_calls_through() {
         .json()
         .await
         .unwrap();
-    assert_eq!(entry["status"], "inbox");
+    assert_eq!(entry["status"], "active");
+    assert_eq!(entry["fields"]["destination"], "Paris");
 
     let health = client
         .get(format!("{web_url}/api/healthz"))
@@ -191,7 +177,7 @@ async fn refuses_other_paths_methods_and_large_bodies() {
     assert_eq!(other_method.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     let too_large = client
-        .post(format!("{web_url}/api/v1/inbox"))
+        .post(format!("{web_url}/api/v1/entries"))
         .bearer_auth(OWNER_TOKEN)
         .header(header::CONTENT_TYPE, "application/json")
         .body(vec![b' '; 128 * 1024])

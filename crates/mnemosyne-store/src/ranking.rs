@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
 
-use crate::error::IndexError;
+use crate::error::StoreError;
 
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
@@ -75,10 +75,10 @@ pub fn encode_vector_le(vector: &[f32]) -> Vec<u8> {
     bytes
 }
 
-pub fn decode_vector_le(bytes: &[u8]) -> Result<Vec<f32>, IndexError> {
+pub fn decode_vector_le(bytes: &[u8]) -> Result<Vec<f32>, StoreError> {
     let (chunks, remainder) = bytes.as_chunks::<4>();
     if !remainder.is_empty() {
-        return Err(IndexError::CorruptVectorBlob(bytes.len()));
+        return Err(StoreError::CorruptVectorBlob(bytes.len()));
     }
     Ok(chunks.iter().copied().map(f32::from_le_bytes).collect())
 }
@@ -88,7 +88,6 @@ pub fn lifecycle_multiplier(status: &str) -> f64 {
         "active" | "stable" => 1.00,
         "contested" => 0.80,
         "stale" => 0.60,
-        "inbox" => 0.50,
         "archived" => 0.25,
         _ => 0.85,
     }

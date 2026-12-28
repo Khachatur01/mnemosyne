@@ -1,23 +1,51 @@
 use std::io;
 
+use mnemosyne_core::{CheckedValueError, LifecycleError};
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("`{0}` is not a valid entry path: {1}")]
-    InvalidPath(String, &'static str),
-    #[error("`{0}` is not a valid raw content id")]
-    InvalidRawContentId(String),
-    #[error("no entry at `{0}`")]
-    NotFound(String),
-    #[error("no raw archive item `{0}`")]
-    RawNotFound(String),
-    #[error("an entry already exists at `{0}`")]
-    AlreadyExists(String),
+    #[error("turso error: {0}")]
+    Turso(#[from] turso::Error),
+
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
-    #[error("git error: {0}")]
-    Git(#[from] git2::Error),
+
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+
     #[error(transparent)]
     Okf(#[from] mnemosyne_okf::OkfError),
+
+    #[error(transparent)]
+    Core(#[from] CheckedValueError),
+
+    #[error(transparent)]
+    Lifecycle(#[from] LifecycleError),
+
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    #[error("already exists: {0}")]
+    AlreadyExists(String),
+
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
+    #[error("`{0}` is not a valid raw content id")]
+    InvalidRawContentId(String),
+
+    #[error("no raw archive item `{0}`")]
+    RawNotFound(String),
+
+    #[error("corrupt vector blob byte length: {0}")]
+    CorruptVectorBlob(usize),
+
+    #[error("embedding error: {0}")]
+    Embedding(String),
+
+    #[error("random generator error: {0}")]
+    Random(String),
 }

@@ -22,7 +22,9 @@ pub use pipeline::{
     CheckedRelation, ConflictCheck, DuplicateEntry, DuplicateReason, IngestOptions, IngestPipeline,
     IngestReport, IngestSettings, Progress, ProposalBatchReport, ProposedEntry, RejectedItem,
 };
-pub use proposal::{Proposal, content_hash, document_content_hash};
+pub use proposal::{
+    ExtractionProvenance, Proposal, content_hash, document_content_hash, proposal_from_extracted,
+};
 pub use queue::{IngestJob, JobState, TursoJobQueue};
 pub use secrets::find_secret;
 pub use source::{Connector, IngestFuture, SourceFormat, SourceInput};

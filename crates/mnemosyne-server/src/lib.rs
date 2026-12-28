@@ -13,7 +13,6 @@ pub mod paging;
 #[cfg(test)]
 mod parity;
 pub mod rest;
-mod restructure;
 pub mod scheduler;
 pub mod service;
 pub mod settings;
@@ -29,8 +28,7 @@ pub use paging::{PageInfo, PageOffset, PageSize};
 pub use scheduler::run_reminder_scheduler;
 pub use service::{
     FileUpload, IngestFileParams, IngestFileResponse, MAX_FILE_BYTES, MnemosyneService,
-    ReminderTickReport, ServiceOptions, TranscribeParams, TranscribeResponse, run_conflict_checker,
-    run_ingest_worker,
+    ReminderTickReport, ServiceOptions, TranscribeParams, TranscribeResponse, run_ingest_worker,
 };
 pub use settings::{ReminderSettings, ServiceSettings, StatePaths};
 

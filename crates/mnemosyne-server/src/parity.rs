@@ -8,13 +8,14 @@ const REST_TO_MCP: &[(&str, &[&str])] = &[
     ("/v1/session", &["whoami"]),
     ("/v1/converse", &["converse"]),
     ("/v1/search", &["search"]),
+    ("/v1/entries", &["create_entry"]),
     (
-        "/v1/entries/{*entry_path}",
-        &["read", "update_entry", "delete_entry"],
+        "/v1/entries/{entry_id}",
+        &["get_entry", "update_entry", "delete_entry"],
     ),
-    ("/v1/inbox", &["review_inbox", "remember"]),
-    ("/v1/inbox/review", &["review_inbox"]),
-    ("/v1/inbox/merge-draft", &["review_inbox"]),
+    ("/v1/entities/resolve", &["resolve_entity"]),
+    ("/v1/entities/merge", &["merge_entities"]),
+    ("/v1/entities/{entry_id}/history", &["entity_history"]),
     ("/v1/ingest", &["ingest"]),
     ("/v1/ingest/file", &["ingest_file"]),
     ("/v1/transcribe", &["transcribe"]),
@@ -52,7 +53,6 @@ mod tests {
 
     use super::{REST_ONLY, REST_TO_MCP};
 
-    /// Route paths registered in `rest.rs`, read from its source.
     fn rest_paths() -> BTreeSet<String> {
         let source = include_str!("rest.rs");
         let routes = source

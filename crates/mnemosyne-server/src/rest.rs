@@ -6,8 +6,8 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use mnemosyne_core::ProviderName;
-use mnemosyne_store::EntryPath;
+use mnemosyne_core::{EntryId, ProviderName};
+use mnemosyne_store::ResolveEntityOutcome;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
@@ -15,20 +15,18 @@ use crate::admin::{
     AdminAction, AdminOutcome, AdminOverview, HistoryPage, HistoryQueryParams, ProviderModels,
 };
 use crate::api_types::{
-    ConverseRequest, ConverseResponse, DeleteEntryResponse, EntryView, IngestJobView,
-    IngestJobsQuery, IngestJobsResponse, IngestRequest, ListInboxResponse, ListRemindersResponse,
-    MergeDraftRequest, MergeDraftResponse, NotificationPreferenceUpdate,
-    NotificationPreferenceView, PageQuery, ProposalOutcome, RemindersQueryParams,
-    ReviewInboxRequest, ReviewInboxResponse, SearchRequest, SearchResponse, SessionView,
+    ConverseRequest, ConverseResponse, CreateEntryRequest, DeleteEntryQuery, DeleteEntryResponse,
+    EntityHistoryQuery, EntityHistoryResponse, EntryView, IngestJobView, IngestJobsQuery,
+    IngestJobsResponse, IngestRequest, ListRemindersResponse, MergeEntitiesRequest,
+    MergeEntitiesResponse, NotificationPreferenceUpdate, NotificationPreferenceView,
+    RemindersQueryParams, ResolveEntityQuery, SearchRequest, SearchResponse, SessionView,
     SetReminderRequest, SetReminderView, SnoozeRequest, UpcomingQuery, UpcomingRemindersResponse,
-    UpdateEntryRequest, UpdateEntryResponse, WriteInboxRequest, WriteInboxResponse,
+    UpdateEntryRequest,
 };
 use crate::error::ServerError;
 use crate::graph::{GraphOptions, GraphView};
 use crate::service::MnemosyneService;
 
-/// A JSON body; malformed or invalid bodies are a 400 in the API's own error
-/// shape, naming the field and the rule it broke.
 pub(crate) struct ApiJson<T>(pub T);
 
 impl<State, T> FromRequest<State> for ApiJson<T>
@@ -48,7 +46,6 @@ where
     }
 }
 
-/// Query parameters, refused like [`ApiJson`] bodies.
 pub(crate) struct ApiQuery<T>(pub T);
 
 impl<State, T> FromRequestParts<State> for ApiQuery<T>
@@ -73,8 +70,6 @@ pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     if raw_header.len() >= 7 && raw_header[..7].eq_ignore_ascii_case("bearer ") {
         Some(raw_header[7..].trim())
     } else {
-        // Non-Bearer scheme: pass a marker that never matches, so
-        // authentication fails closed.
         Some("!")
     }
 }
@@ -85,15 +80,19 @@ pub fn rest_routes() -> Router<Arc<MnemosyneService>> {
         .route("/v1/session", get(handle_session))
         .route("/v1/converse", post(handle_converse))
         .route("/v1/search", post(handle_search))
+        .route("/v1/entries", post(handle_create_entry))
         .route(
-            "/v1/entries/{*entry_path}",
-            get(handle_read_entry)
+            "/v1/entries/{entry_id}",
+            get(handle_get_entry)
                 .patch(handle_update_entry)
                 .delete(handle_delete_entry),
         )
-        .route("/v1/inbox", get(handle_list_inbox).post(handle_write_inbox))
-        .route("/v1/inbox/review", post(handle_review_inbox))
-        .route("/v1/inbox/merge-draft", post(handle_draft_merge))
+        .route("/v1/entities/resolve", get(handle_resolve_entity))
+        .route("/v1/entities/merge", post(handle_merge_entities))
+        .route(
+            "/v1/entities/{entry_id}/history",
+            get(handle_entity_history),
+        )
         .route("/v1/ingest", post(handle_ingest))
         .route(
             "/v1/ingest/file",
@@ -159,7 +158,7 @@ async fn handle_session(
 async fn handle_converse(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
-    Json(request): Json<ConverseRequest>,
+    ApiJson(request): ApiJson<ConverseRequest>,
 ) -> Result<Json<ConverseResponse>, ServerError> {
     let token = extract_bearer_token(&headers);
     Ok(Json(service.converse(token, request).await?))
@@ -175,50 +174,75 @@ async fn handle_search(
     Ok(Json(response))
 }
 
-async fn handle_read_entry(
+async fn handle_create_entry(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
-    Path(entry_path): Path<String>,
+    ApiJson(request): ApiJson<CreateEntryRequest>,
+) -> Result<(StatusCode, Json<EntryView>), ServerError> {
+    let token = extract_bearer_token(&headers);
+    let view = service.create_entry(token, request).await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn handle_get_entry(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_entry_id): Path<String>,
 ) -> Result<Json<EntryView>, ServerError> {
     let token = extract_bearer_token(&headers);
-    let trimmed_path = entry_path.trim_start_matches('/');
-    let entry = service.read_entry(token, trimmed_path).await?;
-    Ok(Json(entry))
+    let entry_id = EntryId::new(&raw_entry_id)?;
+    Ok(Json(service.get_entry(token, &entry_id).await?))
 }
 
 async fn handle_update_entry(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
-    Path(entry_path): Path<String>,
+    Path(raw_entry_id): Path<String>,
     ApiJson(request): ApiJson<UpdateEntryRequest>,
-) -> Result<Json<UpdateEntryResponse>, ServerError> {
+) -> Result<Json<EntryView>, ServerError> {
     let token = extract_bearer_token(&headers);
-    let path = EntryPath::new(entry_path.trim_start_matches('/'))?;
-    Ok(Json(service.update_entry(token, path, request).await?))
+    let entry_id = EntryId::new(&raw_entry_id)?;
+    Ok(Json(service.update_entry(token, &entry_id, request).await?))
 }
 
 async fn handle_delete_entry(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
-    Path(entry_path): Path<String>,
+    Path(raw_entry_id): Path<String>,
+    ApiQuery(query): ApiQuery<DeleteEntryQuery>,
 ) -> Result<Json<DeleteEntryResponse>, ServerError> {
     let token = extract_bearer_token(&headers);
-    let path = EntryPath::new(entry_path.trim_start_matches('/'))?;
-    Ok(Json(service.delete_entry(token, path).await?))
+    let entry_id = EntryId::new(&raw_entry_id)?;
+    Ok(Json(service.delete_entry(token, &entry_id, query).await?))
 }
 
-async fn handle_write_inbox(
+async fn handle_resolve_entity(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
-    ApiJson(request): ApiJson<WriteInboxRequest>,
-) -> Result<(StatusCode, Json<WriteInboxResponse>), ServerError> {
+    ApiQuery(query): ApiQuery<ResolveEntityQuery>,
+) -> Result<Json<ResolveEntityOutcome>, ServerError> {
     let token = extract_bearer_token(&headers);
-    let response = service.write_inbox(token, request).await?;
-    let status = match response.outcome {
-        ProposalOutcome::Proposed => StatusCode::CREATED,
-        ProposalOutcome::Duplicate => StatusCode::OK,
-    };
-    Ok((status, Json(response)))
+    Ok(Json(service.resolve_entity(token, query).await?))
+}
+
+async fn handle_merge_entities(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<MergeEntitiesRequest>,
+) -> Result<Json<MergeEntitiesResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    Ok(Json(service.merge_entities(token, request).await?))
+}
+
+async fn handle_entity_history(
+    State(service): State<Arc<MnemosyneService>>,
+    headers: HeaderMap,
+    Path(raw_entry_id): Path<String>,
+    ApiQuery(query): ApiQuery<EntityHistoryQuery>,
+) -> Result<Json<EntityHistoryResponse>, ServerError> {
+    let token = extract_bearer_token(&headers);
+    let entry_id = EntryId::new(&raw_entry_id)?;
+    Ok(Json(service.entity_history(token, &entry_id, query).await?))
 }
 
 async fn handle_ingest(
@@ -231,7 +255,6 @@ async fn handle_ingest(
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
-/// The body's media type, unless it says nothing.
 fn media_type_of(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::CONTENT_TYPE)
@@ -240,7 +263,6 @@ fn media_type_of(headers: &HeaderMap) -> Option<String> {
         .filter(|media_type| media_type != "application/octet-stream")
 }
 
-/// Any file as the body; the query says its name and where it came from.
 async fn handle_ingest_file(
     State(service): State<Arc<MnemosyneService>>,
     headers: HeaderMap,
@@ -297,36 +319,6 @@ async fn handle_cancel_ingest_job(
 ) -> Result<Json<IngestJobView>, ServerError> {
     let token = extract_bearer_token(&headers);
     Ok(Json(service.cancel_ingest_job(token, &job_id).await?))
-}
-
-async fn handle_list_inbox(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-    ApiQuery(page): ApiQuery<PageQuery>,
-) -> Result<Json<ListInboxResponse>, ServerError> {
-    let token = extract_bearer_token(&headers);
-    let response = service.list_inbox(token, page).await?;
-    Ok(Json(response))
-}
-
-async fn handle_review_inbox(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-    ApiJson(request): ApiJson<ReviewInboxRequest>,
-) -> Result<Json<ReviewInboxResponse>, ServerError> {
-    let token = extract_bearer_token(&headers);
-    let response = service.review_inbox(token, request).await?;
-    Ok(Json(response))
-}
-
-async fn handle_draft_merge(
-    State(service): State<Arc<MnemosyneService>>,
-    headers: HeaderMap,
-    ApiJson(request): ApiJson<MergeDraftRequest>,
-) -> Result<Json<MergeDraftResponse>, ServerError> {
-    let token = extract_bearer_token(&headers);
-    let response = service.draft_merge(token, request).await?;
-    Ok(Json(response))
 }
 
 async fn handle_graph(
@@ -403,7 +395,6 @@ async fn handle_snooze_reminder(
     body: Bytes,
 ) -> Result<Json<SetReminderView>, ServerError> {
     let token = extract_bearer_token(&headers);
-    // The body is optional: no body snoozes for the default wait.
     let request: SnoozeRequest = if body.iter().all(u8::is_ascii_whitespace) {
         SnoozeRequest::default()
     } else {

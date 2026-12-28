@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
-use mnemosyne_core::{ChannelName, ClaimAttribution, EntryType, EntryTypeName, Line, Text};
-use mnemosyne_ingest::{DuplicateReason, IngestReport, SourceFormat};
+use mnemosyne_core::{
+    ChannelName, ClaimAttribution, EntityAlias, EntryId, EntrySlug, EntryType, EntryTypeName,
+    FieldName, LifecycleStatus, Line, Text,
+};
+use mnemosyne_ingest::{IngestReport, SourceFormat};
 use mnemosyne_notify::{
     CronSchedule, DeliveryTime, LeadDays, NotificationPreference, ReminderRecord,
 };
-use mnemosyne_store::EntryPath;
+use mnemosyne_store::{BacklinkView, EntryLinkView, EntryRecord, FieldHistoryRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -21,6 +24,9 @@ pub struct ErrorResponse {
 /// The page size of lists whose request does not name one; search uses its own.
 pub const DEFAULT_PAGE_SIZE: usize = 50;
 
+// ---------------------------------------------------------------------------
+// Search
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchRequest {
@@ -28,7 +34,7 @@ pub struct SearchRequest {
     #[serde(default)]
     pub entry_types: Vec<EntryTypeName>,
     #[serde(default)]
-    pub include_inbox: bool,
+    pub is_entity: Option<bool>,
     #[serde(default)]
     pub include_archived: bool,
     #[serde(default)]
@@ -41,9 +47,12 @@ pub struct SearchRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHitView {
-    pub path: String,
+    pub entry_id: EntryId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<EntrySlug>,
     pub entry_type: String,
-    pub title: Option<String>,
+    pub is_entity: bool,
+    pub title: String,
     pub status: String,
     pub stale_after: Option<NaiveDate>,
     pub snippet: String,
@@ -56,361 +65,429 @@ pub struct SearchResponse {
     pub page: PageInfo,
 }
 
+// ---------------------------------------------------------------------------
+// Entries & Entities (M1)
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntryView {
-    pub path: String,
+    pub entry_id: EntryId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<EntrySlug>,
     pub entry_type: String,
-    pub title: Option<String>,
+    pub is_entity: bool,
+    pub title: String,
     pub status: String,
-    pub stale_after: Option<NaiveDate>,
+    pub sensitive: bool,
+    pub attribution: ClaimAttribution,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
-    pub attribution: Option<ClaimAttribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_after: Option<NaiveDate>,
+    pub fields: BTreeMap<String, Value>,
     pub sources: Vec<String>,
-    pub extra: BTreeMap<String, Value>,
+    pub aliases: Vec<String>,
     pub body: String,
-    /// Entries this one links to, as written (`path`, without `.md`).
-    pub outgoing_links: Vec<String>,
-    /// Entries linking here, as `path.md`.
-    pub backlinks: Vec<String>,
-    /// Each link target as written in `body`, with the entry it leads to
-    /// (`path.md`).
-    #[serde(default)]
-    pub links: BTreeMap<String, String>,
+    pub outgoing_links: Vec<EntryLinkView>,
+    pub backlinks: Vec<BacklinkView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<EntryId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
-/// Frontmatter keys the service sets itself; `extra` may not touch them.
-pub const SERVICE_KEYS: [&str; 21] = [
-    "type",
-    "title",
-    "status",
-    "stale_after",
-    "sources",
-    "author",
-    "attribution",
-    "due",
-    "completed",
-    "x-target-path",
-    "reviewed_by",
-    "quotes",
-    "speaker",
-    "confidence",
-    "extracted_by",
-    "conflicts_with",
-    "contested_by",
-    "refines",
-    "merged_into",
-    "remind",
-    "remind_until",
-];
+impl EntryView {
+    pub fn from_record(
+        record: EntryRecord,
+        outgoing_links: Vec<EntryLinkView>,
+        backlinks: Vec<BacklinkView>,
+    ) -> Self {
+        Self {
+            entry_id: record.entry_id,
+            slug: record.slug,
+            entry_type: record.entry_type.to_string(),
+            is_entity: record.is_entity,
+            title: record.title,
+            status: record.status.as_str().to_owned(),
+            sensitive: record.sensitive,
+            attribution: record.attribution,
+            author: record.author,
+            stale_after: record.stale_after,
+            fields: record.fields,
+            sources: record.sources,
+            aliases: record.aliases,
+            body: record.body,
+            outgoing_links,
+            backlinks,
+            merged_into: record.merged_into,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        }
+    }
+}
 
-/// A proposed entry. `due` is a deadline: accepting the proposal sets a
-/// deadline reminder linked to the entry. `extra` holds only fields of the
-/// caller's own, never the service's.
+/// Lifecycle statuses allowed when creating a canonical entry (`active`, `contested`, `stale`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateEntryStatus {
+    #[default]
+    Active,
+    Contested,
+    Stale,
+}
+
+impl From<CreateEntryStatus> for LifecycleStatus {
+    fn from(status: CreateEntryStatus) -> Self {
+        match status {
+            CreateEntryStatus::Active => Self::Active,
+            CreateEntryStatus::Contested => Self::Contested,
+            CreateEntryStatus::Stale => Self::Stale,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "WriteInboxFields", into = "WriteInboxFields")]
-pub struct WriteInboxRequest {
-    fields: WriteInboxFields,
+#[serde(try_from = "CreateEntryFields", into = "CreateEntryFields")]
+pub struct CreateEntryRequest {
+    fields: CreateEntryFields,
 }
 
-/// The wire form of [`WriteInboxRequest`], before its rules are checked.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WriteInboxFields {
+pub struct CreateEntryFields {
     pub entry_type: EntryTypeName,
     pub title: Line,
-    pub body: Text,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<EntrySlug>,
     #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub status: CreateEntryStatus,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<ClaimAttribution>,
-    #[serde(default)]
-    pub sources: Vec<Line>,
-    #[serde(default)]
-    pub target_path: Option<EntryPath>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<Line>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_after: Option<NaiveDate>,
-    /// A deadline, set as a reminder when the proposal is accepted.
-    #[serde(default)]
-    pub due: Option<NaiveDate>,
-    #[serde(default)]
-    pub extra: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<FieldName, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<Line>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<EntityAlias>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<NaiveDate>,
 }
 
-impl TryFrom<WriteInboxFields> for WriteInboxRequest {
+impl TryFrom<CreateEntryFields> for CreateEntryRequest {
     type Error = String;
 
-    fn try_from(fields: WriteInboxFields) -> Result<Self, Self::Error> {
-        for key in fields.extra.keys() {
-            check_extra_key(key)?;
+    fn try_from(fields: CreateEntryFields) -> Result<Self, Self::Error> {
+        Ok(Self { fields })
+    }
+}
+
+impl From<CreateEntryRequest> for CreateEntryFields {
+    fn from(request: CreateEntryRequest) -> Self {
+        request.fields
+    }
+}
+
+impl CreateEntryRequest {
+    pub fn into_fields(self) -> CreateEntryFields {
+        self.fields
+    }
+}
+
+/// A change to a nullable field: a new value, or `null` to clear it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Patch<T> {
+    Set(T),
+    Clear,
+}
+
+impl<T> Patch<T> {
+    pub fn into_option(self) -> Option<T> {
+        match self {
+            Self::Set(value) => Some(value),
+            Self::Clear => None,
+        }
+    }
+}
+
+impl<T: Serialize> Serialize for Patch<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Set(value) => value.serialize(serializer),
+            Self::Clear => serializer.serialize_none(),
+        }
+    }
+}
+
+fn patch<'de, D, T>(deserializer: D) -> Result<Option<Patch<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(match Option::<T>::deserialize(deserializer)? {
+        Some(value) => Patch::Set(value),
+        None => Patch::Clear,
+    }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    Active,
+    Contested,
+    Stale,
+    Archived,
+}
+
+impl From<EntryStatus> for LifecycleStatus {
+    fn from(status: EntryStatus) -> Self {
+        match status {
+            EntryStatus::Active => Self::Active,
+            EntryStatus::Contested => Self::Contested,
+            EntryStatus::Stale => Self::Stale,
+            EntryStatus::Archived => Self::Archived,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "UpdateEntryFields", into = "UpdateEntryFields")]
+pub struct UpdateEntryRequest {
+    fields: UpdateEntryFields,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateEntryFields {
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub slug: Option<Patch<EntrySlug>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_type: Option<EntryTypeName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<Line>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<EntryStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<ClaimAttribution>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub author: Option<Patch<Line>>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stale_after: Option<Patch<NaiveDate>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<FieldName, Option<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<Line>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<Vec<EntityAlias>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<NaiveDate>,
+}
+
+impl TryFrom<UpdateEntryFields> for UpdateEntryRequest {
+    type Error = String;
+
+    fn try_from(fields: UpdateEntryFields) -> Result<Self, Self::Error> {
+        let unchanged = fields.slug.is_none()
+            && fields.entry_type.is_none()
+            && fields.title.is_none()
+            && fields.body.is_none()
+            && fields.status.is_none()
+            && fields.sensitive.is_none()
+            && fields.attribution.is_none()
+            && fields.author.is_none()
+            && fields.stale_after.is_none()
+            && fields.fields.is_empty()
+            && fields.sources.is_none()
+            && fields.aliases.is_none();
+        if unchanged {
+            return Err("an update needs at least one changed field".to_owned());
         }
         Ok(Self { fields })
     }
 }
 
-impl From<WriteInboxRequest> for WriteInboxFields {
-    fn from(request: WriteInboxRequest) -> Self {
+impl From<UpdateEntryRequest> for UpdateEntryFields {
+    fn from(request: UpdateEntryRequest) -> Self {
         request.fields
     }
 }
 
-impl WriteInboxRequest {
-    pub fn fields(&self) -> &WriteInboxFields {
-        &self.fields
-    }
-
-    pub fn into_fields(self) -> WriteInboxFields {
+impl UpdateEntryRequest {
+    pub fn into_fields(self) -> UpdateEntryFields {
         self.fields
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteEntryQuery {
+    #[serde(default)]
+    pub hard: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProposalOutcome {
-    /// Written to the inbox for review.
-    Proposed,
-    /// Not written: the vault already holds this knowledge.
-    Duplicate,
+pub enum DeleteEntryMode {
+    Archived,
+    HardForgotten,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WriteInboxResponse {
-    pub outcome: ProposalOutcome,
-    pub inbox_path: Option<String>,
-    pub target_path: Option<String>,
-    pub attribution: ClaimAttribution,
-    pub sources: Vec<String>,
-    /// For a duplicate: the existing entry that already says this.
-    pub duplicate_of: Option<String>,
-    pub duplicate_reason: Option<DuplicateReason>,
-    /// Existing entries the proposal contradicts.
-    pub conflicts_with: Vec<String>,
-    /// Existing entry the proposal adds to; a candidate for `merge`.
-    pub refines: Option<String>,
-    /// The conflict judge looks at the proposal shortly, in the background;
-    /// the inbox shows what it finds.
-    #[serde(default)]
-    pub conflict_check_pending: bool,
-    pub warnings: Vec<String>,
+pub struct DeleteEntryResponse {
+    pub entry_id: EntryId,
+    pub mode: DeleteEntryMode,
+    pub dangling_links_from: Vec<EntryId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InboxItemView {
-    pub path: String,
-    /// Where Accept puts it unless an edit names another path.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveEntityQuery {
+    pub query: Line,
     #[serde(default)]
-    pub destination: Option<String>,
-    /// An entry already exists there: Accept would be refused, so merge into
-    /// it or choose another path.
-    #[serde(default)]
-    pub destination_exists: bool,
-    pub target_path: Option<String>,
-    pub entry_type: String,
-    pub title: Option<String>,
-    pub attribution: Option<ClaimAttribution>,
-    pub author: Option<String>,
-    pub sources: Vec<String>,
-    pub stale_after: Option<NaiveDate>,
-    pub due: Option<NaiveDate>,
-    /// Verbatim source passages supporting an extracted proposal.
-    pub quotes: Vec<String>,
-    pub speaker: Option<String>,
-    pub confidence: Option<f64>,
-    pub extracted_by: Option<String>,
-    pub conflicts_with: Vec<String>,
-    pub refines: Option<String>,
-    /// The conflict judge has yet to look at it.
-    #[serde(default)]
-    pub conflict_check_pending: bool,
-    pub body: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ListInboxResponse {
-    pub items: Vec<InboxItemView>,
-    pub page: PageInfo,
-}
-
-/// One review decision. Each carries only the fields that mean something
-/// for it: a reject has nothing to edit, a merge needs its target.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ReviewInboxRequest {
-    /// Promote to the target path, applying any edits.
-    Accept {
-        inbox_path: EntryPath,
-        #[serde(default)]
-        destination_path: Option<EntryPath>,
-        #[serde(default)]
-        title: Option<Line>,
-        #[serde(default)]
-        body: Option<Text>,
-        #[serde(default)]
-        entry_type: Option<EntryTypeName>,
-        #[serde(default)]
-        stale_after: Option<NaiveDate>,
-    },
-    /// Change the proposal and keep it in the inbox; at least one field.
-    Edit {
-        inbox_path: EntryPath,
-        #[serde(default)]
-        destination_path: Option<EntryPath>,
-        #[serde(default)]
-        title: Option<Line>,
-        #[serde(default)]
-        body: Option<Text>,
-        #[serde(default)]
-        entry_type: Option<EntryTypeName>,
-        #[serde(default)]
-        stale_after: Option<NaiveDate>,
-    },
-    /// Fold the proposal into the existing entry at `merge_into`; `body`
-    /// replaces both texts instead of appending.
-    Merge {
-        inbox_path: EntryPath,
-        merge_into: EntryPath,
-        #[serde(default)]
-        body: Option<Text>,
-    },
-    /// Archive without promoting.
-    Reject { inbox_path: EntryPath },
-}
-
-/// Field changes an `accept` or `edit` applies.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct EntryEdits {
-    pub destination_path: Option<EntryPath>,
-    pub title: Option<Line>,
-    pub body: Option<Text>,
     pub entry_type: Option<EntryTypeName>,
-    pub stale_after: Option<NaiveDate>,
 }
 
-impl EntryEdits {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "MergeEntitiesFields", into = "MergeEntitiesFields")]
+pub struct MergeEntitiesRequest {
+    fields: MergeEntitiesFields,
 }
 
-/// What a review does, once the inbox path is taken out.
-#[derive(Debug, Clone)]
-pub enum ReviewAction {
-    Accept(EntryEdits),
-    Edit(EntryEdits),
-    Merge {
-        merge_into: EntryPath,
-        body: Option<Text>,
-    },
-    Reject,
-}
-
-impl ReviewInboxRequest {
-    pub fn inbox_path(&self) -> &EntryPath {
-        match self {
-            Self::Accept { inbox_path, .. }
-            | Self::Edit { inbox_path, .. }
-            | Self::Merge { inbox_path, .. }
-            | Self::Reject { inbox_path } => inbox_path,
-        }
-    }
-
-    pub fn into_action(self) -> (EntryPath, ReviewAction) {
-        match self {
-            Self::Accept {
-                inbox_path,
-                destination_path,
-                title,
-                body,
-                entry_type,
-                stale_after,
-            } => (
-                inbox_path,
-                ReviewAction::Accept(EntryEdits {
-                    destination_path,
-                    title,
-                    body,
-                    entry_type,
-                    stale_after,
-                }),
-            ),
-            Self::Edit {
-                inbox_path,
-                destination_path,
-                title,
-                body,
-                entry_type,
-                stale_after,
-            } => (
-                inbox_path,
-                ReviewAction::Edit(EntryEdits {
-                    destination_path,
-                    title,
-                    body,
-                    entry_type,
-                    stale_after,
-                }),
-            ),
-            Self::Merge {
-                inbox_path,
-                merge_into,
-                body,
-            } => (inbox_path, ReviewAction::Merge { merge_into, body }),
-            Self::Reject { inbox_path } => (inbox_path, ReviewAction::Reject),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewInboxResponse {
-    pub previous_path: String,
-    pub final_path: String,
-    pub status: String,
-    pub reviewed_by: String,
-    /// Other entries the review changed (contested entries, the archived proposal).
-    pub updated_paths: Vec<String>,
-}
-
-/// Ask the chat model to combine a proposal with an existing entry.
-/// Nothing changes: the draft is a suggested `body` for a `merge` review.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MergeDraftRequest {
-    pub inbox_path: EntryPath,
-    pub merge_into: EntryPath,
+pub struct MergeEntitiesFields {
+    pub source_id: EntryId,
+    pub target_id: EntryId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_body: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MergeDraftResponse {
-    pub inbox_path: String,
-    pub merge_into: String,
-    /// The suggested merged body, to check and edit before merging.
-    pub body: String,
-    /// `provider/model` that wrote the draft.
-    pub drafted_by: String,
+impl TryFrom<MergeEntitiesFields> for MergeEntitiesRequest {
+    type Error = String;
+
+    fn try_from(fields: MergeEntitiesFields) -> Result<Self, Self::Error> {
+        if fields.source_id == fields.target_id {
+            return Err("`source_id` and `target_id` must be different".to_owned());
+        }
+        Ok(Self { fields })
+    }
 }
+
+impl From<MergeEntitiesRequest> for MergeEntitiesFields {
+    fn from(request: MergeEntitiesRequest) -> Self {
+        request.fields
+    }
+}
+
+impl MergeEntitiesRequest {
+    pub fn into_fields(self) -> MergeEntitiesFields {
+        self.fields
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergeEntitiesResponse {
+    pub source_id: EntryId,
+    pub target_id: EntryId,
+    pub target: EntryView,
+    pub merged_aliases: Vec<String>,
+    pub updated_entries: Vec<EntryId>,
+    pub links_rewritten: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntityHistoryQuery {
+    #[serde(default)]
+    pub field: Option<FieldName>,
+    #[serde(default)]
+    pub as_of: Option<NaiveDate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityHistoryResponse {
+    pub entry_id: EntryId,
+    pub records: Vec<FieldHistoryRecord>,
+}
+
+// ---------------------------------------------------------------------------
+// Ingest (stubbed until M3 CapturePipeline)
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngestRequest {
-    /// Where the material came from, such as `telegram` or `chat-export`.
     pub source_kind: Line,
-    /// Locator inside that source, such as `chat-42/messages-100-180`.
     pub source_reference: Line,
     #[serde(default)]
     pub format: SourceFormat,
-    /// The raw text (or JSON transcript for `chat-json`).
     pub content: Text,
     #[serde(default)]
     pub captured_at: Option<DateTime<Utc>>,
-    /// Overrides the configured `owner_names` for this source.
     #[serde(default)]
     pub owner_names: Vec<Line>,
-    /// Extract again even if entries already cite this exact payload.
     #[serde(default)]
     pub force: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestJobView {
+    pub job_id: String,
+    pub state: String,
+    pub source_kind: String,
+    pub source_reference: String,
+    pub parts_done: usize,
+    pub parts_total: usize,
+    pub cancel_requested: bool,
+    pub report: Option<IngestReport>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestJobsQuery {
+    #[serde(default)]
+    pub limit: Option<PageSize>,
+    #[serde(default)]
+    pub offset: Option<PageOffset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestJobsResponse {
+    pub jobs: Vec<IngestJobView>,
+    pub page: PageInfo,
+}
+
+// ---------------------------------------------------------------------------
+// Notifications & Reminders (replaced by Triggers in M4)
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreferenceOrigin {
-    /// Nothing stored: no reminders until the owner or config sets a preference.
     Default,
     Config,
     User,
@@ -421,13 +498,9 @@ pub struct NotificationPreferenceView {
     pub preference: NotificationPreference,
     pub source: PreferenceOrigin,
     pub updated_at: Option<DateTime<Utc>>,
-    /// Channel names this server can deliver through.
     pub available_channels: Vec<String>,
 }
 
-/// Changes to the owner's reminder settings; omitted fields keep their
-/// current value. Saving any change turns reminders on unless `enabled` is
-/// `false`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationPreferenceUpdate {
@@ -458,7 +531,6 @@ pub struct RemindersQueryParams {
     pub offset: Option<PageOffset>,
 }
 
-/// Just a page of a list, for lists with no other filters.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageQuery {
@@ -474,20 +546,12 @@ pub struct ListRemindersResponse {
     pub page: PageInfo,
 }
 
-/// What this server offers, for clients that adapt their UI. Any client with
-/// the owner token may do everything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionView {
-    /// Whether reminders are configured on this server.
     pub reminders_available: bool,
-    /// The entry types this server offers, for pickers.
     pub entry_types: Vec<EntryType>,
 }
 
-// ---------------------------------------------------------------------------
-// Set reminders
-
-/// How long to wait: `10m`, `2h30m`, `3d`, `1w`; from one minute to a year.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct WaitFor(chrono::Duration);
@@ -537,54 +601,40 @@ impl From<WaitFor> for String {
     }
 }
 
-/// When a set reminder fires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReminderTime {
-    /// After a wait.
     In(WaitFor),
-    /// At a time: with an offset as given, without one in `timezone` (or the
-    /// owner's time zone).
     At {
         at: chrono::NaiveDateTime,
         offset: Option<chrono::FixedOffset>,
         timezone: Option<chrono_tz::Tz>,
     },
-    /// Again and again on a cron schedule, in `timezone` (or the owner's).
     Cron {
         cron: CronSchedule,
         timezone: Option<chrono_tz::Tz>,
     },
-    /// A deadline: notices at the owner's lead days, on the day, and while
-    /// overdue, until it is marked done.
     Due(NaiveDate),
 }
 
-/// A reminder for the owner.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "SetReminderFields", into = "SetReminderFields")]
 pub struct SetReminderRequest {
     pub message: Line,
     pub time: ReminderTime,
-    /// An entry it is about, by path.
     pub link: Option<String>,
-    /// Channels to use; empty means your reminder channels.
     pub channels: BTreeSet<ChannelName>,
 }
 
-/// The wire form of [`SetReminderRequest`]: exactly one of `in`, `at`,
-/// `cron`, `due`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetReminderFields {
     pub message: Line,
     #[serde(default, rename = "in", skip_serializing_if = "Option::is_none")]
     pub in_: Option<WaitFor>,
-    /// `2026-12-16T18:30` (in `timezone`, or yours) or with an offset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cron: Option<CronSchedule>,
-    /// A deadline (`2026-12-18`), in the owner's time zone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -692,7 +742,6 @@ impl From<SetReminderRequest> for SetReminderFields {
     }
 }
 
-/// Snooze a sent reminder: it comes back after the wait (default 10 minutes).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnoozeRequest {
@@ -700,17 +749,13 @@ pub struct SnoozeRequest {
     pub in_: Option<WaitFor>,
 }
 
-/// A set reminder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetReminderView {
     pub reminder_id: String,
     pub message: String,
-    /// The entry it is about, by path.
     pub link: Option<String>,
-    /// `once`, `deadline`, or the cron line.
     pub repeat: String,
     pub timezone: Option<String>,
-    /// A deadline's date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<NaiveDate>,
     pub next_fire_at: Option<DateTime<Utc>>,
@@ -718,32 +763,23 @@ pub struct SetReminderView {
     pub channels: Vec<String>,
 }
 
-/// One reminder to come: one set for a time, or a deadline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpcomingReminder {
-    /// `set` (a time or a schedule) or `deadline`.
     pub source: String,
-    /// Cancel it, or mark it done, with this.
     pub reminder_id: Option<String>,
     pub title: String,
     pub link: Option<String>,
-    /// `once`, `deadline`, or the cron line.
     pub repeat: String,
-    /// When it fires next; for a deadline, its date at the owner's delivery
-    /// time (in the past while it is overdue).
     pub next_fire_at: DateTime<Utc>,
-    /// A deadline's date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<NaiveDate>,
 }
 
-/// Reminders to come, optionally only those that link one entry.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpcomingQuery {
-    /// An entry's path: only reminders about it.
     #[serde(default)]
-    pub link: Option<EntryPath>,
+    pub link: Option<Line>,
     #[serde(default)]
     pub limit: Option<PageSize>,
     #[serde(default)]
@@ -757,214 +793,8 @@ pub struct UpcomingRemindersResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Ingest jobs
+// Conversation
 
-/// A source queued for extraction, and how far it got.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IngestJobView {
-    pub job_id: String,
-    /// `queued`, `running`, `done`, `failed` or `cancelled`.
-    pub state: String,
-    pub source_kind: String,
-    pub source_reference: String,
-    pub parts_done: usize,
-    pub parts_total: usize,
-    /// A running job was asked to stop; it does after its current part.
-    pub cancel_requested: bool,
-    /// What extraction proposed, once done.
-    pub report: Option<IngestReport>,
-    /// Why it failed.
-    pub error: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
-}
-
-/// Which ingest jobs to list.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IngestJobsQuery {
-    #[serde(default)]
-    pub limit: Option<PageSize>,
-    #[serde(default)]
-    pub offset: Option<PageOffset>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IngestJobsResponse {
-    pub jobs: Vec<IngestJobView>,
-    pub page: PageInfo,
-}
-
-/// A change to a field that may be absent: a new value, or `null` to remove it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Patch<T> {
-    Set(T),
-    Clear,
-}
-
-impl<T> Patch<T> {
-    pub fn into_option(self) -> Option<T> {
-        match self {
-            Self::Set(value) => Some(value),
-            Self::Clear => None,
-        }
-    }
-}
-
-impl<T: Serialize> Serialize for Patch<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Set(value) => value.serialize(serializer),
-            Self::Clear => serializer.serialize_none(),
-        }
-    }
-}
-
-/// Reads a field that is left out (no change), `null` (remove it) or a value.
-fn patch<'de, D, T>(deserializer: D) -> Result<Option<Patch<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Some(match Option::<T>::deserialize(deserializer)? {
-        Some(value) => Patch::Set(value),
-        None => Patch::Clear,
-    }))
-}
-
-/// The statuses an entry may be given directly; `inbox` is the review's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EntryStatus {
-    Active,
-    Contested,
-    Stale,
-    /// Moves the entry under `archive/` unless `path` says where.
-    Archived,
-}
-
-impl From<EntryStatus> for mnemosyne_core::LifecycleStatus {
-    fn from(status: EntryStatus) -> Self {
-        match status {
-            EntryStatus::Active => Self::Active,
-            EntryStatus::Contested => Self::Contested,
-            EntryStatus::Stale => Self::Stale,
-            EntryStatus::Archived => Self::Archived,
-        }
-    }
-}
-
-/// Changes to an existing entry: any of its fields, and its path. Fields
-/// left out stay as they are; `null` removes an optional one. Whether `due`
-/// and `remind` suit the entry's type, and whether the new path is free, is
-/// checked when the request runs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "UpdateEntryFields", into = "UpdateEntryFields")]
-pub struct UpdateEntryRequest {
-    fields: UpdateEntryFields,
-}
-
-/// The wire form of [`UpdateEntryRequest`], before its rules are checked.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateEntryFields {
-    /// A new path: the entry is renamed or moved, and every link to it with it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<EntryPath>,
-    #[serde(
-        default,
-        deserialize_with = "patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub title: Option<Patch<Line>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry_type: Option<EntryTypeName>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<Text>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<EntryStatus>,
-    #[serde(
-        default,
-        deserialize_with = "patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub stale_after: Option<Patch<NaiveDate>>,
-    #[serde(
-        default,
-        deserialize_with = "patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub attribution: Option<Patch<ClaimAttribution>>,
-    #[serde(
-        default,
-        deserialize_with = "patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub author: Option<Patch<Line>>,
-    /// Replaces the sources.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sources: Option<Vec<Line>>,
-    /// Fields of your own: a value sets one, `null` removes it.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extra: BTreeMap<String, Option<Value>>,
-}
-
-impl TryFrom<UpdateEntryFields> for UpdateEntryRequest {
-    type Error = String;
-
-    fn try_from(fields: UpdateEntryFields) -> Result<Self, Self::Error> {
-        let unchanged = fields.path.is_none()
-            && fields.title.is_none()
-            && fields.entry_type.is_none()
-            && fields.body.is_none()
-            && fields.status.is_none()
-            && fields.stale_after.is_none()
-            && fields.attribution.is_none()
-            && fields.author.is_none()
-            && fields.sources.is_none()
-            && fields.extra.is_empty();
-        if unchanged {
-            return Err("an update needs at least one changed field".to_owned());
-        }
-        for key in fields.extra.keys() {
-            check_extra_key(key)?;
-        }
-        Ok(Self { fields })
-    }
-}
-
-impl From<UpdateEntryRequest> for UpdateEntryFields {
-    fn from(request: UpdateEntryRequest) -> Self {
-        request.fields
-    }
-}
-
-impl UpdateEntryRequest {
-    pub fn into_fields(self) -> UpdateEntryFields {
-        self.fields
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateEntryResponse {
-    pub previous_path: String,
-    pub path: String,
-    pub status: String,
-    /// Other entries whose links (or references) were rewritten to the new path.
-    pub relinked: Vec<String>,
-    /// Recorded and set reminders that moved with the entry.
-    pub reminders_moved: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeleteEntryResponse {
-    pub path: String,
-    /// Entries whose links led here and now lead nowhere.
-    pub dangling_links_from: Vec<String>,
-}
-
-/// Who said a turn of a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConverseRole {
@@ -972,7 +802,6 @@ pub enum ConverseRole {
     Assistant,
 }
 
-/// One turn of a conversation with the assistant, as text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConverseTurn {
@@ -980,12 +809,8 @@ pub struct ConverseTurn {
     pub text: Text,
 }
 
-/// The most turns a conversation sends at once; clients drop older ones.
 pub const MAX_CONVERSE_TURNS: usize = 60;
 
-/// A conversation so far, ending with what the owner just said. The
-/// assistant keeps no memory of earlier calls: clients send the turns
-/// they want it to remember.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "ConverseFields")]
 pub struct ConverseRequest {
@@ -1026,43 +851,16 @@ impl ConverseRequest {
     }
 }
 
-/// What the assistant did with one tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentActionView {
     pub tool: String,
     pub ok: bool,
-    /// Why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConverseResponse {
-    /// The assistant's answer.
     pub reply: String,
-    /// The tools it used, in order.
     pub actions: Vec<AgentActionView>,
-}
-
-/// A field of the caller's own: a well-formed name the service does not use.
-fn check_extra_key(key: &str) -> Result<(), String> {
-    if SERVICE_KEYS.contains(&key) {
-        return Err(format!(
-            "`extra` cannot set `{key}`; it is a field of its own or set by the service"
-        ));
-    }
-    let well_formed = !key.is_empty()
-        && key.len() <= 64
-        && key.chars().all(|character| {
-            character.is_ascii_lowercase()
-                || character.is_ascii_digit()
-                || matches!(character, '_' | '-')
-        });
-    if well_formed {
-        Ok(())
-    } else {
-        Err(format!(
-            "`extra` field name `{key}`: use lowercase letters, digits, `_` or `-`"
-        ))
-    }
 }

@@ -8,14 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
-use mnemosyne_core::{
-    CheckedValueError, EmailAddress, EntryType, Line, RESERVED_TYPE_NAMES, StoredEntryType,
-    seed_types,
-};
+use mnemosyne_core::{EntryType, RESERVED_TYPE_NAMES, StoredEntryType, seed_types};
 use mnemosyne_ingest::IngestSettings;
 use mnemosyne_llm::{LlmConfig, LlmTask, check_provider, check_route};
 use mnemosyne_notify::{ChannelConfig, DeliverySettings};
-use mnemosyne_store::Committer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -37,17 +33,18 @@ pub fn channel_secret_name(channel: &str) -> String {
 pub struct StatePaths {
     /// The state directory.
     pub root: PathBuf,
-    pub index_db: PathBuf,
+    /// Canonical v2 ACID store (`memory.turso`).
+    pub memory_db: PathBuf,
     pub config_db: PathBuf,
     pub master_key: PathBuf,
     /// Reminder state; reminders are off without it.
     pub notify_db: Option<PathBuf>,
-    /// Raw source archive; `ingest` is unavailable without it.
+    /// Content-addressed binary attachments.
+    pub attachments_dir: PathBuf,
+    /// Immutable raw capture archive.
     pub raw_archive: Option<PathBuf>,
-    /// The ingest queue: sources waiting for extraction.
+    /// Ingest job queue.
     pub jobs_db: PathBuf,
-    /// The knowledge vault: one git repository of OKF entries.
-    pub vault: PathBuf,
     /// The owner token, written on first start; every client uses it.
     pub admin_token: PathBuf,
 }
@@ -57,60 +54,32 @@ impl StatePaths {
     pub fn in_directory(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
-            index_db: root.join("index.turso"),
+            memory_db: root.join("memory.turso"),
             config_db: root.join("config.turso"),
             master_key: root.join("master.key"),
             notify_db: Some(root.join("notify.turso")),
+            attachments_dir: root.join("attachments"),
             raw_archive: Some(root.join("raw")),
             jobs_db: root.join("jobs.turso"),
-            vault: root.join("vault"),
             admin_token: root.join("admin.token"),
         }
     }
 
-    /// Paths for a [`ServerConfig`]: its own files, with the rest next to
-    /// the index.
+    /// Paths for a [`ServerConfig`].
     pub fn for_server_config(config: &ServerConfig) -> Self {
         let state_dir = config.state_dir();
         Self {
             root: state_dir.clone(),
-            index_db: config.index_db_path.clone(),
+            memory_db: config.memory_db_path.clone(),
             config_db: state_dir.join("config.turso"),
             master_key: state_dir.join("master.key"),
             notify_db: config.notify.db_path.clone(),
+            attachments_dir: state_dir.join("attachments"),
             raw_archive: config.raw_archive_path.clone(),
             jobs_db: state_dir.join("jobs.turso"),
-            vault: config.vault(),
             admin_token: state_dir.join("admin.token"),
         }
     }
-
-    /// Where an earlier build kept one repository per space.
-    pub fn retired_spaces_dir(&self) -> PathBuf {
-        self.root.join("spaces")
-    }
-
-    /// State that must never end up inside the vault.
-    fn protected(&self) -> Vec<&Path> {
-        let mut paths = vec![
-            self.index_db.as_path(),
-            self.config_db.as_path(),
-            self.master_key.as_path(),
-            self.admin_token.as_path(),
-            self.jobs_db.as_path(),
-        ];
-        paths.extend(self.notify_db.as_deref());
-        paths.extend(self.raw_archive.as_deref());
-        paths
-    }
-}
-
-fn default_committer_name() -> Line {
-    Line::new("mnemosyne").expect("valid name")
-}
-
-fn default_committer_email() -> EmailAddress {
-    EmailAddress::new("mnemosyne@localhost").expect("valid email")
 }
 
 fn default_tick_seconds() -> NonZeroU64 {
@@ -164,10 +133,6 @@ impl ReminderSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "StoredSettings")]
 pub struct ServiceSettings {
-    #[serde(default = "default_committer_name")]
-    pub committer_name: Line,
-    #[serde(default = "default_committer_email")]
-    pub committer_email: EmailAddress,
     /// Names the owner goes by in sources, used to attribute statements.
     #[serde(default)]
     pub owner_names: Vec<String>,
@@ -197,23 +162,13 @@ pub struct ModelInstructions {
     pub extraction: Option<String>,
 }
 
-/// The stored document as read. Revisions before entry types became data
-/// have no `types`, only the custom ones under `entry_types`; they get the
-/// seed types followed by those. Revisions from before the single vault
-/// list `spaces`; their owner names are kept.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredSettings {
-    #[serde(default = "default_committer_name")]
-    committer_name: Line,
-    #[serde(default = "default_committer_email")]
-    committer_email: EmailAddress,
     #[serde(default)]
     owner_names: Vec<String>,
     #[serde(default)]
     instructions: ModelInstructions,
-    #[serde(default, rename = "spaces")]
-    earlier_spaces: Vec<EarlierSpace>,
     types: Option<Vec<StoredEntryType>>,
     #[serde(default, rename = "entry_types")]
     earlier_custom_types: Vec<StoredEntryType>,
@@ -223,13 +178,6 @@ struct StoredSettings {
     ingest: IngestSettings,
     #[serde(default)]
     reminders: ReminderSettings,
-}
-
-/// A space as earlier revisions stored it; only its owner names matter now.
-#[derive(Deserialize)]
-struct EarlierSpace {
-    #[serde(default)]
-    owner_names: Vec<String>,
 }
 
 impl TryFrom<StoredSettings> for ServiceSettings {
@@ -252,18 +200,8 @@ impl TryFrom<StoredSettings> for ServiceSettings {
             Value::Null => LlmConfig::default(),
             llm => serde_json::from_value(llm).map_err(|error| format!("llm: {error}"))?,
         };
-        let mut owner_names = stored.owner_names;
-        for space in stored.earlier_spaces {
-            for name in space.owner_names {
-                if !owner_names.contains(&name) {
-                    owner_names.push(name);
-                }
-            }
-        }
         Ok(Self {
-            committer_name: stored.committer_name,
-            committer_email: stored.committer_email,
-            owner_names,
+            owner_names: stored.owner_names,
             instructions: stored.instructions,
             entry_types,
             llm,
@@ -276,8 +214,6 @@ impl TryFrom<StoredSettings> for ServiceSettings {
 /// Adapters earlier builds offered and this one does not.
 const RETIRED_ADAPTERS: [&str; 1] = ["hashing"];
 
-/// Leaves out providers of retired adapters, and the routes to them, so an
-/// earlier revision still reads; those tasks are unrouted from then on.
 fn without_retired_providers(mut llm: Value) -> Value {
     let mut retired = Vec::new();
     if let Some(providers) = llm.get_mut("providers").and_then(Value::as_object_mut) {
@@ -307,8 +243,6 @@ fn without_retired_providers(mut llm: Value) -> Value {
 impl Default for ServiceSettings {
     fn default() -> Self {
         Self {
-            committer_name: default_committer_name(),
-            committer_email: default_committer_email(),
             owner_names: Vec::new(),
             instructions: ModelInstructions::default(),
             entry_types: seed_types(),
@@ -320,18 +254,11 @@ impl Default for ServiceSettings {
 }
 
 impl ServiceSettings {
-    /// The settings part of a [`ServerConfig`] (everything but paths and the token).
+    /// The settings part of a [`ServerConfig`].
     pub fn from_server_config(config: &ServerConfig) -> Result<Self, ServerError> {
-        let checked = |what: &str, error: CheckedValueError| {
-            ServerError::Config(format!("configuration `{what}`: {error}"))
-        };
         let non_zero =
             |what: &str| ServerError::Config(format!("configuration `{what}` must be at least 1"));
         Ok(Self {
-            committer_name: Line::new(&config.committer_name)
-                .map_err(|error| checked("committer_name", error))?,
-            committer_email: EmailAddress::new(&config.committer_email)
-                .map_err(|error| checked("committer_email", error))?,
             owner_names: config.owner_names.clone(),
             instructions: ModelInstructions::default(),
             entry_types: seed_types(),
@@ -349,13 +276,6 @@ impl ServiceSettings {
         })
     }
 
-    pub fn committer(&self) -> Committer {
-        Committer {
-            name: self.committer_name.to_string(),
-            email: self.committer_email.as_str().to_owned(),
-        }
-    }
-
     /// A copy with stored secrets filled in, for building models and channels.
     pub fn with_secrets(&self, secrets: &BTreeMap<String, String>) -> Self {
         let mut resolved = self.clone();
@@ -368,9 +288,8 @@ impl ServiceSettings {
         resolved
     }
 
-    /// Checks what serde cannot: unique names, routes naming known
-    /// providers, and the vault clear of the service's own state.
-    pub fn validate(&self, paths: &StatePaths) -> Result<(), ServerError> {
+    /// Checks what serde cannot: unique names, routes naming known providers.
+    pub fn validate(&self) -> Result<(), ServerError> {
         let invalid = |message: String| Err(ServerError::BadRequest(message));
         if self.entry_types.is_empty() {
             return invalid("keep at least one entry type".to_owned());
@@ -380,22 +299,10 @@ impl ServiceSettings {
             if !type_names.insert(entry_type.name.as_str()) {
                 return invalid(format!("entry type `{}` is defined twice", entry_type.name));
             }
-            // Stored settings are read leniently; a reserved name is
-            // refused here, before it is used.
             if RESERVED_TYPE_NAMES.contains(&entry_type.name.as_str()) {
                 return invalid(format!(
                     "`{}` is the service's own type name; rename that type",
                     entry_type.name
-                ));
-            }
-        }
-
-        for protected in paths.protected() {
-            if protected.starts_with(&paths.vault) || paths.vault.starts_with(protected) {
-                return invalid(format!(
-                    "the vault `{}` overlaps the service's own state at `{}`",
-                    paths.vault.display(),
-                    protected.display()
                 ));
             }
         }
@@ -450,17 +357,16 @@ mod tests {
     }
 
     #[test]
-    fn earlier_revisions_get_the_seed_types_and_keep_their_own() {
+    fn custom_and_seed_entry_types_round_trip() {
         let earlier: ServiceSettings = serde_json::from_value(json!({
             "entry_types": [{ "name": "howto", "folder": "howtos", "description": "Steps" }]
         }))
         .unwrap();
         let names = type_names(&earlier);
-        assert_eq!(names.len(), 11);
-        assert_eq!(names[0], "commitment");
-        assert_eq!(names[10], "howto");
+        assert_eq!(names.len(), 12);
+        assert_eq!(names[0], "person");
+        assert_eq!(names[11], "howto");
 
-        // Stored again, the document has the whole list and reads back as is.
         let stored = serde_json::to_value(&earlier).unwrap();
         assert!(stored.get("entry_types").is_none());
         let again: ServiceSettings = serde_json::from_value(stored).unwrap();
@@ -492,19 +398,5 @@ mod tests {
         assert_eq!(earlier.llm.providers.keys().collect::<Vec<_>>(), ["local"]);
         assert!(earlier.llm.tasks.embed.is_none());
         assert_eq!(earlier.llm.tasks.chat[0].model, "qwen3");
-    }
-
-    #[test]
-    fn earlier_revisions_with_spaces_keep_their_owner_names() {
-        let earlier: ServiceSettings = serde_json::from_value(json!({
-            "spaces": [
-                { "id": "private", "path": "spaces/private", "private": true, "owner_names": ["Khachatur"] },
-                { "id": "work", "path": "spaces/work", "owner_names": ["Khach", "Khachatur"] }
-            ]
-        }))
-        .unwrap();
-        assert_eq!(earlier.owner_names, ["Khachatur", "Khach"]);
-        let stored = serde_json::to_value(&earlier).unwrap();
-        assert!(stored.get("spaces").is_none());
     }
 }
